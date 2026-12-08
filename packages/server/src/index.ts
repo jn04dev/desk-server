@@ -1,0 +1,523 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Effect } from "effect";
+import { makeAskJakeAdapter } from "./adapters/askJake.js";
+import { makeChecklistService } from "./adapters/checklist.js";
+import { makeNativeFeedReader } from "./adapters/feedReader.js";
+import { createLiveVoicePaneTailer } from "./adapters/liveVoicePaneTailer.js";
+import { makeHerdrAdapter } from "./adapters/herdr.js";
+import { createHookApprovalWatcher } from "./adapters/hookApprovals.js";
+import { makeLicensePoolAdapter } from "./adapters/licensePool.js";
+import { makeLinearRoadmapAdapter } from "./adapters/linearRoadmap.js";
+import { buildDemoLinearRoadmapFixture } from "./adapters/linearRoadmapParser.js";
+import { makeLinearWriteAdapter } from "./adapters/linearWrite.js";
+import { createPromptQueueService } from "./adapters/promptQueue.js";
+import { createQuotaBurnService } from "./adapters/quotaBurn.js";
+import { createReviewQueueService } from "./adapters/reviewQueue.js";
+import { makeRolloverAdapter } from "./adapters/rollover.js";
+import { createSpaceStateTracker } from "./adapters/spaceStateTracker.js";
+import { resolveServerGitSha } from "./adapters/techStats.js";
+import { makeFleetTelemetryAdapter } from "./adapters/telemetry.js";
+import { makeTokenLedger30dAdapter } from "./adapters/tokenLedger30d.js";
+import { startVaultBackupTimer } from "./adapters/vaultBackup.js";
+import { createAthenaIndexService } from "./athena/service.js";
+import { createDeskServer, type DeskServerHandle } from "./app.js";
+import {
+  createSecuritySettingsController,
+  DEFAULT_LOCAL_LOCK_MODE,
+  defaultNativeCliConfig,
+  loadConfig,
+  persistLocalLockMode,
+  type DeskConfig,
+} from "./config.js";
+import { buildDemoFixture } from "./fixtures.js";
+import { createHardwareAuthController } from "./security/cryptoAuth.js";
+import { createDeskV1DeviceLookup, makeSecurityGuard } from "./security/guard.js";
+import { createSqliteEventStore } from "./store/sqlite.js";
+import { makeVoiceService, type VoiceServiceApi } from "./voice/hub.js";
+import { recoverStaleAudioState } from "./voice/nativeCliEngine.js";
+import { createSpeakerGateController } from "./voice/speakerVerifier.js";
+import { createStaleAgyGuard } from "./voice/staleAgyGuard.js";
+import { createVoiceDiagnosticsLogger } from "./voice/voiceDiagnostics.js";
+
+export * from "./privacy.js";
+export * from "./remotePrivacy.js";
+export * from "./config.js";
+export * from "./configPersistence.js";
+export * from "./http/securitySettingsRoutes.js";
+export * from "./security/cryptoAuth.js";
+export * from "./security/guard.js";
+export * from "./store/sqlite.js";
+export * from "./adapters/agySubagentGuard.js";
+export * from "./adapters/feedOrdering.js";
+export * from "./adapters/feedReader.js";
+export * from "./adapters/liveVoicePaneTailer.js";
+export * from "./adapters/transcriptWatcher.js";
+export * from "./adapters/herdr.js";
+export * from "./adapters/herdrArtifacts.js";
+export * from "./adapters/hookApprovals.js";
+export * from "./adapters/filePreview.js";
+export * from "./adapters/sessionMetadata.js";
+export * from "./adapters/permissionKeys.js";
+export * from "./adapters/permissionOptions.js";
+export * from "./adapters/promptQueue.js";
+export * from "./adapters/quotaBurn.js";
+export * from "./adapters/reviewQueue.js";
+export * from "./adapters/spaceStateTracker.js";
+export * from "./adapters/askJake.js";
+export * from "./adapters/rollover.js";
+export * from "./adapters/licensePool.js";
+export * from "./adapters/linearRoadmap.js";
+export * from "./adapters/linearRoadmapParser.js";
+export * from "./adapters/linearWatcher.js";
+export * from "./adapters/linearWrite.js";
+export * from "./adapters/liveAgyTokens.js";
+export * from "./adapters/tokenLedger30d.js";
+export * from "./adapters/techStats.js";
+export * from "./adapters/telemetry.js";
+export * from "./adapters/vaultBackup.js";
+export * from "./adapters/checklist.js";
+export * from "./athena/queryPlanner.js";
+export * from "./athena/service.js";
+export * from "./http/adminPage.js";
+export * from "./http/athenaRoutes.js";
+export * from "./http/linearRoutes.js";
+export * from "./http/qr.js";
+export * from "./http/voiceSpeakerGateRoutes.js";
+export * from "./voice/engines.js";
+export * from "./voice/micGate.js";
+export * from "./voice/voiceprintStore.js";
+export * from "./voice/speakerModelLoader.js";
+export * from "./voice/speakerVerifier.js";
+export * from "./voice/voiceDiagnostics.js";
+export * from "./voice/nativeAudioBridge.js";
+export * from "./voice/nativeCliEngine.js";
+export * from "./voice/voiceSession.js";
+export * from "./voice/staleAgyGuard.js";
+export * from "./voice/hub.js";
+export * from "./releases/macRelease.js";
+export * from "./memoryGuard.js";
+export * from "./app.js";
+export * from "./fixtures.js";
+
+export async function startDeskV2(
+  overrides: Partial<DeskConfig> & { demoFixture?: boolean; pollMs?: number } = {}
+): Promise<DeskServerHandle & { port: number; url: string; remotePort: number | null; remoteUrl: string | null }> {
+  const cfg = await Effect.runPromise(loadConfig(overrides));
+  const useDemo = overrides.demoFixture === true || process.env.DESK_V2_DEMO === "1";
+  const fixture = useDemo ? buildDemoFixture() : undefined;
+
+  const dbPath = useDemo ? ":memory:" : path.join(cfg.stateDir, "desk-v2.db");
+  const store = createSqliteEventStore(dbPath);
+  if (!useDemo) {
+    const startupLogger = createVoiceDiagnosticsLogger({ store });
+    await recoverStaleAudioState(cfg.stateDir, cfg.voice.nativeCli ?? defaultNativeCliConfig(), {
+      logger: startupLogger,
+    });
+  }
+  const hardwareAuth = createHardwareAuthController({
+    store,
+    requireHardwareKeys: cfg.security?.requireHardwareKeys,
+  });
+  const securitySettings = createSecuritySettingsController({
+    initialMode: cfg.security?.localLockMode ?? DEFAULT_LOCAL_LOCK_MODE,
+    persist: useDemo ? undefined : (mode) => persistLocalLockMode(cfg.stateDir, mode),
+  });
+  const deviceLookup = createDeskV1DeviceLookup(cfg.deskV1StateDir, {
+    lookupByRawKey: (rawKey) => store.lookupByRawKey(rawKey),
+    lookupSessionToken: (rawToken) => hardwareAuth.lookupSessionToken(rawToken),
+    getDeviceById: (id) => store.getDeviceById(id),
+    isDeviceActive: (id, src, expectedHash) => Boolean(store.isDeviceActive?.(id, src, expectedHash)),
+  });
+  const guard = makeSecurityGuard({
+    localPort: cfg.port,
+    devOrigins: cfg.devOrigins,
+    tailnet: cfg.tailnet,
+    requireHardwareKeys: cfg.security?.requireHardwareKeys,
+  });
+  let handleRef: DeskServerHandle | null = null;
+  let remoteHandle: DeskServerHandle | null = null;
+  let voiceRef: VoiceServiceApi | null = null;
+  const triggerLocalRefresh = () => {
+    void handleRef?.refreshSnapshot().catch(() => {});
+  };
+  let hookRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let serverClosed = false;
+  const scheduleHookRetry = () => {
+    if (serverClosed || hookRetryTimer) return;
+    hookRetryTimer = setTimeout(() => {
+      hookRetryTimer = null;
+      if (!serverClosed) triggerLocalRefresh();
+    }, 350);
+    hookRetryTimer.unref?.();
+  };
+  const hookApprovalWatcher = useDemo
+    ? undefined
+    : createHookApprovalWatcher({
+        stateDir: cfg.stateDir,
+        onChanged: triggerLocalRefresh,
+      });
+  const spaceState = createSpaceStateTracker({
+    store,
+    stateDir: useDemo ? undefined : cfg.stateDir,
+    onGitBranchResolved: triggerLocalRefresh,
+  });
+  const feedReader = useDemo
+    ? undefined
+    : makeNativeFeedReader({
+        stateDir: cfg.stateDir,
+        deskV1StateDir: cfg.deskV1StateDir,
+        store,
+        onToolStats: (sKey, paneId, stats) => spaceState.recordToolStats(sKey, paneId, stats),
+        onFastFeedUpdate: (spaceKeys) => {
+          handleRef?.refreshFeedForSpaces?.(spaceKeys);
+        },
+      });
+  const liveVoiceTailer = useDemo
+    ? undefined
+    : createLiveVoicePaneTailer({
+        herdrBin: cfg.paths?.herdrBin,
+        onFastFeedUpdate: (spaceKeys) => {
+          handleRef?.refreshFeedForSpaces?.(spaceKeys);
+        },
+      });
+  const herdr = makeHerdrAdapter({
+    deskV1StateDir: cfg.deskV1StateDir,
+    stateDir: useDemo ? undefined : cfg.stateDir,
+    seatsDir: cfg.seatsDir,
+    scratchDir: cfg.scratchDir,
+    userName: cfg.userName,
+    herdrBin: cfg.paths?.herdrBin,
+    ffBinDir: cfg.paths?.ffBinDir,
+    deskWorkspaceLabel: cfg.deskWorkspaceLabel,
+    privacy: cfg.privacy,
+    store,
+    feedReader,
+    liveVoiceTailer,
+    getActiveVoicePaneIds: () => voiceRef?.getActiveTargetPaneIds?.() ?? new Set<string>(),
+    onHookRetryNeeded: useDemo ? undefined : scheduleHookRetry,
+    fixture,
+  });
+  const promptQueue = createPromptQueueService({
+    store,
+    herdr,
+    onDrained: triggerLocalRefresh,
+  });
+  const quotaBurn = useDemo
+    ? undefined
+    : createQuotaBurnService({
+        deskV1StateDir: cfg.deskV1StateDir,
+        onUpdated: triggerLocalRefresh,
+      });
+  const reviewQueue = createReviewQueueService({
+    stateDir: useDemo ? undefined : cfg.stateDir,
+    scratchDir: cfg.scratchDir,
+    weeklyReportsDir: cfg.paths?.vaultDir
+      ? path.join(cfg.paths.vaultDir, "00 Command Centre", "Reports", "weekly-setup")
+      : "",
+    fixture: useDemo ? { openCount: 0, highPriorityCount: 0, items: [] } : undefined,
+  });
+  const askJake = makeAskJakeAdapter({
+    deskV1StateDir: cfg.deskV1StateDir,
+    store,
+    herdr,
+    getSpaces: () => handleRef?.getSnapshot().spaces ?? [],
+    fixtureDecisions: fixture?.decisions,
+  });
+  const rollover = makeRolloverAdapter({
+    seatsDir: cfg.seatsDir,
+    ffBinDir: cfg.paths?.ffBinDir,
+    deskWorkspaceLabel: cfg.deskWorkspaceLabel,
+    store,
+    fixtureMode: Boolean(fixture),
+    protectedWorkspaceId: !useDemo ? process.env.HERDR_WORKSPACE_ID : undefined,
+  });
+  const telemetry = makeFleetTelemetryAdapter({
+    deskV1StateDir: cfg.deskV1StateDir,
+    switchAudioBin: cfg.voice.nativeCli?.switchAudioBin,
+    fixture: fixture?.telemetry,
+  });
+  const licensePool = useDemo
+    ? fixture?.telemetry.licensePool
+      ? makeLicensePoolAdapter({ fixture: fixture.telemetry.licensePool })
+      : undefined
+    : makeLicensePoolAdapter({
+        onUpdated: triggerLocalRefresh,
+      });
+  const tokenLedger30d = useDemo
+    ? fixture?.telemetry.tokenSummary30d
+      ? makeTokenLedger30dAdapter({ fixture: fixture.telemetry.tokenSummary30d })
+      : undefined
+    : makeTokenLedger30dAdapter({
+        onUpdated: triggerLocalRefresh,
+      });
+  const serverStartedAtMs = Date.now();
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(here, "../../..");
+  const serverGitSha = resolveServerGitSha(repoRoot);
+  const checklist = makeChecklistService({
+    stateDir: cfg.stateDir,
+    store,
+    enabled: !useDemo,
+    onUpdated: triggerLocalRefresh,
+  });
+  const voiceLogger = createVoiceDiagnosticsLogger({ store });
+  const speakerGate = createSpeakerGateController({
+    stateDir: cfg.stateDir,
+    nativeCfg: cfg.voice.nativeCli,
+    logger: voiceLogger,
+    autoWarmUp: !useDemo,
+  });
+  const staleAgyGuard = useDemo
+    ? undefined
+    : createStaleAgyGuard({
+        herdrBin: cfg.paths?.herdrBin ?? cfg.voice.nativeCli?.herdrBin ?? defaultNativeCliConfig().herdrBin,
+        logger: voiceLogger,
+        onStateChanged: triggerLocalRefresh,
+      });
+  const voice = makeVoiceService({
+    cfg: cfg.voice,
+    userName: cfg.userName,
+    stateDir: cfg.stateDir,
+    getSnapshot: () => handleRef!.getSnapshot(),
+    herdr,
+    askJake,
+    store,
+    staleAgyGuard,
+    speakerGate,
+  });
+  voiceRef = voice;
+
+  // S8 + Opus R2 MEDIUM #2: Athena indexer is opt-in via config.features.athenaIndexer (default false)
+  // AND requires a configured, existing vaultDir so empty vaultRoot never resolves to process.cwd().
+  const configuredVaultDir = cfg.paths?.vaultDir?.trim() || "";
+  const hasValidVaultDir =
+    configuredVaultDir.length > 0 &&
+    (() => {
+      try {
+        return fs.statSync(configuredVaultDir).isDirectory();
+      } catch {
+        return false;
+      }
+    })();
+  const athenaIndexerRequested =
+    !useDemo && cfg.features?.athenaIndexer === true && process.env.DESK_V2_DISABLE_ATHENA_INDEX !== "1";
+  if (athenaIndexerRequested && !hasValidVaultDir) {
+    console.warn(
+      "[desk-server] features.athenaIndexer is enabled but paths.vaultDir is missing or not a directory; skipping Athena indexer."
+    );
+  }
+  const athenaIndex =
+    athenaIndexerRequested && hasValidVaultDir
+      ? createAthenaIndexService({
+          autoIndex: true,
+          vaultRoot: configuredVaultDir,
+        })
+      : undefined;
+
+  const linearRoadmap =
+    process.env.DESK_V2_DISABLE_LINEAR === "1"
+      ? undefined
+      : makeLinearRoadmapAdapter({
+          defaultTeamKey: cfg.linear?.teamKey,
+          keychainAccount: cfg.linear?.keychainAccount,
+          fixture: useDemo ? buildDemoLinearRoadmapFixture() : undefined,
+          onUpdated: () => triggerLocalRefresh(),
+        });
+
+  const linearWrite =
+    process.env.DESK_V2_DISABLE_LINEAR === "1"
+      ? undefined
+      : makeLinearWriteAdapter({
+          keychainAccount: cfg.linear?.keychainAccount,
+          fixtureMode: useDemo,
+          getSnapshot: () => linearRoadmap!.getSnapshot(),
+          patchIssue: (issueId, patch) => Boolean(linearRoadmap?.patchIssue?.(issueId, patch)),
+        });
+
+  const handle = createDeskServer(
+    {
+      cfg,
+      guard,
+      store,
+      deviceLookup,
+      hardwareAuth,
+      securitySettings,
+      herdr,
+      feedReader,
+      liveVoiceTailer,
+      askJake,
+      rollover,
+      voice,
+      speakerGate,
+      staleAgyGuard,
+      telemetry,
+      licensePool,
+      tokenLedger30d,
+      quotaBurn,
+      reviewQueue,
+      athenaIndex,
+      linearRoadmap,
+      linearWrite,
+      getRemoteWsClientCount: () => remoteHandle?.getWsClientCount() ?? 0,
+      getRemoteMaxWsBufferedBytes: () => remoteHandle?.getMaxWsBufferedBytes() ?? 0,
+      serverStartedAtMs,
+      serverGitSha,
+      spaceState,
+      promptQueue,
+      checklist,
+      onSnapshot: (snap) => {
+        remoteHandle?.pushExternalSnapshot(snap);
+      },
+      onDeviceRevoked: (deviceId) => {
+        remoteHandle?.sweepRevokedSessions(deviceId);
+      },
+    },
+    { portKind: "local", pollMs: overrides.pollMs ?? (useDemo ? 0 : 2500) }
+  );
+  handleRef = handle;
+
+  if (!useDemo) {
+    telemetry.start();
+    licensePool?.start();
+    tokenLedger30d?.start();
+    athenaIndex?.start();
+    linearRoadmap?.start();
+  }
+  // S8: Vault backup hook is opt-in via config.features.vaultBackup (default false)
+  const vaultBackupTimer = startVaultBackupTimer({
+    enabled: !useDemo && cfg.features?.vaultBackup === true && process.env.DESK_V2_DISABLE_VAULT_BACKUP !== "1",
+  });
+  await handle.refreshSnapshot();
+
+  const actualPort = await new Promise<number>((resolve, reject) => {
+    handle.server.once("error", reject);
+    handle.server.listen(cfg.port, cfg.host, () => {
+      const addr = handle.server.address();
+      resolve(typeof addr === "object" && addr ? addr.port : cfg.port);
+    });
+  });
+
+  // Start optional Tailscale remote listener on 127.0.0.1:<tailnet.port> (e.g. 8766)
+  let remotePort: number | null = null;
+  let remoteUrl: string | null = null;
+  const shouldStartRemote =
+    !useDemo &&
+    cfg.tailnet.enabled &&
+    Boolean(cfg.tailnet.host) &&
+    cfg.tailnet.logins.length > 0 &&
+    cfg.tailnet.port > 0 &&
+    cfg.tailnet.port !== actualPort;
+
+  if (shouldStartRemote) {
+    if (!cfg.privacy?.previewRoots || cfg.privacy.previewRoots.length === 0) {
+      console.warn(
+        "[desk-server] privacy.previewRoots is empty; file preview requests are denied until previewRoots is configured in ~/.desk-v2/config.json."
+      );
+    }
+    remoteHandle = createDeskServer(
+      {
+        cfg,
+        guard,
+        store,
+        deviceLookup,
+        hardwareAuth,
+        securitySettings,
+        herdr,
+        askJake,
+        rollover,
+        voice,
+        speakerGate,
+        staleAgyGuard,
+        telemetry,
+        licensePool,
+        tokenLedger30d,
+        quotaBurn,
+        reviewQueue,
+        linearRoadmap,
+        linearWrite,
+        serverStartedAtMs,
+        serverGitSha,
+        spaceState,
+        promptQueue,
+        checklist,
+        onSnapshot: (snap) => {
+          handle.pushExternalSnapshot(snap);
+        },
+      },
+      { portKind: "remote", pollMs: 0 }
+    );
+    remoteHandle.pushExternalSnapshot(handle.getSnapshot());
+    try {
+      remotePort = await new Promise<number>((resolve, reject) => {
+        remoteHandle!.server.once("error", reject);
+        remoteHandle!.server.listen(cfg.tailnet.port, "127.0.0.1", () => {
+          const addr = remoteHandle!.server.address();
+          resolve(typeof addr === "object" && addr ? addr.port : cfg.tailnet.port);
+        });
+      });
+      const scheme = cfg.tailnet.https ? "https" : "http";
+      remoteUrl = `${scheme}://${cfg.tailnet.host}/`;
+    } catch (err) {
+      await handle.close();
+      store.close();
+      throw err;
+    }
+  }
+
+  const origClose = handle.close;
+  const close = async () => {
+    serverClosed = true;
+    if (hookRetryTimer) {
+      clearTimeout(hookRetryTimer);
+      hookRetryTimer = null;
+    }
+    hookApprovalWatcher?.stop();
+    vaultBackupTimer.stop();
+    if (remoteHandle) {
+      await remoteHandle.close();
+    }
+    await origClose();
+    await speakerGate.close();
+    store.close();
+  };
+
+  return {
+    ...handle,
+    close,
+    port: actualPort,
+    url: `http://${cfg.host}:${actualPort}`,
+    remotePort,
+    remoteUrl,
+  };
+}
+
+export const startDeskServer = startDeskV2;
+
+const isEntry =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isEntry) {
+  const demo = process.argv.includes("--demo") || process.env.DESK_V2_DEMO === "1";
+  const portArgIdx = process.argv.indexOf("--port");
+  const port = portArgIdx >= 0 ? Number(process.argv[portArgIdx + 1]) : undefined;
+
+  startDeskServer({ port, demoFixture: demo })
+    .then((running) => {
+      console.log(`Desk Server listening on ${running.url}${demo ? " (demo fixture)" : " (live Herdr)"}`);
+      if (running.remotePort && running.remoteUrl) {
+        console.log(`Desk Server remote tailnet listening on http://127.0.0.1:${running.remotePort} (${running.remoteUrl})`);
+      }
+      const shutdown = () => {
+        void running.close().then(() => process.exit(0));
+      };
+      process.on("SIGINT", shutdown);
+      process.on("SIGTERM", shutdown);
+    })
+    .catch((err) => {
+      console.error("Desk Server failed to start:", err);
+      process.exit(1);
+    });
+}

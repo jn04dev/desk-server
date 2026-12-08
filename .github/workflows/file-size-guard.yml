@@ -1,0 +1,49 @@
+name: file-size-guard
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+permissions:
+  contents: read
+jobs:
+  file-size-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check file sizes
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: origin/${{ github.base_ref }}
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then base="$PR_BASE"; else base="$PUSH_BASE"; fi
+          zeros=0000000000000000000000000000000000000000 empty=$(git hash-object -t tree /dev/null)
+          # Fall back to the parent commit, or the empty tree when the pushed head has no parent (a one-commit repo) on its
+          # first push; any other root commit is a force-pushed new root.
+          if [ -z "$base" ] || [ "$base" = "$zeros" ] || ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then base=HEAD~1; fi
+          if ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
+            if [ "$EVENT" != push ] || [ "$PUSH_BASE" != "$zeros" ]; then
+              echo "file-size-guard: the pushed head is a new root commit and the commit it replaced is not in this clone; a force-pushed new root needs maintainer review" >&2
+              exit 2
+            fi
+            base=$empty
+          fi
+          # Run the merge-base's copy of the guard and every module beside it (scripts/file_size_guard*.py, not a fixed
+          # list, so that an update which adds a module needs no change here), so a change cannot rewrite the check that judges it.
+          # With no merge base, only the head's own guard could run, so stop.
+          guard=scripts/file_size_guard.py
+          if [ "$base" != "$empty" ]; then
+            if ! mb=$(git merge-base "$base" HEAD); then
+              echo "file-size-guard: no merge base for $base and HEAD; a history without a merge base needs maintainer review" >&2
+              exit 2
+            fi
+            if git show "$mb:$guard" > "$RUNNER_TEMP/file_size_guard.py" 2>/dev/null; then
+              guard="$RUNNER_TEMP/file_size_guard.py"
+              git ls-tree -z --name-only "$mb" scripts/ | while IFS= read -r -d '' f; do  # copies from before the split have no module
+                case "$f" in scripts/file_size_guard*.py) git show "$mb:$f" > "$RUNNER_TEMP/${f#scripts/}" 2>/dev/null || true ;; esac
+              done
+            fi
+          fi
+          python3 "$guard" ci --base "$base"

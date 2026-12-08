@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ENTRY="${ROOT}/packages/server/dist/index.js"
+PORT="8765"
+DEMO="0"
+
+usage() {
+  echo "Usage: desk-server [--port <1-65535>] [--demo]" >&2
+  exit 2
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --port)
+      if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ || "$2" -lt 1 || "$2" -gt 65535 ]]; then
+        usage
+      fi
+      PORT="$2"
+      shift 2
+      ;;
+    --demo)
+      DEMO="1"
+      shift
+      ;;
+    -h|--help)
+      usage
+      ;;
+    *)
+      echo "desk-server: unknown argument: $1" >&2
+      usage
+      ;;
+  esac
+done
+
+if [[ ! -f "${ENTRY}" ]]; then
+  echo "desk-server: server build missing at ${ENTRY}; run 'pnpm build' first." >&2
+  exit 1
+fi
+
+if [[ "${DEMO}" == "1" ]]; then
+  exec node "${ENTRY}" --port "${PORT}" --demo
+else
+  exec node "${ENTRY}" --port "${PORT}"
+fi

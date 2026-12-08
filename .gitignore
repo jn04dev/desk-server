@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.desk-v2/
+*.db
+*.db-shm
+*.db-wal
+*.log
+.DS_Store
+coverage/
+*.tsbuildinfo
+bin/desk-audio-bridge
+__pycache__/
+*.pyc

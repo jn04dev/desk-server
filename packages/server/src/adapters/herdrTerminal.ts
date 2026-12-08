@@ -1,0 +1,579 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { Effect } from "effect";
+import {
+  TERMINAL_ALLOWED_KEYS,
+  type AgentKind,
+  type Pane,
+  type PaneStatus,
+  type PermissionPrompt,
+  type PromptOption,
+  type SendPromptResponse,
+  type Space,
+  type TerminalAllowedKey,
+  type TerminalFormat,
+  type TerminalInputResponse,
+  type TerminalReadResponse,
+  type TerminalSource,
+} from "@desk-v2/schema";
+import {
+  refuseControlChars,
+  sanitizeAnsiForDisplay,
+  sanitizeForDisplay,
+  stripAnsi,
+} from "../privacy.js";
+import type { EventStoreApi } from "../store/sqlite.js";
+import { extractExecErrorDetail } from "./permissionKeys.js";
+import {
+  makePermissionResponder,
+  PROMPT_ALREADY_ANSWERED_ERROR,
+  PROMPT_CHANGED_ERROR,
+  PROMPT_IDENTITY_REQUIRED_ERROR,
+  STILL_BLOCKED_PERMISSION_ERROR,
+  UNCERTAIN_PERMISSION_VERIFY_ERROR,
+  type RespondPermissionInput,
+} from "./permissionResponder.js";
+
+export {
+  extractExecErrorDetail,
+  PROMPT_ALREADY_ANSWERED_ERROR,
+  PROMPT_CHANGED_ERROR,
+  PROMPT_IDENTITY_REQUIRED_ERROR,
+  STILL_BLOCKED_PERMISSION_ERROR,
+  UNCERTAIN_PERMISSION_VERIFY_ERROR,
+  type RespondPermissionInput,
+};
+
+const execFileAsync = promisify(execFile);
+
+const PANE_ID_RE = /^w[A-Za-z0-9]+:p[A-Za-z0-9]+$/;
+const TERMINAL_ALLOWED_KEYS_SET = new Set<string>(TERMINAL_ALLOWED_KEYS);
+const MAX_TERMINAL_INPUT_CHARS = 4000;
+const MAX_TERMINAL_INPUT_KEYS = 32;
+
+export const BLOCKED_BY_PERMISSION_ERROR =
+  "This Space is waiting on a permission approval. Approve or deny the prompt above first.";
+
+const BLOCKED_ERROR_RE =
+  /\bagent_blocked\b|waiting for (?:input|approval|permission)|permission approval|approval prompt|pane is (?:currently )?blocked|already blocked|not ready/i;
+
+export function isBlockedByPermissionError(detail: string): boolean {
+  return BLOCKED_ERROR_RE.test(detail);
+}
+
+function formatSentWrapper(userName: string, text: string): string {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  return `${userName} (via Desk v2, ${hh}:${mm}): "${text}"`;
+}
+
+export interface HerdrRuntimeState {
+  livePaneIds: Set<string>;
+  blockedPermissionPaneIds: Set<string>;
+  paneStateSeqs: Map<string, string>;
+  lastSnapshotAt: number;
+  readonly visiblePromptCache: Map<
+    string,
+    {
+      status: PaneStatus;
+      cacheKey: string;
+      fetchedAt: number;
+      snippet: string;
+      promptFingerprint: string;
+      options: ReadonlyArray<PromptOption>;
+      allowOther: boolean;
+      hasVisiblePrompt: boolean;
+      hintIsPrivate: boolean;
+    }
+  >;
+}
+
+export function makeHerdrTerminalActions(ctx: {
+  readonly herdrBin: string;
+  readonly userName: string;
+  readonly store: EventStoreApi;
+  readonly stateDir?: string;
+  readonly permissionPostSendWaitMs: number;
+  readonly state: HerdrRuntimeState;
+  readonly isRetiredPane: (pane: Pick<Pane, "role" | "title">) => boolean;
+  readonly verifyLiveAgentPane: (
+    paneId: string
+  ) => Promise<{ ok: boolean; agent: AgentKind; status: PaneStatus; stateSeq: string | null }>;
+  readonly fixture?: {
+    spaces: ReadonlyArray<Space>;
+    permissions: ReadonlyArray<PermissionPrompt>;
+    terminals?: Record<string, string>;
+  };
+}) {
+  const {
+    herdrBin,
+    userName,
+    store,
+    stateDir,
+    permissionPostSendWaitMs,
+    state,
+    isRetiredPane,
+    verifyLiveAgentPane,
+    fixture,
+  } = ctx;
+  const permissionResponder = makePermissionResponder({
+    herdrBin,
+    store,
+    stateDir,
+    permissionPostSendWaitMs,
+    state,
+    isRetiredPane,
+    verifyLiveAgentPane,
+    fixture,
+  });
+
+  return {
+    sendPrompt(
+      paneId: string,
+      text: string,
+      requestId: string,
+      audit?: {
+        readonly deviceId?: string | null;
+        readonly portKind?: "local" | "remote";
+        readonly spaceKey?: string | null;
+        readonly isPrivate?: boolean;
+      }
+    ): Effect.Effect<SendPromptResponse> {
+      const auditActor = {
+        deviceId: audit?.deviceId ?? null,
+        portKind: audit?.portKind ?? "local",
+        isPrivate: audit?.isPrivate ?? true,
+      } as const;
+      const auditSpaceKey = audit?.spaceKey ?? null;
+      return Effect.gen(function* () {
+        if (!PANE_ID_RE.test(paneId)) {
+          return { delivered: false, paneId, refused: true, error: "invalid pane id" };
+        }
+        const trimmed = text.trim();
+        if (!trimmed) {
+          return { delivered: false, paneId, refused: true, error: "nothing to send" };
+        }
+        if (!requestId || !requestId.trim()) {
+          return { delivered: false, paneId, refused: true, error: "requestId is required" };
+        }
+        const cached = store.getDedupe<SendPromptResponse>("send", requestId);
+        if (cached) return cached;
+
+        const wrapped = formatSentWrapper(userName, trimmed);
+        const bad = refuseControlChars(trimmed, wrapped);
+        if (bad) {
+          return { delivered: false, paneId, refused: true, error: `prompt refused: contains ${bad}` };
+        }
+        if (wrapped.startsWith("-")) {
+          return { delivered: false, paneId, refused: true, error: "prompt refused: leading dash" };
+        }
+
+        if (fixture) {
+          const matchedPane = fixture.spaces
+            .flatMap((s) => s.panes)
+            .find((p) => p.paneId === paneId && !isRetiredPane(p));
+          if (!matchedPane) {
+            return { delivered: false, paneId, refused: true, error: `pane ${paneId} is not live` };
+          }
+          const isBlocked =
+            state.lastSnapshotAt > 0
+              ? state.blockedPermissionPaneIds.has(paneId)
+              : fixture.permissions.some((perm) => perm.paneId === paneId) ||
+                matchedPane.status === "blocked" ||
+                matchedPane.status === "waiting";
+          if (isBlocked) {
+            const blockedRes: SendPromptResponse = {
+              delivered: false,
+              paneId,
+              refused: true,
+              blockedByPermission: true,
+              reason: "blocked_by_permission",
+              uncertain: false,
+              error: BLOCKED_BY_PERMISSION_ERROR,
+            };
+            store.logEvent(
+              "send",
+              auditSpaceKey,
+              `Prompt to ${paneId}: blocked by permission`,
+              {
+                paneId,
+                delivered: false,
+                reason: blockedRes.reason,
+                error: blockedRes.error,
+              },
+              auditActor
+            );
+            return blockedRes;
+          }
+          const res: SendPromptResponse = { delivered: true, paneId };
+          store.setDedupe("send", requestId, res);
+          store.logEvent("send", auditSpaceKey, `Sent prompt to ${paneId}`, { paneId, chars: trimmed.length }, auditActor);
+          return res;
+        }
+
+        if (Date.now() - state.lastSnapshotAt > 20000 || !state.livePaneIds.has(paneId)) {
+          return {
+            delivered: false,
+            paneId,
+            refused: true,
+            error: `pane ${paneId} is not an active agent pane in the latest snapshot`,
+          };
+        }
+
+        if (state.blockedPermissionPaneIds.has(paneId)) {
+          const blockedRes: SendPromptResponse = {
+            delivered: false,
+            paneId,
+            refused: true,
+            blockedByPermission: true,
+            reason: "blocked_by_permission",
+            uncertain: false,
+            error: BLOCKED_BY_PERMISSION_ERROR,
+          };
+          store.logEvent(
+            "send",
+            auditSpaceKey,
+            `Prompt to ${paneId}: blocked by permission`,
+            {
+              paneId,
+              delivered: false,
+              reason: blockedRes.reason,
+              error: blockedRes.error,
+            },
+            auditActor
+          );
+          return blockedRes;
+        }
+
+        let rawDetail = "";
+        const res: SendPromptResponse = yield* Effect.tryPromise({
+          try: async () => {
+            await execFileAsync(herdrBin, ["agent", "prompt", paneId, wrapped], { timeout: 10000 });
+            return { delivered: true, paneId } satisfies SendPromptResponse;
+          },
+          catch: (err) => {
+            const { detail, timedOut } = extractExecErrorDetail(err);
+            rawDetail = detail;
+            if (isBlockedByPermissionError(detail)) {
+              state.blockedPermissionPaneIds.add(paneId);
+              return {
+                delivered: false,
+                paneId,
+                refused: true,
+                blockedByPermission: true,
+                reason: "blocked_by_permission",
+                uncertain: false,
+                error: BLOCKED_BY_PERMISSION_ERROR,
+              } satisfies SendPromptResponse;
+            }
+            if (timedOut) {
+              return {
+                delivered: false,
+                paneId,
+                uncertain: true,
+                reason: "timeout",
+                error: "uncertain: prompt timed out; inspect the pane before retrying",
+              } satisfies SendPromptResponse;
+            }
+            return {
+              delivered: false,
+              paneId,
+              uncertain: false,
+              reason: "herdr_error",
+              error: detail ? `herdr agent prompt failed: ${detail}` : "herdr agent prompt failed",
+            } satisfies SendPromptResponse;
+          },
+        }).pipe(Effect.merge);
+
+        // Cache only delivered or uncertain outcomes so definite failures can be retried cleanly
+        if (res.delivered || res.uncertain) {
+          store.setDedupe("send", requestId, res);
+        }
+        store.logEvent(
+          "send",
+          auditSpaceKey,
+          `Prompt to ${paneId}: ${res.delivered ? "delivered" : res.reason ?? "failed"}`,
+          {
+            paneId,
+            delivered: res.delivered,
+            ...(res.reason ? { reason: res.reason } : {}),
+            ...(res.error ? { error: res.error } : {}),
+            ...(rawDetail && rawDetail !== res.error ? { stderr: rawDetail } : {}),
+          },
+          auditActor
+        );
+        return res;
+      });
+    },
+
+    respondPermission: permissionResponder.respondPermission,
+
+    readTerminal(paneId: string, lines = 80): Effect.Effect<TerminalReadResponse> {
+      return Effect.gen(function* () {
+        if (!PANE_ID_RE.test(paneId)) {
+          return { ok: false, paneId, lines: "", local: true, error: "invalid pane id" };
+        }
+        const safeLines = Math.max(10, Math.min(200, Math.floor(Number.isFinite(lines) ? lines : 80)));
+        if (fixture) {
+          const text = fixture.terminals?.[paneId] ?? `[fixture terminal output for ${paneId}]`;
+          return {
+            ok: true,
+            paneId,
+            lines: sanitizeForDisplay(stripAnsi(text)),
+            local: true,
+            format: "text" as const,
+            source: "recent" as const,
+          } satisfies TerminalReadResponse;
+        }
+        return yield* Effect.tryPromise({
+          try: async () => {
+            const { stdout } = await execFileAsync(
+              herdrBin,
+              ["agent", "read", paneId, "--source", "recent", "--lines", String(safeLines), "--format", "text"],
+              { timeout: 6000, maxBuffer: 1024 * 1024 }
+            );
+            let finalOut = stdout;
+            let usedSource: TerminalSource = "recent";
+            // Alternate-screen TUI dialogs (e.g. agy permission/trust prompts) return empty on --source recent.
+            if (!finalOut.trim()) {
+              const vis = await execFileAsync(
+                herdrBin,
+                ["pane", "read", paneId, "--source", "visible", "--format", "text"],
+                { timeout: 6000, maxBuffer: 1024 * 1024 }
+              ).catch(() => null);
+              if (vis && vis.stdout.trim()) {
+                finalOut = vis.stdout;
+                usedSource = "visible";
+              }
+            }
+            return {
+              ok: true,
+              paneId,
+              lines: sanitizeForDisplay(stripAnsi(finalOut)),
+              local: true,
+              format: "text" as const,
+              source: usedSource,
+            } satisfies TerminalReadResponse;
+          },
+          catch: (err) => ({
+            ok: false,
+            paneId,
+            lines: "",
+            local: true,
+            format: "text" as const,
+            source: "recent" as const,
+            error: extractExecErrorDetail(err).detail,
+          } satisfies TerminalReadResponse),
+        }).pipe(Effect.merge);
+      });
+    },
+
+    readPaneTerminal(
+      paneId: string,
+      readOpts: { format?: TerminalFormat; source?: TerminalSource; lines?: number } = {}
+    ): Effect.Effect<TerminalReadResponse> {
+      return Effect.gen(function* () {
+        if (!PANE_ID_RE.test(paneId)) {
+          return { ok: false, paneId, lines: "", local: true, error: "invalid pane id" };
+        }
+        const format: TerminalFormat = readOpts.format === "ansi" ? "ansi" : "text";
+        const source: TerminalSource = readOpts.source === "visible" ? "visible" : "recent";
+        const rawLines = readOpts.lines ?? 80;
+        const safeLines = Math.max(10, Math.min(200, Math.floor(Number.isFinite(rawLines) ? rawLines : 80)));
+        const cleanOutput = (raw: string) =>
+          format === "ansi" ? sanitizeAnsiForDisplay(raw) : sanitizeForDisplay(stripAnsi(raw));
+
+        if (fixture) {
+          const text = fixture.terminals?.[paneId] ?? `[fixture terminal output for ${paneId}]`;
+          return {
+            ok: true,
+            paneId,
+            lines: cleanOutput(text),
+            local: true,
+            format,
+            source,
+          } satisfies TerminalReadResponse;
+        }
+        const args = ["pane", "read", paneId, "--source", source, "--format", format];
+        if (source === "recent") {
+          args.push("--lines", String(safeLines));
+        }
+        return yield* Effect.tryPromise({
+          try: async () => {
+            const { stdout } = await execFileAsync(herdrBin, args, {
+              timeout: 6000,
+              maxBuffer: 1024 * 1024,
+            });
+            return {
+              ok: true,
+              paneId,
+              lines: cleanOutput(stdout),
+              local: true,
+              format,
+              source,
+            } satisfies TerminalReadResponse;
+          },
+          catch: (err) => ({
+            ok: false,
+            paneId,
+            lines: "",
+            local: true,
+            format,
+            source,
+            error: extractExecErrorDetail(err).detail,
+          }),
+        }).pipe(Effect.merge);
+      });
+    },
+
+    sendTerminalInput(
+      paneId: string,
+      input: {
+        text?: string;
+        keys?: ReadonlyArray<TerminalAllowedKey>;
+        requestId?: string;
+        dedupeScope?: string;
+        verifyLiveAgent?: boolean;
+        deviceId?: string | null;
+        portKind?: "local" | "remote";
+        spaceKey?: string | null;
+        isPrivate?: boolean;
+      }
+    ): Effect.Effect<TerminalInputResponse> {
+      const auditActor = {
+        deviceId: input.deviceId ?? null,
+        portKind: input.portKind ?? (input.verifyLiveAgent ? "remote" : "local"),
+        isPrivate: input.isPrivate ?? true,
+      } as const;
+      const auditSpaceKey = input.spaceKey ?? null;
+      return Effect.gen(function* () {
+        if (!PANE_ID_RE.test(paneId)) {
+          return { ok: false, paneId, refused: true, error: "invalid pane id" };
+        }
+        const text = typeof input.text === "string" ? input.text : "";
+        const keys = Array.isArray(input.keys) ? input.keys : [];
+        const cleanReqId = typeof input.requestId === "string" ? input.requestId.trim() : "";
+        const dedupeKey = cleanReqId ? `${input.dedupeScope ?? paneId}:${paneId}:${cleanReqId}` : "";
+        if (dedupeKey) {
+          const cached = store.getDedupe<TerminalInputResponse>("terminal_input", dedupeKey);
+          if (cached) return cached;
+        }
+        if (!text && keys.length === 0) {
+          return { ok: false, paneId, refused: true, error: "text or keys is required" };
+        }
+        if (text.length > MAX_TERMINAL_INPUT_CHARS) {
+          return { ok: false, paneId, refused: true, error: `text exceeds ${MAX_TERMINAL_INPUT_CHARS} character limit` };
+        }
+        if (text) {
+          const bad = refuseControlChars(text);
+          if (bad) {
+            return { ok: false, paneId, refused: true, error: `terminal input refused: contains ${bad}` };
+          }
+        }
+        if (keys.length > MAX_TERMINAL_INPUT_KEYS) {
+          return { ok: false, paneId, refused: true, error: `at most ${MAX_TERMINAL_INPUT_KEYS} keys allowed per request` };
+        }
+        for (const k of keys) {
+          if (!TERMINAL_ALLOWED_KEYS_SET.has(k)) {
+            return { ok: false, paneId, refused: true, error: `disallowed key: ${sanitizeForDisplay(String(k))}` };
+          }
+        }
+
+        if (fixture) {
+          const matchedPane = fixture.spaces
+            .flatMap((s) => s.panes)
+            .find((p) => p.paneId === paneId && !isRetiredPane(p));
+          if (!matchedPane) {
+            return { ok: false, paneId, refused: true, error: `pane ${paneId} is not live` };
+          }
+          if (
+            input.verifyLiveAgent &&
+            (matchedPane.agent === "shell" || matchedPane.agent === "unknown" || matchedPane.status === "stopped")
+          ) {
+            return { ok: false, paneId, refused: true, error: `pane ${paneId} is not a live agent process` };
+          }
+          const res: TerminalInputResponse = { ok: true, paneId };
+          if (dedupeKey) store.setDedupe("terminal_input", dedupeKey, res);
+          store.logEvent(
+            "terminal_input",
+            auditSpaceKey,
+            `Terminal input to ${paneId}`,
+            {
+              paneId,
+              textChars: text.length,
+              keyCount: keys.length,
+            },
+            auditActor
+          );
+          return res;
+        }
+
+        if (Date.now() - state.lastSnapshotAt > 20000 || !state.livePaneIds.has(paneId)) {
+          return {
+            ok: false,
+            paneId,
+            refused: true,
+            error: `pane ${paneId} is not an active pane in the latest snapshot`,
+          };
+        }
+
+        if (input.verifyLiveAgent) {
+          const liveCheck = yield* Effect.promise(() => verifyLiveAgentPane(paneId));
+          if (!liveCheck.ok) {
+            return {
+              ok: false,
+              paneId,
+              refused: true,
+              error: `pane ${paneId} is no longer running a live agent process`,
+            };
+          }
+        }
+
+        let textDelivered = false;
+        const res: TerminalInputResponse = yield* Effect.tryPromise({
+          try: async () => {
+            if (text) {
+              await execFileAsync(herdrBin, ["pane", "send-text", paneId, text], { timeout: 6000 });
+              textDelivered = true;
+            }
+            if (keys.length > 0) {
+              await execFileAsync(herdrBin, ["pane", "send-keys", paneId, ...keys], { timeout: 6000 });
+            }
+            return { ok: true, paneId } satisfies TerminalInputResponse;
+          },
+          catch: (err) => {
+            const { detail } = extractExecErrorDetail(err);
+            return {
+              ok: false,
+              paneId,
+              error: sanitizeForDisplay(
+                textDelivered
+                  ? `text delivered but key send failed: ${detail}`
+                  : `herdr pane input failed: ${detail}`
+              ),
+            };
+          },
+        }).pipe(Effect.merge);
+
+        if ((res.ok || textDelivered) && dedupeKey) {
+          store.setDedupe("terminal_input", dedupeKey, res);
+        }
+        store.logEvent(
+          "terminal_input",
+          auditSpaceKey,
+          `Terminal input to ${paneId}: ${res.ok ? "ok" : "failed"}`,
+          {
+            paneId,
+            textChars: text.length,
+            keyCount: keys.length,
+            ok: res.ok,
+            ...(res.error ? { error: res.error } : {}),
+          },
+          auditActor
+        );
+        return res;
+      });
+    },
+  };
+}

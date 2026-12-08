@@ -1,0 +1,692 @@
+import crypto from "node:crypto";
+import { Context, Effect, Layer } from "effect";
+import type WebSocket from "ws";
+import {
+  TICKET_PREFIX,
+  VOICE_SUBPROTOCOL,
+  type DeskSnapshot,
+  type VoiceEngineStatus,
+  type VoiceMode,
+} from "@desk-v2/schema";
+import { defaultNativeCliConfig, type VoiceConfig } from "../config.js";
+import { isSpacePrivateForRemote } from "../remotePrivacy.js";
+import { timingSafeEqualHex, type PortKind } from "../security/guard.js";
+import type { EventStoreApi } from "../store/sqlite.js";
+import type { AskJakeAdapterApi } from "../adapters/askJake.js";
+import type { HerdrAdapterApi } from "../adapters/herdr.js";
+import { createVoiceEngine, type VoiceEngine } from "./engines.js";
+import {
+  createNativeCliController,
+  defaultIsPidAlive,
+  findActiveAgyVoicePane,
+  NativeCliVoiceEngine,
+  readAudioRestoreState,
+  readMacAudioRoute,
+  recoverStaleAudioStateDetailed,
+  restoreMacAudioRoute,
+  ROUTER_AGY_VOICE_ERROR,
+  validateNativeCliTarget,
+  withAudioRouteFileLock,
+  type NativeCliController,
+  type NativeCliExecDeps,
+} from "./nativeCliEngine.js";
+import {
+  createVoiceConfirmationBook,
+  createVoiceDiagnosticsLogger,
+  resolveSpaceTarget,
+  sanitizeVoiceClientMeta,
+  type VoiceClientMetadata,
+  type VoiceDiagnosticsLogger,
+} from "./voiceDiagnostics.js";
+import {
+  attachVoiceWebSocketSession,
+  type AttachedVoiceSessionHandle,
+  type VoiceTicketRecord,
+} from "./voiceSession.js";
+import { formatStaleAgyVoiceError, type StaleAgyGuardApi } from "./staleAgyGuard.js";
+import type { SpeakerGateController } from "./speakerVerifier.js";
+
+const TICKET_TTL_MS = 30_000;
+const MAX_TICKETS = 64;
+const MAX_SESSIONS = 4;
+
+export interface VoiceServiceApi {
+  readonly engineStatus: () => Promise<VoiceEngineStatus>;
+  readonly getStatusPayload: (origin: string, portKind?: PortKind) => Promise<Record<string, unknown>>;
+  readonly handlePost: (
+    body: Record<string, unknown>,
+    origin: string,
+    portKind: PortKind,
+    clientMeta?: VoiceClientMetadata
+  ) => Promise<Record<string, unknown>>;
+  readonly consumeTicket: (
+    ticket: string,
+    portKind: PortKind,
+    origin: string
+  ) => VoiceTicketRecord | null;
+  readonly attachSession: (
+    ws: WebSocket,
+    ticket: VoiceTicketRecord,
+    liveCheck?: () => boolean,
+    wsClientMeta?: VoiceClientMetadata
+  ) => void;
+  readonly revokeOrigin: (origin: string) => void;
+  readonly getActiveSessionCount?: () => number;
+  readonly getActiveTargetPaneIds?: () => ReadonlySet<string>;
+  readonly stop: () => void;
+  readonly stopAsync: () => Promise<void>;
+}
+
+export class VoiceService extends Context.Tag("@desk-v2/VoiceService")<VoiceService, VoiceServiceApi>() {}
+
+export function makeVoiceService(opts: {
+  cfg: VoiceConfig;
+  userName: string;
+  stateDir?: string;
+  getSnapshot: () => DeskSnapshot;
+  herdr: HerdrAdapterApi;
+  askJake: AskJakeAdapterApi;
+  store?: EventStoreApi;
+  stderrLog?: (line: string) => void;
+  engineFactory?: (cfg: VoiceConfig) => VoiceEngine;
+  nativeCliController?: NativeCliController;
+  nativeCliDeps?: NativeCliExecDeps;
+  staleAgyGuard?: StaleAgyGuardApi;
+  speakerGate?: SpeakerGateController;
+  clock?: () => number;
+}): VoiceServiceApi {
+  const clock = opts.clock ?? Date.now;
+  const stateDir = opts.stateDir ?? "/tmp/desk-v2-audio";
+  const logger: VoiceDiagnosticsLogger =
+    opts.nativeCliDeps?.logger ??
+    createVoiceDiagnosticsLogger({ store: opts.store, stderrLog: opts.stderrLog });
+  const staleAgyGuard = opts.staleAgyGuard ?? opts.nativeCliDeps?.staleAgyGuard;
+  const nativeDeps: NativeCliExecDeps = {
+    ...(opts.nativeCliDeps ?? {}),
+    ...(staleAgyGuard ? { staleAgyGuard } : {}),
+    ...(!opts.nativeCliDeps?.speakerVerifier && opts.speakerGate
+      ? {
+          speakerVerifier: (sessionId: string) =>
+            opts.speakerGate!.createSessionVerifier({ sessionId, logger }),
+        }
+      : {}),
+    logger,
+  };
+  const nativeCfg = opts.cfg.nativeCli ?? defaultNativeCliConfig();
+  const nativeController =
+    opts.nativeCliController ??
+    createNativeCliController({
+      stateDir,
+      nativeCfg,
+      deps: nativeDeps,
+    });
+  const engineFactory =
+    opts.engineFactory ??
+    ((cfg: VoiceConfig) =>
+      cfg.engine === "native_cli"
+        ? new NativeCliVoiceEngine(cfg, stateDir, opts.getSnapshot, nativeController, nativeDeps)
+        : createVoiceEngine(cfg));
+
+  const tickets = new Map<string, VoiceTicketRecord>();
+  const confirmBook = createVoiceConfirmationBook({ getSnapshot: opts.getSnapshot, clock });
+  const sessions = new Map<string, AttachedVoiceSessionHandle>();
+  const sessionTargetPanes = new Map<string, string>();
+  let stopping = false;
+
+  const prune = () => {
+    const now = clock();
+    for (const [k, v] of tickets) {
+      if (now - v.createdAt >= TICKET_TTL_MS) tickets.delete(k);
+    }
+    confirmBook.prune();
+  };
+
+  const isCloudVoiceConfigured = () =>
+    opts.cfg.engine === "gemini_live" || opts.cfg.engine === "native_cli";
+  const isNativeCliConfigured = () => opts.cfg.engine === "native_cli";
+
+  const listTargets = (excludeLocal = false) => {
+    const snap = opts.getSnapshot();
+    const sorted = [...snap.spaces].sort((a, b) =>
+      a.isAthena === b.isAthena ? a.number - b.number : a.isAthena ? -1 : 1
+    );
+    if (isNativeCliConfigured()) {
+      const out: Array<{ spaceKey: string; label: string; paneId: string; isAthena: boolean }> = [];
+      for (const s of sorted) {
+        const match = validateNativeCliTarget([s], s.spaceKey, null, excludeLocal);
+        if (match.ok) {
+          out.push({
+            spaceKey: match.target.spaceKey,
+            label: match.target.label,
+            paneId: match.target.paneId,
+            isAthena: match.target.isAthena,
+          });
+        }
+      }
+      return out;
+    }
+    return sorted
+      .filter((s) => s.primaryPaneId && (!excludeLocal || !isSpacePrivateForRemote(s)))
+      .map((s) => ({
+        spaceKey: s.spaceKey,
+        label: s.label,
+        paneId: s.primaryPaneId!,
+        isAthena: s.isAthena,
+      }));
+  };
+
+  const resolveConfirmation = async (
+    confirmId: string,
+    approved: boolean,
+    origin: string
+  ): Promise<Record<string, unknown>> => {
+    const entry = confirmBook.takeForOrigin(confirmId, origin);
+    if (!entry) {
+      return { ok: false, error: "confirmation expired or not found" };
+    }
+    if (!approved) {
+      return {
+        ok: true,
+        kind: entry.confirm.kind,
+        cancelled: true,
+        decisionId: entry.confirm.decisionId ?? undefined,
+      };
+    }
+    if (entry.confirm.kind === "send") {
+      if (!entry.confirm.paneId) {
+        return { ok: false, kind: "send", delivered: false, error: "missing target pane" };
+      }
+      const res = await Effect.runPromise(
+        opts.herdr.sendPrompt(entry.confirm.paneId, entry.confirm.text, entry.requestId)
+      );
+      return { ok: res.delivered, kind: "send", label: entry.confirm.space, ...res };
+    }
+    const res = await Effect.runPromise(
+      opts.askJake.answerDecision(
+        entry.confirm.decisionId ?? "",
+        entry.confirm.text,
+        entry.confirm.yes,
+        entry.requestId
+      )
+    );
+    return { ok: res.recorded, kind: "decision", ...res };
+  };
+
+  const stopAsync = async (): Promise<void> => {
+    stopping = true;
+    tickets.clear();
+    confirmBook.clear();
+    const active = Array.from(sessions.values());
+    sessions.clear();
+    sessionTargetPanes.clear();
+    await Promise.all(active.map((s) => s.closeAsync(1001, "Desk v2 stopping")));
+    await nativeController.forceCloseActive();
+  };
+
+  return {
+    async engineStatus() {
+      return engineFactory(opts.cfg).status();
+    },
+
+    async getStatusPayload(origin, portKind = "local") {
+      prune();
+      const [eng, audioRoute] = await Promise.all([
+        engineFactory(opts.cfg).status(false),
+        readMacAudioRoute(nativeCfg.switchAudioBin, {
+          execFile: nativeDeps.execFile,
+          platform: nativeDeps.platform,
+        }),
+      ]);
+      const excludeLocal = portKind === "remote" || eng.isCloud;
+      const targets = listTargets(excludeLocal);
+      return {
+        enabled: opts.cfg.enabled,
+        engine: eng,
+        audioRoute,
+        idleResetS: opts.cfg.idleResetS,
+        sampleRateIn: opts.cfg.sampleRateIn,
+        sampleRateOut: opts.cfg.sampleRateOut,
+        activeSessions: sessions.size,
+        defaultTarget: targets[0] ?? null,
+        targets,
+        pendingConfirmations: confirmBook.listForOrigin(origin),
+      };
+    },
+
+    async handlePost(body, origin, portKind, clientMeta) {
+      const action = String(body.action ?? "session");
+      const blockLocal = portKind === "remote" || isCloudVoiceConfigured();
+      const safeClientMeta = sanitizeVoiceClientMeta(clientMeta);
+      if (action === "session") {
+        if (!opts.cfg.enabled || stopping) {
+          logger.log({
+            kind: "voice_session_rejected",
+            spaceKey: null,
+            summary: "Voice session rejected: voice mode is unavailable",
+            payload: { portKind, engine: opts.cfg.engine, reason: "disabled_or_stopping" },
+            level: "warn",
+          });
+          return { ok: false, error: "Voice mode is unavailable" };
+        }
+        prune();
+        if (tickets.size >= MAX_TICKETS) {
+          const oldest = [...tickets.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt)[0];
+          if (oldest) tickets.delete(oldest[0]);
+        }
+        const reqSpaceKey = typeof body.spaceKey === "string" ? body.spaceKey : null;
+        const reqPaneId = typeof body.paneId === "string" ? body.paneId : null;
+        const explicitTarget = Boolean(reqSpaceKey || reqPaneId);
+        const takeover = body.takeover === true;
+        let target: ReturnType<typeof resolveSpaceTarget> = null;
+
+        if (isNativeCliConfigured()) {
+          const validated = validateNativeCliTarget(
+            opts.getSnapshot().spaces,
+            reqSpaceKey,
+            reqPaneId,
+            blockLocal
+          );
+          if (!validated.ok) {
+            logger.log({
+              kind: "voice_session_rejected",
+              spaceKey: reqSpaceKey,
+              summary: `Native CLI voice rejected: ${validated.error}`,
+              payload: {
+                portKind,
+                reqPaneId,
+                reason: validated.error === ROUTER_AGY_VOICE_ERROR ? "router_agy_unsupported" : "invalid_target",
+              },
+              level: "warn",
+            });
+            return { ok: false, error: validated.error };
+          }
+          target = validated.target;
+          if (staleAgyGuard) {
+            const staleCheck = await staleAgyGuard.checkPaneForVoice(target.paneId, target.label);
+            if (staleCheck.stale) {
+              const errMsg = formatStaleAgyVoiceError(target.label);
+              logger.log({
+                kind: "voice_session_rejected",
+                spaceKey: target.spaceKey,
+                summary: `Native CLI voice blocked: stale agy binary on ${target.label} (${target.paneId})`,
+                payload: {
+                  portKind,
+                  targetPaneId: target.paneId,
+                  pid: staleCheck.pid,
+                  reason: staleCheck.reason ?? "stale_agy_binary",
+                },
+                level: "warn",
+              });
+              return { ok: false, staleAgyBinary: true, error: errMsg };
+            }
+          }
+          const activeMac = await findActiveAgyVoicePane({
+            spaces: opts.getSnapshot().spaces,
+            preferredPaneId: target.paneId,
+            herdrBin: nativeCfg.herdrBin,
+            execFile: nativeDeps.execFile,
+          });
+          if (activeMac?.isPrivate) {
+            logger.log({
+              kind: "voice_session_rejected",
+              spaceKey: null,
+              summary: "Native CLI voice blocked: Mac Live Voice is active in a private Space",
+              payload: { portKind, targetPaneId: target.paneId, reason: "private_mac_voice_active" },
+              level: "warn",
+            });
+            return {
+              ok: false,
+              error: "Live Voice is already active on your Mac in a private Space. Hang up on the Mac first.",
+            };
+          }
+          const hasExistingNative = sessions.size > 0 || nativeController.getActiveSession() !== null;
+          if (hasExistingNative) {
+            if (takeover) {
+              tickets.clear();
+              const existing = Array.from(sessions.values());
+              await Promise.all(existing.map((s) => s.closeAsync(1000, "taken over by another device")));
+              await nativeController.forceCloseActive();
+            } else {
+              logger.log({
+                kind: "voice_session_rejected",
+                spaceKey: target.spaceKey,
+                summary: `Native CLI voice busy on another device (${target.label})`,
+                payload: { portKind, targetPaneId: target.paneId, reason: "desk_session_active" },
+                level: "warn",
+              });
+              return {
+                ok: false,
+                busy: true,
+                error:
+                  "Native Live Voice is already active on another device. Stop it first or pass takeover: true.",
+              };
+            }
+          } else if (activeMac && !takeover) {
+            logger.log({
+              kind: "voice_session_rejected",
+              spaceKey: activeMac.spaceKey,
+              summary: `Native CLI voice busy: Mac agy Live Voice already active in ${activeMac.label}`,
+              payload: {
+                portKind,
+                targetPaneId: target.paneId,
+                activePaneId: activeMac.paneId,
+                activeLabel: activeMac.label,
+                reason: "mac_voice_active",
+              },
+              level: "warn",
+            });
+            return {
+              ok: false,
+              busy: true,
+              error: `Live Voice is already active on your Mac in ${activeMac.label}. Hang up on the Mac first, or tap Take Over to move it to this device.`,
+            };
+          }
+        } else {
+          const rawTarget = resolveSpaceTarget(opts.getSnapshot().spaces, reqSpaceKey, reqPaneId, false);
+          if (explicitTarget && !rawTarget) {
+            return { ok: false, error: "That Space is not live." };
+          }
+          if (rawTarget) {
+            const rawSpace = opts.getSnapshot().spaces.find((s) => s.spaceKey === rawTarget.spaceKey);
+            const isPrivate = rawTarget.local || isSpacePrivateForRemote(rawSpace);
+            if (isPrivate && blockLocal) {
+              if (explicitTarget || !resolveSpaceTarget(opts.getSnapshot().spaces, null, null, true)) {
+                return {
+                  ok: false,
+                  error: isCloudVoiceConfigured()
+                    ? "Private local Spaces are blocked from cloud voice (Gemini Live)."
+                    : "Private local Spaces are unavailable on remote voice.",
+                };
+              }
+            }
+          }
+          target = resolveSpaceTarget(opts.getSnapshot().spaces, reqSpaceKey, reqPaneId, blockLocal);
+        }
+        const ticket = crypto.randomBytes(24).toString("hex");
+        const sessionId = crypto.randomBytes(8).toString("hex");
+        const mode: VoiceMode = body.mode === "dictate" ? "dictate" : "live";
+        tickets.set(ticket, {
+          portKind,
+          origin,
+          createdAt: clock(),
+          mode,
+          targetSpaceKey: target?.spaceKey ?? null,
+          targetPaneId: target?.paneId ?? null,
+          speakReplies: body.speakReplies !== false,
+          takeover,
+          sessionId,
+          ...(safeClientMeta ? { clientMeta: safeClientMeta } : {}),
+        });
+        logger.log({
+          kind: "voice_session_requested",
+          spaceKey: target?.spaceKey ?? null,
+          summary: `Issued ${opts.cfg.engine} voice ticket for ${target?.label ?? "default"} (${portKind})`,
+          payload: {
+            sessionId,
+            portKind,
+            engine: opts.cfg.engine,
+            mode,
+            targetPaneId: target?.paneId ?? null,
+            takeover,
+            ...(safeClientMeta ?? {}),
+          },
+        });
+        return {
+          ok: true,
+          ticket,
+          sessionId,
+          subprotocol: VOICE_SUBPROTOCOL,
+          ticketPrefix: TICKET_PREFIX,
+          engine: await engineFactory(opts.cfg).status(true),
+          target,
+          idleResetS: opts.cfg.idleResetS,
+        };
+      }
+      if (action === "stop" || action === "restore_audio") {
+        const allowAll = portKind === "local" || body.takeover === true;
+        if (action === "restore_audio" && portKind !== "local") {
+          return { ok: false, error: "Mac audio restore is only available on the local Mac." };
+        }
+        // Phase 1 (outside opChain): close currently attached matching sessions and drop matching tickets
+        // before entering runSerialized so a session whose open() is queued on opChain cannot deadlock
+        // waiting on opChain while runSerialized awaits s.closeAsync() (Opus MEDIUM #3).
+        const matching = Array.from(sessions.values()).filter((s) => allowAll || s.origin === origin);
+        const closedSessionSet = new Set(matching);
+        for (const [k, t] of Array.from(tickets.entries())) {
+          if (allowAll || t.origin === origin) tickets.delete(k);
+        }
+        await Promise.all(matching.map((s) => s.closeAsync(1000, "stopped by user")));
+
+        // Phase 2 (F-A1): Serialize force-close, stale recovery, and fallback BlackHole restore on
+        // nativeController.opChain (with forceCloseActiveDirect inlined so teardown never waits on itself).
+        return nativeController.runSerialized(async ({ forceCloseActiveDirect }) => {
+          for (const [k, t] of Array.from(tickets.entries())) {
+            if (allowAll || t.origin === origin) tickets.delete(k);
+          }
+          // Non-blocking close for any late-arriving matching sessions: marks them closed (so F-A2
+          // immediately aborts any queued acquire()) without awaiting openingEngine on opChain.
+          const lateMatching = Array.from(sessions.values()).filter(
+            (s) => !closedSessionSet.has(s) && (allowAll || s.origin === origin)
+          );
+          for (const s of lateMatching) {
+            closedSessionSet.add(s);
+            s.close(1000, "stopped by user");
+          }
+          const activeNative = nativeController.getActiveSession();
+          if (activeNative && (allowAll || activeNative.origin === origin)) {
+            await forceCloseActiveDirect();
+          }
+          let recovered = false;
+          if (portKind === "local" && isNativeCliConfigured()) {
+            const recoveryStatus = await recoverStaleAudioStateDetailed(stateDir, nativeCfg, {
+              ...nativeDeps,
+              isLiveSession: (sid, nonce) => nativeController.isLiveSession?.(sid, nonce) ?? false,
+            });
+            recovered = recoveryStatus === "recovered";
+            // Astra HIGH #6 + R4 HIGH #4/#5 + Opus R4 LOW #1: Hold kernel flock across fallback
+            // BlackHole restore, ignore sessions already in closedSessionSet, and re-verify
+            // audio-restore.json inside the lock so a concurrent live sibling PID/session is never disrupted.
+            const hasRemainingSessions = () =>
+              Array.from(sessions.values()).some((s) => !closedSessionSet.has(s));
+            if (
+              recoveryStatus === "none" &&
+              !hasRemainingSessions() &&
+              nativeController.getActiveSession() === null
+            ) {
+              await withAudioRouteFileLock(stateDir, async () => {
+                if (hasRemainingSessions() || nativeController.getActiveSession() !== null) return;
+                const currentRestore = readAudioRestoreState(stateDir);
+                if (currentRestore) {
+                  const checkPidAlive = nativeDeps.isPidAlive ?? defaultIsPidAlive;
+                  const liveSibling =
+                    currentRestore.pid > 0 &&
+                    currentRestore.pid !== process.pid &&
+                    checkPidAlive(currentRestore.pid);
+                  const liveInProcess =
+                    currentRestore.pid === process.pid &&
+                    Boolean(currentRestore.sessionId) &&
+                    Boolean(
+                      nativeController.isLiveSession?.(
+                        currentRestore.sessionId!,
+                        currentRestore.nonce ?? undefined
+                      )
+                    );
+                  if (liveSibling || liveInProcess) return;
+                }
+                const route = await readMacAudioRoute(nativeCfg.switchAudioBin, {
+                  execFile: nativeDeps.execFile,
+                  platform: nativeDeps.platform,
+                  forceRefresh: true,
+                });
+                if (route.blackholeActive) {
+                  await restoreMacAudioRoute({
+                    nativeCfg,
+                    savedOutput: nativeCfg.fallbackOutput,
+                    respectUserRescue: false,
+                    deps: nativeDeps,
+                  });
+                  recovered = true;
+                }
+              });
+            }
+          }
+          const audioRoute = await readMacAudioRoute(nativeCfg.switchAudioBin, {
+            execFile: nativeDeps.execFile,
+            platform: nativeDeps.platform,
+            forceRefresh: true,
+          });
+          const closedSessions = closedSessionSet.size;
+          logger.log({
+            kind: "voice_session_stopped",
+            spaceKey: null,
+            summary: `Stopped voice sessions (${closedSessions} closed, recovered=${recovered})`,
+            payload: {
+              portKind,
+              origin,
+              action,
+              closedSessions,
+              recovered,
+              blackholeActive: audioRoute.blackholeActive,
+            },
+          });
+          return { ok: true, closedSessions, recovered, audioRoute };
+        });
+      }
+      if (action === "dictate_send") {
+        const text = typeof body.text === "string" ? body.text : "";
+        const target = resolveSpaceTarget(
+          opts.getSnapshot().spaces,
+          typeof body.spaceKey === "string" ? body.spaceKey : null,
+          typeof body.paneId === "string" ? body.paneId : null,
+          portKind === "remote"
+        );
+        if (!target) return { delivered: false, error: "no live non-private Space target available" };
+        const reqId = typeof body.requestId === "string" && body.requestId.trim()
+          ? body.requestId.trim()
+          : `voice-${crypto.randomBytes(6).toString("hex")}`;
+        const res = await Effect.runPromise(opts.herdr.sendPrompt(target.paneId, text, reqId));
+        return { ...res, target };
+      }
+      if (action === "propose_decision") {
+        const out = confirmBook.proposeDecision(
+          String(body.decisionId ?? ""),
+          typeof body.answer === "string" ? body.answer : undefined,
+          body.yes === true,
+          origin,
+          null,
+          blockLocal
+        );
+        return out.ok ? { ok: true, requiresConfirmation: true, confirm: out.confirm } : out;
+      }
+      if (action === "confirm") {
+        return resolveConfirmation(String(body.confirmId ?? ""), body.approved === true, origin);
+      }
+      return { ok: false, error: "unknown voice action" };
+    },
+
+    consumeTicket(ticket, portKind, origin) {
+      prune();
+      let matchedKey: string | null = null;
+      for (const key of tickets.keys()) {
+        if (timingSafeEqualHex(key, ticket)) {
+          matchedKey = key;
+        }
+      }
+      if (!matchedKey) {
+        logger.log({
+          kind: "voice_ticket_rejected",
+          spaceKey: null,
+          summary: `Rejected invalid or expired voice WS ticket (${portKind})`,
+          payload: { portKind, reason: "not_found_or_expired" },
+          level: "warn",
+        });
+        return null;
+      }
+      const rec = tickets.get(matchedKey)!;
+      if (rec.portKind !== portKind || rec.origin !== origin) {
+        logger.log({
+          kind: "voice_ticket_rejected",
+          spaceKey: rec.targetSpaceKey,
+          summary: `Rejected voice WS ticket bound to different origin or port (${portKind})`,
+          payload: { sessionId: rec.sessionId, portKind, reason: "origin_or_port_mismatch" },
+          level: "warn",
+        });
+        return null;
+      }
+      tickets.delete(matchedKey);
+      return rec;
+    },
+
+    attachSession(ws, ticket, liveCheck, wsClientMeta) {
+      if (stopping || sessions.size >= MAX_SESSIONS) {
+        logger.log({
+          kind: "voice_session_rejected",
+          spaceKey: ticket.targetSpaceKey,
+          summary: "Rejected voice WS attach: server stopping or max sessions reached",
+          payload: { sessionId: ticket.sessionId, activeSessions: sessions.size },
+          level: "warn",
+        });
+        ws.close(1013, "too many voice sessions");
+        return;
+      }
+      const handle = attachVoiceWebSocketSession({
+        ws,
+        ticket,
+        wsClientMeta: sanitizeVoiceClientMeta(wsClientMeta),
+        cfg: opts.cfg,
+        userName: opts.userName,
+        clock,
+        isStopping: () => stopping,
+        liveCheck,
+        getSnapshot: opts.getSnapshot,
+        herdr: opts.herdr,
+        engineFactory,
+        confirmBook,
+        resolveConfirmation,
+        listTargets,
+        logger,
+        onTargetChanged: (id, paneId) => {
+          if (paneId) sessionTargetPanes.set(id, paneId);
+          else sessionTargetPanes.delete(id);
+        },
+        onRemoved: (id) => {
+          sessions.delete(id);
+          sessionTargetPanes.delete(id);
+        },
+      });
+      sessions.set(ticket.sessionId, handle);
+      if (ticket.targetPaneId) {
+        sessionTargetPanes.set(ticket.sessionId, ticket.targetPaneId);
+      }
+    },
+
+    revokeOrigin(origin) {
+      for (const [k, t] of Array.from(tickets.entries())) {
+        if (t.origin === origin) tickets.delete(k);
+      }
+      confirmBook.revokeOrigin(origin);
+      for (const s of Array.from(sessions.values())) {
+        if (s.origin === origin) {
+          s.close(1008, "device revoked");
+        }
+      }
+    },
+
+    getActiveSessionCount() {
+      return sessions.size;
+    },
+
+    getActiveTargetPaneIds() {
+      return new Set<string>(sessionTargetPanes.values());
+    },
+
+    stop() {
+      void stopAsync();
+    },
+
+    stopAsync,
+  };
+}
+
+export const VoiceServiceLive = (opts: Parameters<typeof makeVoiceService>[0]) =>
+  Layer.succeed(VoiceService, makeVoiceService(opts));

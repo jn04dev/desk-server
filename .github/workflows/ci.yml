@@ -1,0 +1,40 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build packages
+        run: pnpm build
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Run unit and integration tests
+        run: pnpm test
+      - name: Check file sizes
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: origin/${{ github.base_ref }}
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then base="$PR_BASE"; else base="$PUSH_BASE"; fi
+          zeros=0000000000000000000000000000000000000000 empty=$(git hash-object -t tree /dev/null)
+          if [ -z "$base" ] || [ "$base" = "$zeros" ] || ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then base=HEAD~1; fi
+          if ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then base=$empty; fi
+          python3 scripts/file_size_guard.py ci --base "$base"

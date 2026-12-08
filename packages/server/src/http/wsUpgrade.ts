@@ -1,0 +1,817 @@
+import type http from "node:http";
+import type { Duplex } from "node:stream";
+import { Effect, Schema } from "effect";
+import WebSocket, { WebSocketServer } from "ws";
+import {
+  MAX_WS_MESSAGE_BYTES,
+  TerminalInputRequest,
+  VOICE_SUBPROTOCOL,
+  type DeskSnapshot,
+  type Space,
+  type TerminalFormat,
+  type TerminalSource,
+} from "@desk-v2/schema";
+import type { HerdrAdapterApi } from "../adapters/herdr.js";
+import { isSpacePrivateForRemote, redactTerminalForRemote } from "../remotePrivacy.js";
+import type { HardwareAuthController } from "../security/cryptoAuth.js";
+import {
+  extractRemoteDeviceCredential,
+  type DeviceLookup,
+  type PortKind,
+  type SecurityGuardApi,
+} from "../security/guard.js";
+import type { VoiceServiceApi } from "../voice/hub.js";
+import { extractVoiceClientMeta } from "../voice/voiceDiagnostics.js";
+import type { LocalUnlockController } from "./deviceAuthRoutes.js";
+import { checkRemoteTerminalInputPolicy, PANE_ID_RE } from "./terminalRoutes.js";
+
+const MAX_PUSH_WS = 32;
+const MAX_TERMINAL_WS = 8;
+const TERMINAL_WS_POLL_MS = 250;
+export const DEFAULT_WS_HEARTBEAT_MS = 30_000;
+export const DEFAULT_MAX_PUSH_WS_BUFFERED_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MAX_PUSH_WS_CONSECUTIVE_DROPS = 20;
+export const DEFAULT_MAX_TERMINAL_WS_BUFFERED_BYTES = 1 * 1024 * 1024;
+export const DEFAULT_MAX_TERMINAL_WS_CONSECUTIVE_DROPS = 20;
+
+export interface DeskWebSocketsApi {
+  readonly broadcastSnapshot: (snap: DeskSnapshot) => void;
+  readonly closeUnlockedClientsForDevice: (deviceId: string) => void;
+  readonly closeAllUnlockedClients: () => void;
+  readonly sweepRevokedSessions: (revokedDeviceId?: string) => void;
+  readonly getClientCount: () => number;
+  readonly getMaxBufferedBytes: () => number;
+  readonly closeAll: () => void;
+}
+
+function rejectUpgrade(socket: Duplex, status: number, reason: string): void {
+  const label = status === 426 ? "Upgrade Required" : status === 503 ? "Service Unavailable" : "Forbidden";
+  const body = JSON.stringify({ error: reason });
+  socket.write(
+    `HTTP/1.1 ${status} ${label}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`
+  );
+  socket.destroy();
+}
+
+function extractRemoteRawKey(hdrs: Record<string, string | string[] | undefined>): string | null {
+  const cred = extractRemoteDeviceCredential(hdrs);
+  if (!cred || "conflict" in cred) return null;
+  return cred.rawKey;
+}
+
+export function attachDeskWebSockets(
+  server: http.Server,
+  ctx: {
+    readonly portKind: PortKind;
+    readonly guard: SecurityGuardApi;
+    readonly deviceLookup: DeviceLookup;
+    readonly herdr: HerdrAdapterApi;
+    readonly voice: VoiceServiceApi;
+    readonly localUnlock: LocalUnlockController;
+    readonly hardwareAuth?: HardwareAuthController;
+    readonly isStopping: () => boolean;
+    readonly getSnapshot: () => DeskSnapshot;
+    readonly clientSnapshot: (snap: DeskSnapshot, localUnlocked?: boolean) => DeskSnapshot;
+    readonly findPaneOwner: (paneId: string) => Space | undefined;
+    readonly triggerRefresh: () => void;
+    readonly heartbeatIntervalMs?: number;
+    readonly maxPushClients?: number;
+    readonly maxPushBufferedBytes?: number;
+    readonly maxPushConsecutiveDrops?: number;
+    readonly maxTerminalBufferedBytes?: number;
+    readonly maxTerminalConsecutiveDrops?: number;
+  }
+): DeskWebSocketsApi {
+  const { portKind, guard, deviceLookup, herdr, voice, localUnlock } = ctx;
+  const maxPushClients = Math.max(1, ctx.maxPushClients ?? MAX_PUSH_WS);
+  const maxPushBufferedBytes = Math.max(1024, ctx.maxPushBufferedBytes ?? DEFAULT_MAX_PUSH_WS_BUFFERED_BYTES);
+  const maxPushConsecutiveDrops = Math.max(1, ctx.maxPushConsecutiveDrops ?? DEFAULT_MAX_PUSH_WS_CONSECUTIVE_DROPS);
+  const maxTerminalBufferedBytes = Math.max(
+    1024,
+    ctx.maxTerminalBufferedBytes ?? DEFAULT_MAX_TERMINAL_WS_BUFFERED_BYTES
+  );
+  const maxTerminalConsecutiveDrops = Math.max(
+    1,
+    ctx.maxTerminalConsecutiveDrops ?? DEFAULT_MAX_TERMINAL_WS_CONSECUTIVE_DROPS
+  );
+  const heartbeatIntervalMs = ctx.heartbeatIntervalMs ?? DEFAULT_WS_HEARTBEAT_MS;
+
+  const pushClients = new Map<
+    WebSocket,
+    {
+      readonly deviceId: string | null;
+      readonly authMethod: string | undefined;
+      readonly liveCheck: () => boolean;
+      readonly explicitUnlockCheck: (() => boolean) | null;
+      alive: boolean;
+      backpressureDrops: number;
+    }
+  >();
+  const terminalClients = new Map<
+    WebSocket,
+    {
+      readonly deviceId: string | null;
+      readonly liveCheck: () => boolean;
+      readonly localUnlocked: boolean;
+      readonly localUnlockCheck: (() => boolean) | null;
+      readonly close: (code: number, reason: string) => void;
+      readonly terminate: (reason: string) => void;
+      alive: boolean;
+    }
+  >();
+
+  const terminatePushClient = (ws: WebSocket, reason: string) => {
+    pushClients.delete(ws);
+    console.warn(`[desk-server ws] terminating stalled ${portKind} /api/ws client (${reason})`);
+    try {
+      ws.terminate();
+    } catch {
+      // ignore
+    }
+  };
+
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  if (heartbeatIntervalMs > 0) {
+    heartbeatTimer = setInterval(() => {
+      if (ctx.isStopping()) return;
+      for (const [ws, meta] of Array.from(pushClients.entries())) {
+        if (ws.readyState !== WebSocket.OPEN) {
+          pushClients.delete(ws);
+          continue;
+        }
+        if (!meta.alive) {
+          terminatePushClient(ws, "missed pong heartbeat");
+          continue;
+        }
+        meta.alive = false;
+        try {
+          ws.ping();
+        } catch {
+          terminatePushClient(ws, "ping failed");
+        }
+      }
+      for (const [ws, meta] of Array.from(terminalClients.entries())) {
+        if (ws.readyState !== WebSocket.OPEN) {
+          meta.terminate("socket no longer open");
+          continue;
+        }
+        if (!meta.alive) {
+          meta.terminate("missed pong heartbeat");
+          continue;
+        }
+        meta.alive = false;
+        try {
+          ws.ping();
+        } catch {
+          meta.terminate("ping failed");
+        }
+      }
+    }, heartbeatIntervalMs);
+    heartbeatTimer.unref?.();
+  }
+
+  const pushWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE_BYTES });
+  const terminalWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE_BYTES });
+  const voiceWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_MESSAGE_BYTES,
+    handleProtocols: (protocols) => (protocols.has(VOICE_SUBPROTOCOL) ? VOICE_SUBPROTOCOL : false),
+  });
+
+  const makeLiveCheck = (
+    hdrs: Record<string, string | string[] | undefined>,
+    deviceId: string | null
+  ): (() => boolean) => {
+    const deviceRawKey = portKind === "remote" ? extractRemoteRawKey(hdrs) : null;
+    if (portKind === "remote" && deviceRawKey && deviceId) {
+      return () => {
+        if (ctx.isStopping()) return false;
+        const sess = deviceLookup.lookupSessionToken?.(deviceRawKey);
+        if (sess && sess.status === "valid") {
+          return sess.device.id === deviceId && sess.device.expiresAt > Date.now();
+        }
+        const found = deviceLookup.lookupByRawKey(deviceRawKey);
+        if (!found || found.id !== deviceId || found.expiresAt <= Date.now()) {
+          return false;
+        }
+        // S1: hardware-enrolled devices must keep an active session token (never static pairing token)
+        if (found.devicePublicKey) {
+          return false;
+        }
+        return true;
+      };
+    }
+    return () => !ctx.isStopping();
+  };
+
+  const closeUnlockedClientsForDevice = (deviceId: string) => {
+    for (const [ws, meta] of Array.from(pushClients.entries())) {
+      if (meta.deviceId === deviceId && meta.explicitUnlockCheck) {
+        pushClients.delete(ws);
+        try {
+          ws.close(4403, "local unlock revoked");
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const [, meta] of Array.from(terminalClients.entries())) {
+      if (meta.deviceId === deviceId && meta.localUnlocked) {
+        meta.close(4403, "local unlock revoked");
+      }
+    }
+  };
+
+  const closeAllUnlockedClients = () => {
+    for (const [ws, meta] of Array.from(pushClients.entries())) {
+      if (meta.explicitUnlockCheck) {
+        pushClients.delete(ws);
+        try {
+          ws.close(4403, "local unlock revoked");
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const [, meta] of Array.from(terminalClients.entries())) {
+      if (meta.localUnlocked) {
+        meta.close(4403, "local unlock revoked");
+      }
+    }
+  };
+
+  const isPushClientUnlocked = (meta: {
+    readonly deviceId: string | null;
+    readonly authMethod: string | undefined;
+    readonly explicitUnlockCheck: (() => boolean) | null;
+  }): boolean => {
+    if (portKind !== "remote") return true;
+    if (meta.explicitUnlockCheck) return true;
+    return localUnlock.isModeOffUnlockedForDevice(meta.deviceId, meta.authMethod);
+  };
+
+  const sweepRevokedSessions = (revokedDeviceId?: string) => {
+    localUnlock.pruneLocalUnlockTokens();
+    if (revokedDeviceId) {
+      localUnlock.revokeLocalUnlockForDevice(revokedDeviceId);
+    }
+    const stopping = ctx.isStopping();
+    for (const [ws, meta] of Array.from(pushClients.entries())) {
+      if (stopping) {
+        pushClients.delete(ws);
+        try {
+          ws.close(1001, "Desk Server stopping");
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      const revokedMatch = Boolean(revokedDeviceId && meta.deviceId === revokedDeviceId);
+      if (revokedMatch || !meta.liveCheck()) {
+        pushClients.delete(ws);
+        try {
+          ws.close(4401, "device revoked or expired");
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      if (meta.explicitUnlockCheck && !meta.explicitUnlockCheck()) {
+        pushClients.delete(ws);
+        try {
+          ws.close(4403, "local unlock expired");
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const [, meta] of Array.from(terminalClients.entries())) {
+      if (stopping) {
+        meta.close(1001, "Desk Server stopping");
+        continue;
+      }
+      const revokedMatch = Boolean(revokedDeviceId && meta.deviceId === revokedDeviceId);
+      if (revokedMatch || !meta.liveCheck()) {
+        meta.close(4401, "device revoked or expired");
+        continue;
+      }
+      if (meta.localUnlockCheck && !meta.localUnlockCheck()) {
+        meta.close(4403, "local unlock expired");
+      }
+    }
+    if (revokedDeviceId) {
+      voice.revokeOrigin(revokedDeviceId);
+    }
+  };
+
+  const broadcastSnapshot = (snap: DeskSnapshot) => {
+    if (ctx.isStopping() || pushClients.size === 0) return;
+    let defaultPayloadBuf: Buffer | null = null;
+    let unlockedPayloadBuf: Buffer | null = null;
+    for (const [ws, meta] of Array.from(pushClients.entries())) {
+      if (!meta.liveCheck()) {
+        pushClients.delete(ws);
+        try {
+          ws.close(4401, "device revoked or expired");
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      if (meta.explicitUnlockCheck && !meta.explicitUnlockCheck()) {
+        pushClients.delete(ws);
+        try {
+          ws.close(4403, "local unlock expired");
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      if (ws.readyState !== WebSocket.OPEN) {
+        if (ws.readyState >= WebSocket.CLOSING) {
+          pushClients.delete(ws);
+        }
+        continue;
+      }
+      const buffered = ws.bufferedAmount;
+      if (buffered > maxPushBufferedBytes * 4) {
+        terminatePushClient(ws, `severe backpressure (${buffered} bytes buffered)`);
+        continue;
+      }
+      if (buffered > maxPushBufferedBytes) {
+        meta.backpressureDrops += 1;
+        if (meta.backpressureDrops >= maxPushConsecutiveDrops) {
+          terminatePushClient(
+            ws,
+            `sustained backpressure (${buffered} bytes buffered across ${meta.backpressureDrops} snapshots)`
+          );
+        }
+        continue;
+      }
+      meta.backpressureDrops = 0;
+      try {
+        if (isPushClientUnlocked(meta)) {
+          if (!unlockedPayloadBuf) {
+            unlockedPayloadBuf = Buffer.from(
+              JSON.stringify({ type: "snapshot", snapshot: ctx.clientSnapshot(snap, true) }),
+              "utf8"
+            );
+          }
+          ws.send(unlockedPayloadBuf, { binary: false });
+        } else {
+          if (!defaultPayloadBuf) {
+            defaultPayloadBuf = Buffer.from(
+              JSON.stringify({ type: "snapshot", snapshot: ctx.clientSnapshot(snap, false) }),
+              "utf8"
+            );
+          }
+          ws.send(defaultPayloadBuf, { binary: false });
+        }
+      } catch {
+        // ignore dropped client
+      }
+    }
+  };
+
+  server.on("upgrade", async (req, socket, head) => {
+    if (ctx.isStopping()) {
+      rejectUpgrade(socket, 503, "Desk Server is stopping");
+      return;
+    }
+    const urlPath = (req.url ?? "").split("?")[0] ?? "";
+    const hdrs = req.headers;
+
+    if (urlPath === "/api/ws") {
+      const checked = await Effect.runPromise(
+        guard.checkWsUpgrade(portKind, urlPath, hdrs, false, deviceLookup).pipe(Effect.either)
+      );
+      if (checked._tag === "Left") {
+        rejectUpgrade(socket, checked.left.status, checked.left.reason);
+        return;
+      }
+      const deviceId = checked.right.deviceId;
+      const authMethod = checked.right.authMethod;
+      const liveCheck = makeLiveCheck(hdrs, deviceId);
+      const unlockHeader = typeof hdrs["x-desk-local-unlock"] === "string" ? hdrs["x-desk-local-unlock"] : undefined;
+      const explicitUnlockCheck = localUnlock.createExplicitUnlockCheck(
+        unlockHeader,
+        deviceId,
+        authMethod
+      );
+
+      if (pushClients.size >= maxPushClients) {
+        rejectUpgrade(socket, 503, "too many snapshot stream clients");
+        return;
+      }
+
+      pushWss.handleUpgrade(req, socket, head, (ws) => {
+        const sock = socket as Duplex & { setKeepAlive?: (enable?: boolean, initialDelay?: number) => void };
+        sock.setKeepAlive?.(true, 30_000);
+        const meta = {
+          deviceId,
+          authMethod,
+          liveCheck,
+          explicitUnlockCheck,
+          alive: true,
+          backpressureDrops: 0,
+        };
+        pushClients.set(ws, meta);
+        ws.on("pong", () => {
+          meta.alive = true;
+        });
+        try {
+          const initialUnlocked = isPushClientUnlocked(meta);
+          const initialBuf = Buffer.from(
+            JSON.stringify({
+              type: "snapshot",
+              snapshot: ctx.clientSnapshot(ctx.getSnapshot(), initialUnlocked),
+            }),
+            "utf8"
+          );
+          ws.send(initialBuf, { binary: false });
+        } catch {
+          // ignore
+        }
+        ws.on("message", (raw) => {
+          meta.alive = true;
+          if (ctx.isStopping()) {
+            pushClients.delete(ws);
+            try {
+              ws.close(1001, "Desk Server stopping");
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          if (!liveCheck()) {
+            pushClients.delete(ws);
+            try {
+              ws.close(4401, "device revoked or expired");
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          if (explicitUnlockCheck && !explicitUnlockCheck()) {
+            pushClients.delete(ws);
+            try {
+              ws.close(4403, "local unlock expired");
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          try {
+            const msg = JSON.parse(raw.toString()) as { type?: string };
+            if (msg.type === "ping") {
+              ws.send(JSON.stringify({ type: "pong", at: Date.now() }));
+            } else if (msg.type === "refresh") {
+              ctx.triggerRefresh();
+            }
+          } catch {
+            // ignore
+          }
+        });
+        ws.on("close", () => pushClients.delete(ws));
+        ws.on("error", () => pushClients.delete(ws));
+      });
+      return;
+    }
+
+    if (urlPath === "/api/voicews") {
+      const checked = await Effect.runPromise(
+        guard.checkWsUpgrade(portKind, urlPath, hdrs, true, deviceLookup).pipe(Effect.either)
+      );
+      if (checked._tag === "Left") {
+        rejectUpgrade(socket, checked.left.status, checked.left.reason);
+        return;
+      }
+      const ticketRec = voice.consumeTicket(checked.right.wsTicket ?? "", portKind, checked.right.origin);
+      if (!ticketRec) {
+        rejectUpgrade(socket, 403, "invalid or expired single-use voice ticket");
+        return;
+      }
+      const liveCheck = makeLiveCheck(hdrs, checked.right.deviceId);
+      const wsClientMeta = extractVoiceClientMeta(hdrs);
+      voiceWss.handleUpgrade(req, socket, head, (ws) => {
+        voice.attachSession(ws, ticketRec, liveCheck, wsClientMeta);
+      });
+      return;
+    }
+
+    const termMatch = /^\/api\/terminal\/([^/]+)\/ws$/.exec(urlPath);
+    if (termMatch) {
+      let paneId = "";
+      try {
+        paneId = decodeURIComponent(termMatch[1]!);
+      } catch {
+        rejectUpgrade(socket, 400, "invalid pane id");
+        return;
+      }
+      if (!PANE_ID_RE.test(paneId)) {
+        rejectUpgrade(socket, 400, "invalid pane id");
+        return;
+      }
+      const checked = await Effect.runPromise(
+        guard.checkWsUpgrade(portKind, urlPath, hdrs, false, deviceLookup).pipe(Effect.either)
+      );
+      if (checked._tag === "Left") {
+        rejectUpgrade(socket, checked.left.status, checked.left.reason);
+        return;
+      }
+      const ownerSpace = ctx.findPaneOwner(paneId);
+      const unlockHeader = typeof hdrs["x-desk-local-unlock"] === "string" ? hdrs["x-desk-local-unlock"] : undefined;
+      const termUnlockCheck = localUnlock.createLocalUnlockCheck(
+        unlockHeader,
+        checked.right.deviceId,
+        checked.right.authMethod
+      );
+      if (portKind === "remote" && (!ownerSpace || (isSpacePrivateForRemote(ownerSpace) && !termUnlockCheck))) {
+        rejectUpgrade(socket, 403, "Private or unknown pane terminal is unavailable remotely");
+        return;
+      }
+      if (!ownerSpace) {
+        rejectUpgrade(socket, 404, "pane not found");
+        return;
+      }
+      if (terminalClients.size >= MAX_TERMINAL_WS) {
+        rejectUpgrade(socket, 503, "too many live terminal streams");
+        return;
+      }
+
+      const qs = new URL(req.url ?? urlPath, "http://127.0.0.1").searchParams;
+      const format: TerminalFormat = qs.get("format") === "text" ? "text" : "ansi";
+      const source: TerminalSource = qs.get("source") === "recent" ? "recent" : "visible";
+      const rawWsLines = Number(qs.get("lines") ?? 80);
+      const lines = Number.isFinite(rawWsLines) ? rawWsLines : 80;
+      const deviceId = checked.right.deviceId;
+      const liveCheck = makeLiveCheck(hdrs, deviceId);
+
+      terminalWss.handleUpgrade(req, socket, head, (ws) => {
+        const sock = socket as Duplex & { setKeepAlive?: (enable?: boolean, initialDelay?: number) => void };
+        sock.setKeepAlive?.(true, 30_000);
+        let closed = false;
+        let inFlight = false;
+        let lastSent: string | null = null;
+        let backpressureDrops = 0;
+        let timer: ReturnType<typeof setInterval> | null = null;
+
+        const closeClient = (code = 1000, reason = "closed") => {
+          if (closed) return;
+          closed = true;
+          if (timer) {
+            clearInterval(timer);
+            timer = null;
+          }
+          terminalClients.delete(ws);
+          if (ws.readyState <= WebSocket.OPEN) {
+            try {
+              ws.close(code, reason);
+            } catch {
+              // ignore
+            }
+          }
+        };
+
+        const terminateClient = (reason: string) => {
+          if (closed) return;
+          closed = true;
+          if (timer) {
+            clearInterval(timer);
+            timer = null;
+          }
+          terminalClients.delete(ws);
+          console.warn(`[desk-server ws] terminating stalled ${portKind} terminal client ${paneId} (${reason})`);
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+        };
+
+        const termMeta = {
+          deviceId,
+          liveCheck,
+          localUnlocked: Boolean(termUnlockCheck),
+          localUnlockCheck: termUnlockCheck,
+          close: closeClient,
+          terminate: terminateClient,
+          alive: true,
+        };
+        terminalClients.set(ws, termMeta);
+        ws.on("pong", () => {
+          termMeta.alive = true;
+        });
+
+        const checkPrivacyStillAllowed = (): boolean => {
+          if (portKind !== "remote") return true;
+          const curOwner = ctx.findPaneOwner(paneId);
+          if (!curOwner) return false;
+          if (!isSpacePrivateForRemote(curOwner)) return true;
+          return Boolean(termUnlockCheck && termUnlockCheck());
+        };
+
+        const pushFrame = async (force = false) => {
+          if (closed || inFlight || ws.readyState !== WebSocket.OPEN) return;
+          if (ctx.isStopping()) {
+            closeClient(1001, "Desk Server stopping");
+            return;
+          }
+          if (!liveCheck()) {
+            closeClient(4401, "device revoked or expired");
+            return;
+          }
+          if (!checkPrivacyStillAllowed()) {
+            closeClient(4403, "Space requires local unlock");
+            return;
+          }
+          inFlight = true;
+          try {
+            const rawRes = await Effect.runPromise(herdr.readPaneTerminal(paneId, { format, source, lines }));
+            if (closed || ws.readyState !== WebSocket.OPEN) return;
+            if (!liveCheck()) {
+              closeClient(4401, "device revoked or expired");
+              return;
+            }
+            if (!checkPrivacyStillAllowed()) {
+              closeClient(4403, "Space requires local unlock");
+              return;
+            }
+            const curOwner = ctx.findPaneOwner(paneId);
+            const stillUnlocked = Boolean(termUnlockCheck && termUnlockCheck());
+            const res =
+              portKind === "remote" && !stillUnlocked
+                ? { ...redactTerminalForRemote(rawRes, isSpacePrivateForRemote(curOwner)), format, source }
+                : rawRes;
+            if (!res.ok) {
+              if (force) {
+                ws.send(JSON.stringify({ type: "error", message: res.error ?? "terminal read failed" }));
+              }
+              return;
+            }
+            if (force || res.lines !== lastSent) {
+              const buffered = ws.bufferedAmount;
+              if (buffered > maxTerminalBufferedBytes * 4) {
+                terminateClient(`severe backpressure (${buffered} bytes buffered)`);
+                return;
+              }
+              if (buffered > maxTerminalBufferedBytes) {
+                backpressureDrops += 1;
+                if (backpressureDrops >= maxTerminalConsecutiveDrops) {
+                  terminateClient(`sustained backpressure (${buffered} bytes buffered across ${backpressureDrops} frames)`);
+                }
+                return;
+              }
+              backpressureDrops = 0;
+              lastSent = res.lines;
+              const frameBuf = Buffer.from(
+                JSON.stringify({
+                  type: "terminal",
+                  paneId,
+                  format,
+                  source,
+                  lines: res.lines,
+                  at: Date.now(),
+                }),
+                "utf8"
+              );
+              ws.send(frameBuf, { binary: false });
+            }
+          } catch {
+            // ignore transient poll errors
+          } finally {
+            inFlight = false;
+          }
+        };
+
+        void pushFrame(true);
+        timer = setInterval(() => void pushFrame(false), TERMINAL_WS_POLL_MS);
+
+        ws.on("message", (raw) => {
+          termMeta.alive = true;
+          if (closed) return;
+          if (ctx.isStopping()) {
+            closeClient(1001, "Desk Server stopping");
+            return;
+          }
+          if (!liveCheck()) {
+            closeClient(4401, "device revoked or expired");
+            return;
+          }
+          if (!checkPrivacyStillAllowed()) {
+            closeClient(4403, "Space requires local unlock");
+            return;
+          }
+          let msg: Record<string, unknown>;
+          try {
+            msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+          } catch {
+            ws.send(JSON.stringify({ type: "error", message: "invalid JSON message" }));
+            return;
+          }
+          if (msg.type === "ping") {
+            ws.send(JSON.stringify({ type: "pong", at: Date.now() }));
+            return;
+          }
+          if (msg.type === "refresh") {
+            void pushFrame(true);
+            return;
+          }
+          if (msg.type === "input") {
+            const decoded = Schema.decodeUnknownEither(TerminalInputRequest)(msg);
+            if (decoded._tag === "Left") {
+              ws.send(JSON.stringify({ type: "input_result", ok: false, paneId, error: "invalid terminal input or disallowed key" }));
+              return;
+            }
+            if (portKind === "remote") {
+              const policyError = checkRemoteTerminalInputPolicy(
+                ctx.findPaneOwner(paneId),
+                paneId,
+                decoded.right.text,
+                decoded.right.keys
+              );
+              if (policyError) {
+                ws.send(JSON.stringify({ type: "input_result", ok: false, paneId, error: policyError }));
+                return;
+              }
+            }
+            const curSpace = ctx.findPaneOwner(paneId);
+            void Effect.runPromise(
+              herdr.sendTerminalInput(paneId, {
+                text: decoded.right.text,
+                keys: decoded.right.keys,
+                requestId: decoded.right.requestId,
+                dedupeScope: deviceId ?? "local",
+                verifyLiveAgent: portKind === "remote",
+                deviceId,
+                portKind,
+                spaceKey: curSpace?.spaceKey ?? null,
+                isPrivate: isSpacePrivateForRemote(curSpace),
+              })
+            )
+              .then((res) => {
+                if (closed || ws.readyState !== WebSocket.OPEN) return;
+                ws.send(JSON.stringify({ type: "input_result", ok: res.ok, paneId, error: res.error }));
+                if (res.ok) {
+                  ctx.triggerRefresh();
+                  void pushFrame(true);
+                }
+              })
+              .catch(() => {
+                if (!closed && ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify({ type: "input_result", ok: false, paneId, error: "terminal input failed" }));
+                }
+              });
+          }
+        });
+
+        ws.on("close", () => closeClient(1000, "client closed"));
+        ws.on("error", () => closeClient(1011, "socket error"));
+      });
+      return;
+    }
+
+    rejectUpgrade(socket, 404, "unknown WebSocket route");
+  });
+
+  return {
+    broadcastSnapshot,
+    closeUnlockedClientsForDevice,
+    closeAllUnlockedClients,
+    sweepRevokedSessions,
+    getClientCount() {
+      return pushClients.size + terminalClients.size;
+    },
+    getMaxBufferedBytes() {
+      let maxBytes = 0;
+      for (const ws of pushClients.keys()) {
+        if (ws.bufferedAmount > maxBytes) maxBytes = ws.bufferedAmount;
+      }
+      for (const ws of terminalClients.keys()) {
+        if (ws.bufferedAmount > maxBytes) maxBytes = ws.bufferedAmount;
+      }
+      return maxBytes;
+    },
+    closeAll() {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      for (const meta of Array.from(terminalClients.values())) {
+        meta.close(1001, "Desk Server stopping");
+      }
+      terminalClients.clear();
+      for (const ws of pushClients.keys()) {
+        try {
+          ws.close(1001, "Desk Server stopping");
+        } catch {
+          // ignore
+        }
+      }
+      pushClients.clear();
+      pushWss.close();
+      terminalWss.close();
+      voiceWss.close();
+    },
+  };
+}
