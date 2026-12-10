@@ -7,9 +7,27 @@ import { compilePrivatePathPatterns, debugCatch, isPrivatePath, refuseControlCha
 import type { PortKind } from "../security/guard.js";
 
 export const FILE_PREVIEW_INLINE_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB
-export const FILE_PREVIEW_STREAM_MAX_BYTES = 25 * 1024 * 1024; // 25 MiB
+export const FILE_PREVIEW_STREAM_MAX_BYTES = 25 * 1024 * 1024; // 25 MiB (non-media)
+export const FILE_PREVIEW_MEDIA_MAX_BYTES = 100 * 1024 * 1024; // 100 MiB (video/* and audio/*)
 export const FILE_PREVIEW_TTL_MS = 30 * 60 * 1000; // 30 minutes
 export const FILE_PREVIEW_MAX_TOKENS = 128;
+
+export function isStreamableMediaMime(mimeType: string): boolean {
+  const lower = mimeType.toLowerCase();
+  return lower.startsWith("video/") || lower.startsWith("audio/");
+}
+
+export function maxBytesForPreviewMime(mimeType: string): number {
+  return isStreamableMediaMime(mimeType)
+    ? FILE_PREVIEW_MEDIA_MAX_BYTES
+    : FILE_PREVIEW_STREAM_MAX_BYTES;
+}
+
+function previewSizeLimitError(maxBytes: number): string {
+  return maxBytes >= FILE_PREVIEW_MEDIA_MAX_BYTES
+    ? "Media file exceeds 100 MiB preview limit."
+    : "File exceeds 25 MiB preview limit.";
+}
 
 export const FILE_PREVIEW_TOKEN_RE = /^[0-9a-f]{64}$/;
 
@@ -128,6 +146,20 @@ const PRIMARY_KIND_BY_EXT: Record<string, { readonly kind: FilePreviewKind; read
   ".sql": { kind: "text", mimeType: "text/plain; charset=utf-8" },
   ".diff": { kind: "text", mimeType: "text/plain; charset=utf-8" },
   ".patch": { kind: "text", mimeType: "text/plain; charset=utf-8" },
+  ".mp4": { kind: "video", mimeType: "video/mp4" },
+  ".m4v": { kind: "video", mimeType: "video/mp4" },
+  ".mov": { kind: "video", mimeType: "video/quicktime" },
+  ".webm": { kind: "video", mimeType: "video/webm" },
+  ".ogv": { kind: "video", mimeType: "video/ogg" },
+  ".mp3": { kind: "audio", mimeType: "audio/mpeg" },
+  ".m4a": { kind: "audio", mimeType: "audio/mp4" },
+  ".wav": { kind: "audio", mimeType: "audio/wav" },
+  ".ogg": { kind: "audio", mimeType: "audio/ogg" },
+  ".oga": { kind: "audio", mimeType: "audio/ogg" },
+  ".aac": { kind: "audio", mimeType: "audio/aac" },
+  ".flac": { kind: "audio", mimeType: "audio/flac" },
+  ".opus": { kind: "audio", mimeType: "audio/opus" },
+  ".weba": { kind: "audio", mimeType: "audio/webm" },
 };
 
 const HTML_ASSET_MIME_BY_EXT: Record<string, string> = {
@@ -153,7 +185,19 @@ const HTML_ASSET_MIME_BY_EXT: Record<string, string> = {
   ".md": "text/markdown; charset=utf-8",
   ".pdf": "application/pdf",
   ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".mov": "video/quicktime",
   ".webm": "video/webm",
+  ".ogv": "video/ogg",
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".oga": "audio/ogg",
+  ".aac": "audio/aac",
+  ".flac": "audio/flac",
+  ".opus": "audio/opus",
+  ".weba": "audio/webm",
 };
 
 export interface FilePreviewTokenEntry {
@@ -204,10 +248,55 @@ export type FileViewAssetResult =
       readonly error: string;
     };
 
+export type FileViewOpenResult =
+  | {
+      readonly ok: true;
+      readonly mode: "buffered";
+      readonly realPath: string;
+      readonly mimeType: string;
+      readonly sizeBytes: number;
+      readonly bytes: Buffer;
+      readonly isHtml: boolean;
+      readonly isSvg: boolean;
+      readonly isMedia: false;
+    }
+  | {
+      readonly ok: true;
+      readonly mode: "stream";
+      /** Caller owns this fd and MUST close it or pass it to fs.createReadStream(..., { fd, autoClose: true }). */
+      readonly fd: number;
+      readonly realPath: string;
+      readonly mimeType: string;
+      readonly sizeBytes: number;
+      readonly isHtml: false;
+      readonly isSvg: false;
+      readonly isMedia: true;
+    }
+  | {
+      readonly ok: true;
+      readonly mode: "head";
+      readonly realPath: string;
+      readonly mimeType: string;
+      readonly sizeBytes: number;
+      readonly isHtml: boolean;
+      readonly isSvg: boolean;
+      readonly isMedia: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly status: 400 | 403 | 404 | 413;
+      readonly error: string;
+    };
+
 export interface FilePreviewServiceApi {
   readonly resolveFile: (rawPath: string, scope: FileResolveScope) => FileResolveResult;
   readonly lookupToken: (token: string) => FilePreviewTokenEntry | null;
   readonly resolveViewAsset: (entry: FilePreviewTokenEntry, subPath: string | null) => FileViewAssetResult;
+  readonly openViewAsset: (
+    entry: FilePreviewTokenEntry,
+    subPath: string | null,
+    opts?: { readonly headOnly?: boolean }
+  ) => FileViewOpenResult;
   readonly revokeForDevice: (deviceId: string) => void;
   readonly size: () => number;
 }
@@ -335,11 +424,11 @@ function canonicalizeRoots(roots: ReadonlyArray<string>): ReadonlyArray<string> 
   return out;
 }
 
-function readRegularFileBounded(
+function openValidatedRegularFd(
   realPath: string,
   maxBytes: number
 ):
-  | { readonly ok: true; readonly bytes: Buffer; readonly sizeBytes: number }
+  | { readonly ok: true; readonly fd: number; readonly sizeBytes: number }
   | { readonly ok: false; readonly status: 403 | 404 | 413; readonly error: string } {
   const flags =
     fs.constants.O_RDONLY |
@@ -355,18 +444,44 @@ function readRegularFileBounded(
     }
     return { ok: false, status: 403, error: "File cannot be opened safely." };
   }
+  let keepOpen = false;
   try {
     const st = fs.fstatSync(fd);
     if (!st.isFile()) {
       return { ok: false, status: 403, error: "Only regular files can be previewed." };
     }
     if (st.size > maxBytes) {
-      return { ok: false, status: 413, error: "File exceeds 25 MiB preview limit." };
+      return { ok: false, status: 413, error: previewSizeLimitError(maxBytes) };
     }
-    const buf = Buffer.allocUnsafe(st.size);
+    keepOpen = true;
+    return { ok: true, fd, sizeBytes: st.size };
+  } catch {
+    return { ok: false, status: 403, error: "Failed to read file." };
+  } finally {
+    if (!keepOpen) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
+function readRegularFileBounded(
+  realPath: string,
+  maxBytes: number
+):
+  | { readonly ok: true; readonly bytes: Buffer; readonly sizeBytes: number }
+  | { readonly ok: false; readonly status: 403 | 404 | 413; readonly error: string } {
+  const opened = openValidatedRegularFd(realPath, maxBytes);
+  if (!opened.ok) return opened;
+  const { fd, sizeBytes } = opened;
+  try {
+    const buf = Buffer.allocUnsafe(sizeBytes);
     let offset = 0;
-    while (offset < st.size) {
-      const n = fs.readSync(fd, buf, offset, st.size - offset, offset);
+    while (offset < sizeBytes) {
+      const n = fs.readSync(fd, buf, offset, sizeBytes - offset, offset);
       if (n <= 0) break;
       offset += n;
     }
@@ -374,7 +489,11 @@ function readRegularFileBounded(
   } catch {
     return { ok: false, status: 403, error: "Failed to read file." };
   } finally {
-    fs.closeSync(fd);
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore close error
+    }
   }
 }
 
@@ -518,8 +637,9 @@ export function createFilePreviewService(opts: {
       if (!st.isFile()) {
         return { status: 400, body: { ok: false, error: "Path must point to a regular file." } };
       }
-      if (st.size > FILE_PREVIEW_STREAM_MAX_BYTES) {
-        return { status: 413, body: { ok: false, error: "File exceeds 25 MiB preview limit." } };
+      const maxBytes = maxBytesForPreviewMime(classified.mimeType);
+      if (st.size > maxBytes) {
+        return { status: 413, body: { ok: false, error: previewSizeLimitError(maxBytes) } };
       }
       sizeBytes = st.size;
       if (
@@ -595,10 +715,23 @@ export function createFilePreviewService(opts: {
     return entry;
   };
 
-  const resolveViewAsset = (
+  const resolveValidatedViewTarget = (
     entry: FilePreviewTokenEntry,
     subPath: string | null
-  ): FileViewAssetResult => {
+  ):
+    | {
+        readonly ok: true;
+        readonly realPath: string;
+        readonly mimeType: string;
+        readonly isHtml: boolean;
+        readonly isSvg: boolean;
+        readonly isMedia: boolean;
+      }
+    | {
+        readonly ok: false;
+        readonly status: 400 | 403 | 404 | 413;
+        readonly error: string;
+      } => {
     const cleanSub = subPath ? subPath.replace(/^\/+/, "") : "";
     const isPrimary = !cleanSub || cleanSub === entry.fileName;
 
@@ -611,7 +744,12 @@ export function createFilePreviewService(opts: {
       } catch {
         return { ok: false, status: 404, error: "File not found." };
       }
-      if (!isWithinRoot(targetReal, entry.baseDir) || !isInAllowedRoots(targetReal) || isBlockedPreviewPath(targetReal)) {
+      if (
+        targetReal !== entry.realPath ||
+        !isWithinRoot(targetReal, entry.baseDir) ||
+        !isInAllowedRoots(targetReal) ||
+        isBlockedPreviewPath(targetReal)
+      ) {
         return { ok: false, status: 403, error: "File is no longer permitted for preview." };
       }
       mimeType = entry.mimeType;
@@ -669,21 +807,107 @@ export function createFilePreviewService(opts: {
       mimeType = assetMime;
     }
 
-    const readRes = readRegularFileBounded(targetReal, FILE_PREVIEW_STREAM_MAX_BYTES);
+    const isHtml = mimeType.startsWith("text/html");
+    const isSvg = mimeType === "image/svg+xml";
+    const isMedia = isStreamableMediaMime(mimeType);
+    return { ok: true, realPath: targetReal, mimeType, isHtml, isSvg, isMedia };
+  };
+
+  const openViewAsset = (
+    entry: FilePreviewTokenEntry,
+    subPath: string | null,
+    opts?: { readonly headOnly?: boolean }
+  ): FileViewOpenResult => {
+    const target = resolveValidatedViewTarget(entry, subPath);
+    if (!target.ok) return target;
+
+    const maxBytes = maxBytesForPreviewMime(target.mimeType);
+    const opened = openValidatedRegularFd(target.realPath, maxBytes);
+    if (!opened.ok) return opened;
+
+    if (opts?.headOnly) {
+      try {
+        fs.closeSync(opened.fd);
+      } catch {
+        // ignore close error
+      }
+      return {
+        ok: true,
+        mode: "head",
+        realPath: target.realPath,
+        mimeType: target.mimeType,
+        sizeBytes: opened.sizeBytes,
+        isHtml: target.isHtml,
+        isSvg: target.isSvg,
+        isMedia: target.isMedia,
+      };
+    }
+
+    if (target.isMedia) {
+      return {
+        ok: true,
+        mode: "stream",
+        fd: opened.fd,
+        realPath: target.realPath,
+        mimeType: target.mimeType,
+        sizeBytes: opened.sizeBytes,
+        isHtml: false,
+        isSvg: false,
+        isMedia: true,
+      };
+    }
+
+    const { fd, sizeBytes } = opened;
+    try {
+      const buf = Buffer.allocUnsafe(sizeBytes);
+      let offset = 0;
+      while (offset < sizeBytes) {
+        const n = fs.readSync(fd, buf, offset, sizeBytes - offset, offset);
+        if (n <= 0) break;
+        offset += n;
+      }
+      return {
+        ok: true,
+        mode: "buffered",
+        realPath: target.realPath,
+        mimeType: target.mimeType,
+        sizeBytes: offset,
+        bytes: buf.subarray(0, offset),
+        isHtml: target.isHtml,
+        isSvg: target.isSvg,
+        isMedia: false,
+      };
+    } catch {
+      return { ok: false, status: 403, error: "Failed to read file." };
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  };
+
+  const resolveViewAsset = (
+    entry: FilePreviewTokenEntry,
+    subPath: string | null
+  ): FileViewAssetResult => {
+    const target = resolveValidatedViewTarget(entry, subPath);
+    if (!target.ok) return target;
+
+    const readRes = readRegularFileBounded(target.realPath, FILE_PREVIEW_STREAM_MAX_BYTES);
     if (!readRes.ok) {
       return readRes;
     }
 
-    const isHtml = mimeType.startsWith("text/html");
-    const isSvg = mimeType === "image/svg+xml";
     return {
       ok: true,
-      realPath: targetReal,
-      mimeType,
+      realPath: target.realPath,
+      mimeType: target.mimeType,
       sizeBytes: readRes.sizeBytes,
       bytes: readRes.bytes,
-      isHtml,
-      isSvg,
+      isHtml: target.isHtml,
+      isSvg: target.isSvg,
     };
   };
 
@@ -691,6 +915,7 @@ export function createFilePreviewService(opts: {
     resolveFile,
     lookupToken,
     resolveViewAsset,
+    openViewAsset,
     revokeForDevice(deviceId: string) {
       for (const [token, entry] of Array.from(registry.entries())) {
         if (entry.deviceId === deviceId) {

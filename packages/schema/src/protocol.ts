@@ -246,7 +246,7 @@ export const ArtifactContentResponse = Schema.Struct({
 });
 export type ArtifactContentResponse = typeof ArtifactContentResponse.Type;
 
-export const FilePreviewKind = Schema.Literal("html", "markdown", "image", "pdf", "text");
+export const FilePreviewKind = Schema.Literal("html", "markdown", "image", "pdf", "text", "video", "audio");
 export type FilePreviewKind = typeof FilePreviewKind.Type;
 
 export const FileResolveRequest = Schema.Struct({

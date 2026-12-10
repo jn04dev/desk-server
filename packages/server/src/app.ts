@@ -421,11 +421,12 @@ export function createDeskServer(
     const reqOrigin = typeof hdrs.origin === "string" ? hdrs.origin : "";
     if (portKind === "local" && reqOrigin && deps.cfg.devOrigins.includes(reqOrigin)) {
       c.header("Access-Control-Allow-Origin", reqOrigin);
-      c.header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
+      c.header("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, DELETE, OPTIONS");
       c.header(
         "Access-Control-Allow-Headers",
-        "Content-Type, Authorization, X-Desk-Local-Unlock, X-Desk-Biometric-Challenge, X-Desk-Biometric-Signature"
+        "Content-Type, Authorization, Range, X-Desk-Local-Unlock, X-Desk-Biometric-Challenge, X-Desk-Biometric-Signature"
       );
+      c.header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length");
       if (c.req.method === "OPTIONS") {
         return c.body(null, 204);
       }

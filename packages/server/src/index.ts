@@ -82,6 +82,11 @@ export * from "./athena/queryPlanner.js";
 export * from "./athena/service.js";
 export * from "./http/adminPage.js";
 export * from "./http/athenaRoutes.js";
+export {
+  createSafeRangeWebStream,
+  parseByteRangeHeader,
+  type ByteRangeParseResult,
+} from "./http/filePreviewRoutes.js";
 export * from "./http/linearRoutes.js";
 export * from "./http/qr.js";
 export * from "./http/voiceSpeakerGateRoutes.js";

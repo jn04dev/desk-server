@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import { Readable } from "node:stream";
 import { Schema } from "effect";
 import type { Context, Hono } from "hono";
 import { FileResolveRequest } from "@desk-v2/schema";
@@ -8,11 +10,164 @@ import type { LocalUnlockController } from "./deviceAuthRoutes.js";
 
 const REMOTE_LOCKED_ERROR = "Unlock private local access to view Mac Mini files remotely.";
 const SAFE_HOST_RE = /^[A-Za-z0-9.-]+(?::\d{1,5})?$/;
+const STREAM_HIGH_WATER_MARK = 64 * 1024;
 
 const SVG_PREVIEW_CSP =
   "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'self'";
 
 const PDF_PREVIEW_CSP = "default-src 'none'; frame-ancestors 'self'";
+
+const MEDIA_PREVIEW_CSP = "default-src 'none'; media-src 'self'; frame-ancestors 'self'";
+
+const BYTES_RANGE_UNIT_RE = /^bytes=/i;
+const RANGE_START_END_RE = /^(\d+)-(\d+)$/;
+const RANGE_OPEN_END_RE = /^(\d+)-$/;
+const RANGE_SUFFIX_RE = /^-(\d+)$/;
+
+export type ByteRangeParseResult =
+  | { readonly kind: "none" }
+  | { readonly kind: "ignore" }
+  | { readonly kind: "unsatisfiable" }
+  | { readonly kind: "range"; readonly start: number; readonly end: number };
+
+/**
+ * Parse an HTTP `Range` request header per RFC 9110 §14 for a resource of `totalSize` bytes.
+ *
+ * - Missing/empty header -> `{ kind: "none" }` (serve full 200 OK).
+ * - Non-`bytes=` unit or multi-range (`bytes=0-10, 20-30`) -> `{ kind: "ignore" }` (serve full 200 OK per RFC 9110 §14.2).
+ * - Valid single byte-range (`start-end`, `start-`, `-suffixLength`) -> `{ kind: "range", start, end }` with `end` clamped to `totalSize - 1`.
+ * - Malformed `bytes=` syntax, 0-byte file, `start >= totalSize`, `start > end`, or `bytes=-0` -> `{ kind: "unsatisfiable" }` (serve 416 with `Content-Range: bytes *\/<totalSize>`).
+ */
+export function parseByteRangeHeader(
+  rawHeader: string | undefined | null,
+  totalSize: number
+): ByteRangeParseResult {
+  if (!rawHeader) return { kind: "none" };
+  const trimmed = rawHeader.trim();
+  if (!trimmed) return { kind: "none" };
+
+  if (!BYTES_RANGE_UNIT_RE.test(trimmed)) {
+    return { kind: "ignore" };
+  }
+
+  const rangeSet = trimmed.slice("bytes=".length).trim();
+  if (!rangeSet) {
+    return { kind: "unsatisfiable" };
+  }
+  if (rangeSet.includes(",")) {
+    return { kind: "ignore" };
+  }
+  if (rangeSet.length > 128) {
+    return { kind: "unsatisfiable" };
+  }
+
+  if (!Number.isSafeInteger(totalSize) || totalSize <= 0) {
+    return { kind: "unsatisfiable" };
+  }
+
+  const startEnd = RANGE_START_END_RE.exec(rangeSet);
+  if (startEnd) {
+    const start = Number(startEnd[1]);
+    const rawEnd = Number(startEnd[2]);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(rawEnd) || start > rawEnd || start >= totalSize) {
+      return { kind: "unsatisfiable" };
+    }
+    return { kind: "range", start, end: Math.min(rawEnd, totalSize - 1) };
+  }
+
+  const openEnd = RANGE_OPEN_END_RE.exec(rangeSet);
+  if (openEnd) {
+    const start = Number(openEnd[1]);
+    if (!Number.isSafeInteger(start) || start >= totalSize) {
+      return { kind: "unsatisfiable" };
+    }
+    return { kind: "range", start, end: totalSize - 1 };
+  }
+
+  const suffix = RANGE_SUFFIX_RE.exec(rangeSet);
+  if (suffix) {
+    const suffixLength = Number(suffix[1]);
+    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) {
+      return { kind: "unsatisfiable" };
+    }
+    const start = suffixLength >= totalSize ? 0 : totalSize - suffixLength;
+    return { kind: "range", start, end: totalSize - 1 };
+  }
+
+  return { kind: "unsatisfiable" };
+}
+
+function closeFdQuietly(fd: number): void {
+  try {
+    fs.closeSync(fd);
+  } catch {
+    // ignore close error on abort/teardown
+  }
+}
+
+/**
+ * Convert an already-opened, validated regular-file `fd` into a Web `ReadableStream<Uint8Array>`
+ * spanning `[start, end]` inclusive via `fs.createReadStream` + `Readable.toWeb`, ensuring the
+ * underlying stream and file descriptor are destroyed/closed immediately on client cancel or abort
+ * with zero leaked descriptors and zero unhandled `'error'` events (JND-41).
+ */
+export function createSafeRangeWebStream(
+  fd: number,
+  start: number,
+  end: number,
+  signal?: AbortSignal
+): ReadableStream<Uint8Array> {
+  if (signal?.aborted) {
+    closeFdQuietly(fd);
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.close();
+      },
+    });
+  }
+
+  let readStream: fs.ReadStream;
+  try {
+    readStream = fs.createReadStream("", {
+      fd,
+      start,
+      end,
+      autoClose: true,
+      highWaterMark: STREAM_HIGH_WATER_MARK,
+    });
+  } catch (err) {
+    closeFdQuietly(fd);
+    throw err;
+  }
+
+  // Prevent unhandled 'error' events from crashing the process during rapid seek/abort teardown.
+  readStream.on("error", () => {});
+
+  const cleanup = () => {
+    signal?.removeEventListener("abort", onAbort);
+  };
+
+  const onAbort = () => {
+    cleanup();
+    if (!readStream.destroyed) {
+      readStream.destroy();
+    }
+  };
+
+  readStream.once("close", cleanup);
+
+  const webStream = Readable.toWeb(readStream) as unknown as ReadableStream<Uint8Array>;
+
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+
+  return webStream;
+}
 
 /**
  * Opaque-origin sandbox CSP for HTML previews (no allow-same-origin) so untrusted HTML
@@ -177,17 +332,31 @@ export function registerFilePreviewRoutes(
   });
 
   const handleView = (c: Context) => {
-    c.header("X-Content-Type-Options", "nosniff");
-    c.header("Cache-Control", "private, no-store");
-    c.header("Referrer-Policy", "no-referrer");
+    const isHead = c.req.method === "HEAD";
+    const viewError = (
+      body: Record<string, unknown>,
+      status: 400 | 403 | 404 | 413
+    ) => {
+      const errHeaders: Record<string, string> = {
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "SAMEORIGIN",
+        "Content-Type": "application/json; charset=UTF-8",
+      };
+      if (isHead) {
+        return c.newResponse(null, status, errHeaders);
+      }
+      return c.newResponse(JSON.stringify(body), status, errHeaders);
+    };
 
     const token = c.req.param("token") ?? "";
     const entry = filePreview.lookupToken(token);
     if (!entry) {
-      return c.json({ ok: false, error: "Preview link expired or not found." }, 404);
+      return viewError({ ok: false, error: "Preview link expired or not found." }, 404);
     }
     if (entry.portKind !== portKind) {
-      return c.json({ ok: false, error: "Preview token is not valid on this port." }, 403);
+      return viewError({ ok: false, error: "Preview token is not valid on this port." }, 403);
     }
 
     if (
@@ -199,30 +368,109 @@ export function registerFilePreviewRoutes(
         entry.deviceTokenHash ?? null
       )
     ) {
-      return c.json({ ok: false, locked: true, error: REMOTE_LOCKED_ERROR }, 403);
+      return viewError({ ok: false, locked: true, error: REMOTE_LOCKED_ERROR }, 403);
     }
 
     const parsedSub = extractRelativeSubPath(c.req.url, token);
     if (!parsedSub.ok) {
-      return c.json({ ok: false, error: parsedSub.error }, parsedSub.status);
+      return viewError({ ok: false, error: parsedSub.error }, parsedSub.status);
     }
 
-    const asset = filePreview.resolveViewAsset(entry, parsedSub.subPath);
+    const asset = filePreview.openViewAsset(entry, parsedSub.subPath, { headOnly: isHead });
     if (!asset.ok) {
-      return c.json({ ok: false, error: asset.error }, asset.status);
+      return viewError({ ok: false, error: asset.error }, asset.status);
     }
 
-    c.header("Content-Type", asset.mimeType);
-    if (asset.isHtml) {
-      c.header("Content-Security-Policy", buildHtmlPreviewCsp(resolveRequestOriginForCsp(c, portKind), token));
-    } else if (asset.isSvg) {
-      c.header("Content-Security-Policy", SVG_PREVIEW_CSP);
-    } else if (asset.mimeType === "application/pdf") {
-      c.header("Content-Security-Policy", PDF_PREVIEW_CSP);
+    if (asset.isMedia) {
+      let fdToClose: number | null = asset.mode === "stream" ? asset.fd : null;
+      const releaseFd = () => {
+        if (fdToClose !== null) {
+          const fd = fdToClose;
+          fdToClose = null;
+          closeFdQuietly(fd);
+        }
+      };
+
+      try {
+        const rangeRes = parseByteRangeHeader(c.req.header("range"), asset.sizeBytes);
+        const mediaBaseHeaders: Record<string, string> = {
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "no-referrer",
+          "X-Frame-Options": "SAMEORIGIN",
+          "Cache-Control": "private, no-store, no-transform",
+          "Content-Security-Policy": MEDIA_PREVIEW_CSP,
+          "Accept-Ranges": "bytes",
+        };
+
+        if (rangeRes.kind === "unsatisfiable") {
+          releaseFd();
+          return c.newResponse(null, 416, {
+            ...mediaBaseHeaders,
+            "Content-Range": `bytes */${asset.sizeBytes}`,
+            "Content-Length": "0",
+          });
+        }
+
+        if (rangeRes.kind === "range") {
+          const chunkLength = rangeRes.end - rangeRes.start + 1;
+          const headers: Record<string, string> = {
+            ...mediaBaseHeaders,
+            "Content-Type": asset.mimeType,
+            "Content-Range": `bytes ${rangeRes.start}-${rangeRes.end}/${asset.sizeBytes}`,
+            "Content-Length": String(chunkLength),
+          };
+          if (isHead || asset.mode !== "stream") {
+            releaseFd();
+            return c.newResponse(null, 206, headers);
+          }
+          const fd = asset.fd;
+          fdToClose = null;
+          const stream = createSafeRangeWebStream(fd, rangeRes.start, rangeRes.end, c.req.raw.signal);
+          return c.newResponse(stream, 206, headers);
+        }
+
+        // Full 200 OK media representation (no Range header, or ignored non-bytes / multi-range)
+        const headers: Record<string, string> = {
+          ...mediaBaseHeaders,
+          "Content-Type": asset.mimeType,
+          "Content-Length": String(asset.sizeBytes),
+        };
+        if (isHead || asset.mode !== "stream" || asset.sizeBytes === 0) {
+          releaseFd();
+          return c.newResponse(null, 200, headers);
+        }
+        const fd = asset.fd;
+        fdToClose = null;
+        const stream = createSafeRangeWebStream(fd, 0, asset.sizeBytes - 1, c.req.raw.signal);
+        return c.newResponse(stream, 200, headers);
+      } catch (err) {
+        releaseFd();
+        throw err;
+      }
     }
-    return c.body(new Uint8Array(asset.bytes));
+
+    const headers: Record<string, string> = {
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "private, no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Frame-Options": "SAMEORIGIN",
+      "Content-Type": asset.mimeType,
+      "Content-Length": String(asset.sizeBytes),
+    };
+    if (asset.isHtml) {
+      headers["Content-Security-Policy"] = buildHtmlPreviewCsp(resolveRequestOriginForCsp(c, portKind), token);
+    } else if (asset.isSvg) {
+      headers["Content-Security-Policy"] = SVG_PREVIEW_CSP;
+    } else if (asset.mimeType === "application/pdf") {
+      headers["Content-Security-Policy"] = PDF_PREVIEW_CSP;
+    }
+
+    if (isHead || asset.mode !== "buffered") {
+      return c.newResponse(null, 200, headers);
+    }
+    return c.newResponse(new Uint8Array(asset.bytes), 200, headers);
   };
 
-  app.get("/api/files/view/:token", handleView);
-  app.get("/api/files/view/:token/*", handleView);
+  app.on(["GET", "HEAD"], "/api/files/view/:token", handleView);
+  app.on(["GET", "HEAD"], "/api/files/view/:token/*", handleView);
 }
