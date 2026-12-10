@@ -20,7 +20,11 @@ import type { PortKind } from "../security/guard.js";
  */
 export const DEFAULT_VOLATILE_TELEMETRY_THROTTLE_MS = 45_000;
 
-export type SnapshotBroadcastScope = "local" | "remote:locked" | "remote:unlocked";
+export type SnapshotBroadcastScope =
+  | "local:unlocked"
+  | "local:locked"
+  | "remote:unlocked"
+  | "remote:locked";
 
 export type SnapshotBroadcastDecisionReason =
   | "initial"
@@ -59,8 +63,10 @@ export function resolveSnapshotBroadcastScope(
   portKind: PortKind,
   isUnlocked: boolean
 ): SnapshotBroadcastScope {
-  if (portKind !== "remote") return "local";
-  return isUnlocked ? "remote:unlocked" : "remote:locked";
+  if (portKind === "remote") {
+    return isUnlocked ? "remote:unlocked" : "remote:locked";
+  }
+  return isUnlocked ? "local:unlocked" : "local:locked";
 }
 
 function projectSpaceForSemanticHash(space: Space): unknown {
@@ -203,52 +209,52 @@ export function projectSnapshotForSemanticHash(snap: DeskSnapshot): unknown {
   };
 }
 
-function appendCanonicalJson(out: string[], value: unknown): void {
+function updateCanonicalJsonHash(hash: crypto.Hash, value: unknown): void {
   if (value === null || value === undefined) {
-    out.push("null");
+    hash.update("null");
     return;
   }
   const t = typeof value;
   if (t === "boolean" || t === "number" || t === "string") {
-    out.push(JSON.stringify(value));
+    hash.update(JSON.stringify(value));
     return;
   }
   if (Array.isArray(value)) {
-    out.push("[");
+    hash.update("[");
     for (let i = 0; i < value.length; i++) {
-      if (i > 0) out.push(",");
-      appendCanonicalJson(out, value[i]);
+      if (i > 0) hash.update(",");
+      updateCanonicalJsonHash(hash, value[i]);
     }
-    out.push("]");
+    hash.update("]");
     return;
   }
   if (t === "object") {
     const rec = value as Record<string, unknown>;
     const keys = Object.keys(rec).sort();
-    out.push("{");
+    hash.update("{");
     let first = true;
     for (const k of keys) {
       const v = rec[k];
       if (v === undefined) continue;
-      if (!first) out.push(",");
+      if (!first) hash.update(",");
       first = false;
-      out.push(JSON.stringify(k));
-      out.push(":");
-      appendCanonicalJson(out, v);
+      hash.update(JSON.stringify(k));
+      hash.update(":");
+      updateCanonicalJsonHash(hash, v);
     }
-    out.push("}");
+    hash.update("}");
   }
 }
 
 /**
  * Compute a deterministic SHA-256 semantic digest of a scope-sanitized `DeskSnapshot`,
  * excluding per-tick volatile timestamps and runtime telemetry counters.
+ * Streams canonical JSON fragments directly into the hash to avoid giant intermediate strings.
  */
 export function computeSnapshotSemanticHash(snap: DeskSnapshot): string {
-  const projected = projectSnapshotForSemanticHash(snap);
-  const chunks: string[] = [];
-  appendCanonicalJson(chunks, projected);
-  return crypto.createHash("sha256").update(chunks.join(""), "utf8").digest("hex");
+  const hash = crypto.createHash("sha256");
+  updateCanonicalJsonHash(hash, projectSnapshotForSemanticHash(snap));
+  return hash.digest("hex");
 }
 
 interface ScopeBroadcastState {

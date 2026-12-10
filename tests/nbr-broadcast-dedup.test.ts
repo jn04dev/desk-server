@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import http from "node:http";
+import type net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { Effect, Schema } from "effect";
@@ -11,6 +12,7 @@ import {
   type DecisionCard,
   type DeskSnapshot as DeskSnapshotType,
   type FleetTelemetry,
+  type PermissionPrompt,
   type Space,
   type VoiceEngineStatus,
 } from "@desk-v2/schema";
@@ -428,30 +430,30 @@ describe("NBR PR2: snapshot semantic hash & broadcast deduplication", () => {
 
     const demo = buildDemoFixture();
     const snap0 = makeBaseSnapshot(demo, 0);
-    // First client joins "local"
-    tracker.observeInitialClientSend("local", snap0, nowMs);
+    // First client joins "local:unlocked"
+    tracker.observeInitialClientSend("local:unlocked", snap0, nowMs);
 
     // Second client joins 30s later -> must NOT reset the 45s heartbeat timer for client 1
     nowMs += 30_000;
-    tracker.observeInitialClientSend("local", makeBaseSnapshot(demo, 12), nowMs);
+    tracker.observeInitialClientSend("local:unlocked", makeBaseSnapshot(demo, 12), nowMs);
 
     // At +40s total, still suppressed
     nowMs += 10_000;
-    expect(tracker.evaluateBroadcast("local", makeBaseSnapshot(demo, 16), nowMs)).toMatchObject({
+    expect(tracker.evaluateBroadcast("local:unlocked", makeBaseSnapshot(demo, 16), nowMs)).toMatchObject({
       shouldBroadcast: false,
       reason: "suppressed",
     });
 
     // At +45s total (since client 1's initial send), telemetry throttle elapses!
     nowMs += 5_000;
-    expect(tracker.evaluateBroadcast("local", makeBaseSnapshot(demo, 18), nowMs)).toMatchObject({
+    expect(tracker.evaluateBroadcast("local:unlocked", makeBaseSnapshot(demo, 18), nowMs)).toMatchObject({
       shouldBroadcast: true,
       reason: "telemetry_throttle_elapsed",
     });
 
     // Immediately suppressed again after heartbeat
     nowMs += 2_500;
-    expect(tracker.evaluateBroadcast("local", makeBaseSnapshot(demo, 19), nowMs)).toMatchObject({
+    expect(tracker.evaluateBroadcast("local:unlocked", makeBaseSnapshot(demo, 19), nowMs)).toMatchObject({
       shouldBroadcast: false,
       reason: "suppressed",
     });
@@ -461,7 +463,7 @@ describe("NBR PR2: snapshot semantic hash & broadcast deduplication", () => {
       ...makeBaseSnapshot(demo, 20),
       herdrOnline: false,
     };
-    expect(tracker.evaluateBroadcast("local", mutated, nowMs)).toMatchObject({
+    expect(tracker.evaluateBroadcast("local:unlocked", mutated, nowMs)).toMatchObject({
       shouldBroadcast: true,
       reason: "semantic_change",
     });
@@ -603,7 +605,8 @@ describe("NBR PR2: snapshot semantic hash & broadcast deduplication", () => {
     expect(httpSnap.generatedAt).toBeGreaterThanOrEqual(initialGenAt);
     expect(httpSnap.telemetry.techStats?.serverUptimeS).toBeGreaterThanOrEqual(60);
 
-    // 4. Verify volatile telemetry heartbeat DOES emit once throttle interval elapses (short 200ms server)
+    // 4. Verify volatile telemetry heartbeat DOES emit once throttle interval elapses (deterministic clock)
+    let shortClockMs = 1_000_000;
     const shortSrv = createDeskServer(
       {
         cfg,
@@ -625,6 +628,7 @@ describe("NBR PR2: snapshot semantic hash & broadcast deduplication", () => {
         pollMs: 0,
         wsHeartbeatMs: 0,
         wsVolatileTelemetryThrottleMs: 200,
+        wsClock: () => shortClockMs,
       }
     );
     cleanupTasks.push(() => shortSrv.close());
@@ -635,13 +639,15 @@ describe("NBR PR2: snapshot semantic hash & broadcast deduplication", () => {
     const shortClient = await connectSnapshotWs(`ws://127.0.0.1:${shortPort}/api/ws`, { Origin: shortBase });
     expect(shortClient.frames.length).toBe(1);
 
-    // Immediate idle tick inside 200ms window -> suppressed
+    // Idle tick inside 200ms window (+150ms) -> suppressed
+    shortClockMs += 150;
     await shortSrv.refreshSnapshot();
     await new Promise((r) => setTimeout(r, 40));
     expect(shortClient.frames.length).toBe(1);
 
-    // After 230ms (> 200ms throttle) -> volatile telemetry heartbeat emits!
-    await new Promise((r) => setTimeout(r, 200));
+    // Once >= 200ms elapses (+250ms total) -> volatile telemetry heartbeat emits!
+    shortClockMs += 100;
+    await new Promise((r) => setTimeout(r, 5));
     await shortSrv.refreshSnapshot();
     expect(await shortClient.waitForCount(2, 1000)).toBe(true);
     expect(shortClient.frames.length).toBe(2);
@@ -649,7 +655,8 @@ describe("NBR PR2: snapshot semantic hash & broadcast deduplication", () => {
       shortClient.frames[0]!.snapshot.generatedAt
     );
 
-    // Immediate next idle tick is suppressed again
+    // Next idle tick (+50ms after heartbeat) is suppressed again
+    shortClockMs += 50;
     await shortSrv.refreshSnapshot();
     await new Promise((r) => setTimeout(r, 40));
     expect(shortClient.frames.length).toBe(2);
@@ -1219,5 +1226,188 @@ describe("NBR PR2: snapshot semantic hash & broadcast deduplication", () => {
     ).toBe(REMOTE_REDACTED_FEED_TEXT);
     expect(JSON.stringify(remoteLatest)).not.toContain("CONFIDENTIAL-TAX");
     expect(JSON.stringify(remoteLatest)).not.toContain("CONFIDENTIAL-PANE");
+  });
+
+  it("retries missed semantic changes on the very next idle tick after transient backpressure and continues evicting permanently wedged clients", async () => {
+    const tmp = makeTempDir("desk-nbr-backpressure-retry-");
+    const stateDir = path.join(tmp, "state");
+    const seatsDir = path.join(tmp, "seats");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(seatsDir, { recursive: true });
+
+    const store = createSqliteEventStore(":memory:");
+    cleanupTasks.push(() => store.close());
+    const cfg = await Effect.runPromise(loadConfig({ port: 0, stateDir, seatsDir }));
+    const guard = makeSecurityGuard({ localPort: 0, devOrigins: [], tailnet: cfg.tailnet });
+
+    const demo = buildDemoFixture();
+    const paddedBlock = "Z".repeat(16_000);
+    let mutableSpaces: Space[] = demo.spaces.map((s, idx) =>
+      idx === 0
+        ? {
+            ...s,
+            local: false,
+            panes: s.panes.map((p) => ({ ...p, local: false })),
+            feed: Array.from({ length: 12 }, (_, j) => ({
+              id: `bp-${j}`,
+              paneId: s.primaryPaneId,
+              role: "assistant" as const,
+              text: `${paddedBlock} #${j}`,
+              at: `2026-12-10T12:00:${String(j).padStart(2, "0")}.000Z`,
+              local: false,
+            })),
+          }
+        : { ...s, local: false, panes: s.panes.map((p) => ({ ...p, local: false })) }
+    );
+    let mutablePermissions: PermissionPrompt[] = [];
+
+    const herdr = makeHerdrAdapter({
+      deskV1StateDir: cfg.deskV1StateDir,
+      seatsDir: cfg.seatsDir,
+      scratchDir: cfg.scratchDir,
+      userName: "Owner",
+      store,
+      fixture: {
+        get spaces() {
+          return mutableSpaces;
+        },
+        get permissions() {
+          return mutablePermissions;
+        },
+      },
+    });
+    const askJake = makeAskJakeAdapter({ deskV1StateDir: cfg.deskV1StateDir, store, fixtureDecisions: [] });
+    const rollover = makeRolloverAdapter({ seatsDir: cfg.seatsDir, store, fixtureMode: true });
+    let srvRef: DeskServerHandle | null = null;
+    const voice = makeVoiceService({
+      cfg: cfg.voice,
+      userName: "Owner",
+      getSnapshot: () => srvRef!.getSnapshot(),
+      herdr,
+      askJake,
+    });
+
+    let wsNowMs = 5_000_000;
+    const softThresholdBytes = 256 * 1024;
+    const srv = createDeskServer(
+      { cfg, guard, store, herdr, askJake, rollover, voice },
+      {
+        portKind: "local",
+        pollMs: 0,
+        wsHeartbeatMs: 0,
+        wsMaxPushBufferedBytes: softThresholdBytes,
+        wsMaxPushConsecutiveDrops: 4,
+        wsVolatileTelemetryThrottleMs: 60_000,
+        wsClock: () => wsNowMs,
+      }
+    );
+    srvRef = srv;
+    cleanupTasks.push(() => srv.close());
+
+    await srv.refreshSnapshot();
+    const port = await listenServer(srv.server);
+    const base = `http://127.0.0.1:${port}`;
+
+    const healthyClient = await connectSnapshotWs(`ws://127.0.0.1:${port}/api/ws`, { Origin: base });
+    const slowClient = await connectSnapshotWs(`ws://127.0.0.1:${port}/api/ws`, { Origin: base });
+    expect(srv.getWsClientCount()).toBe(2);
+
+    const slowSocket = (slowClient.ws as unknown as { _socket?: net.Socket })._socket;
+    expect(slowSocket).toBeDefined();
+
+    // Pause slowClient reads and push heavy semantic snapshots until server buffer crosses soft threshold
+    // (staying well under the 4x severe-termination limit so it exercises soft backpressure drops).
+    slowSocket!.pause();
+    for (let i = 0; i < 40 && srv.getMaxWsBufferedBytes() <= softThresholdBytes; i++) {
+      mutableSpaces = mutableSpaces.map((s, idx) =>
+        idx === 0 ? { ...s, summary: `Backpressure fill #${i}` } : s
+      );
+      await srv.refreshSnapshot();
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(srv.getMaxWsBufferedBytes()).toBeGreaterThan(softThresholdBytes);
+    expect(srv.getMaxWsBufferedBytes()).toBeLessThanOrEqual(softThresholdBytes * 4);
+    expect(srv.getWsClientCount()).toBe(2);
+
+    // Emit a critical semantic mutation (new permission prompt) while slowClient is backpressured!
+    const criticalPerm: PermissionPrompt = {
+      id: "perm-critical-retry",
+      spaceKey: mutableSpaces[0]!.spaceKey,
+      spaceLabel: mutableSpaces[0]!.label,
+      paneId: mutableSpaces[0]!.primaryPaneId!,
+      agent: "claude",
+      promptText: "Approve critical deployment?",
+      kind: "approval",
+      detectedAt: Date.now(),
+      local: false,
+    };
+    mutablePermissions = [criticalPerm];
+    await srv.refreshSnapshot();
+
+    // Healthy client receives the permission prompt immediately; slow client dropped it
+    expect(
+      await waitForCondition(
+        () =>
+          healthyClient.frames.some((f) =>
+            f.snapshot.permissions.some((p) => p.id === "perm-critical-retry")
+          ),
+        2000
+      )
+    ).toBe(true);
+    const healthyCountAfterPerm = healthyClient.frames.length;
+
+    // Resume slowClient TCP socket so its queued pre-prompt frames drain cleanly
+    slowSocket!.resume();
+    expect(await waitForCondition(() => srv.getMaxWsBufferedBytes() === 0, 2000)).toBe(true);
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Confirm slowClient is still connected and did NOT receive the dropped permission prompt yet
+    expect(srv.getWsClientCount()).toBe(2);
+    expect(
+      slowClient.frames.some((f) =>
+        f.snapshot.permissions.some((p) => p.id === "perm-critical-retry")
+      )
+    ).toBe(false);
+
+    // Trigger ONE completely idle tick (still inside the 60s throttle window, ZERO new semantic changes!)
+    wsNowMs += 2_500;
+    await srv.refreshSnapshot();
+
+    // slowClient MUST receive the missed permission prompt immediately on this very next idle tick!
+    expect(
+      await waitForCondition(
+        () =>
+          slowClient.frames.some((f) =>
+            f.snapshot.permissions.some((p) => p.id === "perm-critical-retry")
+          ),
+        2000
+      )
+    ).toBe(true);
+
+    // Healthy client (which already had this hash) MUST receive ZERO redundant frames!
+    await new Promise((r) => setTimeout(r, 50));
+    expect(healthyClient.frames.length).toBe(healthyCountAfterPerm);
+
+    // Part 2: A client that STAYS wedged behind on lastSentHash keeps incrementing backpressureDrops
+    // across subsequent idle ticks and gets evicted cleanly after wsMaxPushConsecutiveDrops (4).
+    slowSocket!.pause();
+    for (let i = 0; i < 40 && srv.getMaxWsBufferedBytes() <= softThresholdBytes; i++) {
+      mutableSpaces = mutableSpaces.map((s, idx) =>
+        idx === 0 ? { ...s, summary: `Wedged fill #${i}` } : s
+      );
+      await srv.refreshSnapshot();
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(srv.getMaxWsBufferedBytes()).toBeGreaterThan(softThresholdBytes);
+
+    // Push ONE semantic mutation while wedged, then ONLY idle ticks -> must evict wedged slowClient
+    mutablePermissions = [];
+    await srv.refreshSnapshot();
+    for (let i = 0; i < 6 && srv.getWsClientCount() > 1; i++) {
+      wsNowMs += 2_500;
+      await srv.refreshSnapshot();
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(await waitForCondition(() => srv.getWsClientCount() === 1, 2000)).toBe(true);
   });
 });

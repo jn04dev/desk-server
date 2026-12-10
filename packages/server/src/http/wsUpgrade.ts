@@ -116,6 +116,7 @@ export function attachDeskWebSockets(
     alive: boolean;
     backpressureDrops: number;
     lastSentScope: SnapshotBroadcastScope | null;
+    lastSentHash: string | null;
     pendingExplicitRefresh: boolean;
   }
 
@@ -344,7 +345,10 @@ export function attachDeskWebSockets(
 
     const clientsByScope = new Map<
       SnapshotBroadcastScope,
-      Array<{ readonly ws: WebSocket; readonly meta: PushClientMeta }>
+      {
+        readonly isUnlocked: boolean;
+        readonly clients: Array<{ readonly ws: WebSocket; readonly meta: PushClientMeta }>;
+      }
     >();
 
     for (const [ws, meta] of Array.from(pushClients.entries())) {
@@ -372,12 +376,13 @@ export function attachDeskWebSockets(
         }
         continue;
       }
-      const scope = resolveSnapshotBroadcastScope(portKind, isPushClientUnlocked(meta));
-      const list = clientsByScope.get(scope);
-      if (list) {
-        list.push({ ws, meta });
+      const isUnlocked = isPushClientUnlocked(meta);
+      const scope = resolveSnapshotBroadcastScope(portKind, isUnlocked);
+      const entry = clientsByScope.get(scope);
+      if (entry) {
+        entry.clients.push({ ws, meta });
       } else {
-        clientsByScope.set(scope, [{ ws, meta }]);
+        clientsByScope.set(scope, { isUnlocked, clients: [{ ws, meta }] });
       }
     }
 
@@ -389,14 +394,16 @@ export function attachDeskWebSockets(
     broadcastTracker.retainScopes(new Set(clientsByScope.keys()));
     const nowMs = clock();
 
-    for (const [scope, scopeClients] of clientsByScope.entries()) {
-      const isUnlocked = scope !== "remote:locked";
+    for (const [scope, { isUnlocked, clients: scopeClients }] of clientsByScope.entries()) {
       const scopedSnap = ctx.clientSnapshot(snap, isUnlocked);
       const decision = broadcastTracker.evaluateBroadcast(scope, scopedSnap, nowMs);
       const targets = decision.shouldBroadcast
         ? scopeClients
         : scopeClients.filter(
-            ({ meta }) => meta.lastSentScope !== scope || meta.pendingExplicitRefresh
+            ({ meta }) =>
+              meta.lastSentHash !== decision.semanticHash ||
+              meta.lastSentScope !== scope ||
+              meta.pendingExplicitRefresh
           );
       if (targets.length === 0) continue;
 
@@ -431,9 +438,10 @@ export function attachDeskWebSockets(
         try {
           ws.send(payloadBuf, { binary: false });
           meta.lastSentScope = scope;
+          meta.lastSentHash = decision.semanticHash;
           meta.pendingExplicitRefresh = false;
         } catch {
-          // ignore dropped client
+          // leave lastSentHash unchanged so next tick retries if client stays open
         }
       }
     }
@@ -483,6 +491,7 @@ export function attachDeskWebSockets(
           alive: true,
           backpressureDrops: 0,
           lastSentScope: null,
+          lastSentHash: null,
           pendingExplicitRefresh: false,
         };
         pushClients.set(ws, meta);
@@ -502,9 +511,9 @@ export function attachDeskWebSockets(
           );
           ws.send(initialBuf, { binary: false });
           meta.lastSentScope = initialScope;
-          broadcastTracker.observeInitialClientSend(initialScope, initialSnap, clock());
+          meta.lastSentHash = broadcastTracker.observeInitialClientSend(initialScope, initialSnap, clock());
         } catch {
-          // ignore
+          // leave lastSentHash null so next tick catches up if client stays open
         }
         ws.on("message", (raw) => {
           meta.alive = true;

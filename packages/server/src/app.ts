@@ -150,6 +150,7 @@ export function createDeskServer(
     wsMaxPushBufferedBytes?: number;
     wsMaxPushConsecutiveDrops?: number;
     wsVolatileTelemetryThrottleMs?: number;
+    wsClock?: () => number;
     memoryMonitorIntervalMs?: number;
   } = {}
 ): DeskServerHandle {
@@ -800,6 +801,7 @@ export function createDeskServer(
     maxPushBufferedBytes: opts.wsMaxPushBufferedBytes,
     maxPushConsecutiveDrops: opts.wsMaxPushConsecutiveDrops,
     volatileTelemetryThrottleMs: opts.wsVolatileTelemetryThrottleMs,
+    clock: opts.wsClock,
   });
 
   const pollTimer = pollMs > 0 ? setInterval(() => triggerRefresh(), pollMs) : null;
