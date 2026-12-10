@@ -527,6 +527,7 @@ describe("NBR PR 3: HTTP gzip/deflate and WebSocket permessage-deflate compressi
       const svg = `<svg xmlns="http://www.w3.org/2000/svg">${"<rect width='10' height='10'/>".repeat(120)}</svg>`;
       c.header("Content-Type", "image/svg+xml");
       c.header("Content-Length", String(Buffer.byteLength(svg)));
+      c.header("Accept-Ranges", "bytes");
       c.header("Vary", "Origin");
       c.header("ETag", '"svg-strong-1"');
       c.header("Set-Cookie", "desk_a=1; Path=/; HttpOnly", { append: true });
@@ -617,6 +618,7 @@ describe("NBR PR 3: HTTP gzip/deflate and WebSocket permessage-deflate compressi
     expect(svgRes.headers["content-encoding"]).toBe("gzip");
     expect(svgRes.headers.vary).toBe("Origin, Accept-Encoding");
     expect(svgRes.headers["content-length"]).toBeUndefined();
+    expect(svgRes.headers["accept-ranges"]).toBeUndefined();
     expect(svgRes.headers["transfer-encoding"]).toBe("chunked");
     expect(svgRes.headers.etag).toBe('W/"svg-strong-1"');
     const cookies = svgRes.headers["set-cookie"] ?? [];
@@ -738,6 +740,108 @@ describe("NBR PR 3: HTTP gzip/deflate and WebSocket permessage-deflate compressi
     expect(producedTailChunks).toBe(tailChunkCount);
     expect(result.decodedBytes).toBe(expectedTotalBytes);
     expect(result.wireBytes).toBeLessThan(expectedTotalBytes * 0.1);
+  });
+
+  it("handles slow-client backpressure on >=1.2 MiB incompressible text/plain stream with zero deadlock", async () => {
+    const { srv, port } = await makeCompressionTestServer();
+
+    // 1.2 MiB incompressible hex payload streamed in 32 KiB chunks with no Content-Length
+    const payloadStr = crypto.randomBytes(600_000).toString("hex");
+    const expectedBuf = Buffer.from(payloadStr, "utf8");
+    expect(expectedBuf.byteLength).toBe(1_200_000);
+
+    const chunkSize = 32 * 1024;
+    srv.app.get("/_test/incompressible-stream", () => {
+      let offset = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (offset >= expectedBuf.byteLength) {
+            controller.close();
+            return;
+          }
+          const end = Math.min(offset + chunkSize, expectedBuf.byteLength);
+          controller.enqueue(new Uint8Array(expectedBuf.subarray(offset, end)));
+          offset = end;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Accept-Ranges": "bytes",
+        },
+      });
+    });
+
+    const result = await new Promise<{
+      status: number;
+      contentEncoding: string | undefined;
+      contentLength: string | undefined;
+      acceptRanges: string | undefined;
+      decodedBuf: Buffer;
+      pauseCount: number;
+    }>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          path: "/_test/incompressible-stream",
+          method: "GET",
+          headers: { "Accept-Encoding": "gzip" },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          let chunkIdx = 0;
+          let pauseCount = 0;
+          const timers: Array<ReturnType<typeof setTimeout>> = [];
+
+          res.on("data", (chunk: Buffer) => {
+            chunks.push(chunk);
+            chunkIdx += 1;
+            // Pause 150ms right after chunk 1 to force server-side zlib/stream HWM backpressure,
+            // then pause briefly every 8 chunks to exercise repeated pause/resume cycles.
+            if (chunkIdx === 1) {
+              pauseCount += 1;
+              res.pause();
+              timers.push(setTimeout(() => res.resume(), 150));
+            } else if (chunkIdx % 8 === 0 && pauseCount < 6) {
+              pauseCount += 1;
+              res.pause();
+              timers.push(setTimeout(() => res.resume(), 15));
+            }
+          });
+          res.on("end", () => {
+            for (const t of timers) clearTimeout(t);
+            try {
+              const decodedBuf = zlib.gunzipSync(Buffer.concat(chunks));
+              resolve({
+                status: res.statusCode ?? 0,
+                contentEncoding: res.headers["content-encoding"],
+                contentLength: res.headers["content-length"],
+                acceptRanges: res.headers["accept-ranges"],
+                decodedBuf,
+                pauseCount,
+              });
+            } catch (err) {
+              reject(err);
+            }
+          });
+          res.on("error", (err) => {
+            for (const t of timers) clearTimeout(t);
+            reject(err);
+          });
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+
+    expect(result.status).toBe(200);
+    expect(result.contentEncoding).toBe("gzip");
+    expect(result.contentLength).toBeUndefined();
+    expect(result.acceptRanges).toBeUndefined();
+    expect(result.pauseCount).toBeGreaterThanOrEqual(2);
+    expect(result.decodedBuf.equals(expectedBuf)).toBe(true);
   });
 
   it("enables permessage-deflate on /api/ws with >=55% raw TCP byte reduction and supports uncompressed clients", async () => {

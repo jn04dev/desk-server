@@ -1,3 +1,4 @@
+import { pipeline, Readable } from "node:stream";
 import zlib from "node:zlib";
 import type { MiddlewareHandler } from "hono";
 
@@ -153,24 +154,9 @@ export function weakenStrongEtag(headers: Headers): void {
   headers.set("ETag", `W/${trimmed}`);
 }
 
-function waitForZlibDrain(zlibStream: zlib.Gzip | zlib.Deflate): Promise<void> {
-  return new Promise<void>((resolve) => {
-    const onDone = () => {
-      zlibStream.off("drain", onDone);
-      zlibStream.off("close", onDone);
-      zlibStream.off("error", onDone);
-      resolve();
-    };
-    zlibStream.once("drain", onDone);
-    zlibStream.once("close", onDone);
-    zlibStream.once("error", onDone);
-  });
-}
-
 /**
- * Streams initial probed chunks followed by all remaining upstream chunks through
- * a Node zlib Transform stream with O(1) memory, incremental Z_SYNC_FLUSH delivery,
- * downstream backpressure handling, and full cleanup on cancel/error.
+ * Streams initial probed chunks followed by remaining upstream chunks through a Node zlib
+ * Transform stream using native Node stream.pipeline backpressure and Readable.toWeb.
  */
 function createCompressedWebStream(
   initialChunks: ReadonlyArray<Uint8Array>,
@@ -178,110 +164,39 @@ function createCompressedWebStream(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   zlibStream: zlib.Gzip | zlib.Deflate
 ): ReadableStream<Uint8Array> {
-  let closed = false;
-  let pumping = false;
-  let sourceDone = initialSourceDone;
-  let initialIndex = 0;
-
-  const cleanup = (cancelSource: boolean) => {
-    if (closed) return;
-    closed = true;
-    zlibStream.removeAllListeners();
-    if (!zlibStream.destroyed) {
-      zlibStream.destroy();
-    }
-    if (cancelSource) {
-      void reader.cancel().catch(() => {});
-    }
+  async function* sourceChunks(): AsyncGenerator<Uint8Array> {
+    let completed = false;
     try {
-      reader.releaseLock();
-    } catch {
-      // already released
+      for (const chunk of initialChunks) {
+        yield chunk;
+      }
+      if (!initialSourceDone) {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            yield value;
+          }
+        }
+      }
+      completed = true;
+    } finally {
+      if (!completed) {
+        await reader.cancel().catch(() => {});
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // already released
+      }
     }
-  };
+  }
 
-  return new ReadableStream<Uint8Array>(
-    {
-      start(controller) {
-        zlibStream.on("data", (chunk: Buffer) => {
-          if (closed) return;
-          controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-          if ((controller.desiredSize ?? 1) <= 0) {
-            zlibStream.pause();
-          }
-        });
-        zlibStream.on("end", () => {
-          if (closed) return;
-          closed = true;
-          try {
-            reader.releaseLock();
-          } catch {
-            // already released
-          }
-          controller.close();
-        });
-        zlibStream.on("error", (err) => {
-          if (closed) return;
-          cleanup(true);
-          controller.error(err);
-        });
-      },
-
-      async pull(controller) {
-        if (closed) return;
-        if (zlibStream.isPaused()) {
-          zlibStream.resume();
-        }
-        if (pumping) return;
-        pumping = true;
-        try {
-          while (!closed && (controller.desiredSize ?? 1) > 0) {
-            if (initialIndex < initialChunks.length) {
-              const chunk = initialChunks[initialIndex++]!;
-              if (!zlibStream.write(chunk)) {
-                await waitForZlibDrain(zlibStream);
-              }
-              continue;
-            }
-
-            if (sourceDone) {
-              if (!zlibStream.writableEnded) {
-                zlibStream.end();
-              }
-              return;
-            }
-
-            const { done, value } = await reader.read();
-            if (closed) return;
-            if (done) {
-              sourceDone = true;
-              if (!zlibStream.writableEnded) {
-                zlibStream.end();
-              }
-              return;
-            }
-            if (value && value.byteLength > 0) {
-              if (!zlibStream.write(value)) {
-                await waitForZlibDrain(zlibStream);
-              }
-            }
-          }
-        } catch (err) {
-          if (!closed) {
-            cleanup(true);
-            controller.error(err);
-          }
-        } finally {
-          pumping = false;
-        }
-      },
-
-      cancel() {
-        cleanup(true);
-      },
-    },
-    { highWaterMark: 2 }
-  );
+  const src = Readable.from(sourceChunks(), { objectMode: false });
+  pipeline(src, zlibStream, () => {
+    // Errors are propagated to Readable.toWeb(zlibStream); callback prevents unhandled error throws.
+  });
+  return Readable.toWeb(zlibStream) as unknown as ReadableStream<Uint8Array>;
 }
 
 /**
@@ -418,7 +333,7 @@ export function createCompressionMiddleware(
 
     // Note: Hono's `c.res` setter copies headers from the prior Response onto the new Response.
     // Re-apply transformed headers on `c.res.headers` afterward so stale uncompressed
-    // Content-Length is deleted (chunked transfer), Vary is merged, and strong ETag is weakened.
+    // Content-Length and Accept-Ranges are deleted, Vary is merged, and strong ETag is weakened.
     c.res = new Response(compressedStream, {
       status: res.status,
       statusText: res.statusText,
@@ -427,6 +342,7 @@ export function createCompressionMiddleware(
     mergeVaryAcceptEncoding(c.res.headers);
     c.res.headers.set("Content-Encoding", encoding);
     c.res.headers.delete("Content-Length");
+    c.res.headers.delete("Accept-Ranges");
     weakenStrongEtag(c.res.headers);
   };
 }
