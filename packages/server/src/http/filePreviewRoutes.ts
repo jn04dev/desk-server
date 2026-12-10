@@ -11,6 +11,7 @@ import type { LocalUnlockController } from "./deviceAuthRoutes.js";
 const REMOTE_LOCKED_ERROR = "Unlock private local access to view Mac Mini files remotely.";
 const SAFE_HOST_RE = /^[A-Za-z0-9.-]+(?::\d{1,5})?$/;
 const STREAM_HIGH_WATER_MARK = 64 * 1024;
+export const MAX_CONCURRENT_MEDIA_STREAMS = 32;
 
 const SVG_PREVIEW_CSP =
   "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'self'";
@@ -23,6 +24,49 @@ const BYTES_RANGE_UNIT_RE = /^bytes=/i;
 const RANGE_START_END_RE = /^(\d+)-(\d+)$/;
 const RANGE_OPEN_END_RE = /^(\d+)-$/;
 const RANGE_SUFFIX_RE = /^-(\d+)$/;
+const HTTP_DATE_ALPHA_RE = /[A-Za-z]{3}/;
+
+export function buildStrongFileEtag(stat: {
+  readonly dev: number;
+  readonly ino: number;
+  readonly sizeBytes: number;
+  readonly mtimeMs: number;
+}): string {
+  return `"${stat.dev.toString(16)}-${stat.ino.toString(16)}-${stat.sizeBytes.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+}
+
+/**
+ * Evaluate RFC 9110 §13.1.5 `If-Range` against the current strong `ETag` and `mtimeMs`.
+ *
+ * - Missing/empty `If-Range` -> `true` (apply `Range` normally).
+ * - Weak entity-tag (`W/...`) -> `false` (weak ETags MUST NOT match `If-Range`).
+ * - Quoted strong entity-tag (`"..."`) -> strict byte-for-byte match against `currentEtag`.
+ * - HTTP-date -> exact match at 1-second HTTP-date resolution against `Math.floor(mtimeMs / 1000)`.
+ */
+export function matchesIfRange(
+  rawIfRange: string | undefined | null,
+  currentEtag: string,
+  mtimeMs: number
+): boolean {
+  if (!rawIfRange) return true;
+  const trimmed = rawIfRange.trim();
+  if (!trimmed) return true;
+
+  if (trimmed.startsWith("W/") || trimmed.startsWith("w/")) {
+    return false;
+  }
+  if (trimmed.startsWith('"')) {
+    return trimmed === currentEtag;
+  }
+  if (!HTTP_DATE_ALPHA_RE.test(trimmed)) {
+    return false;
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) {
+    return false;
+  }
+  return Math.floor(parsedMs / 1000) === Math.floor(mtimeMs / 1000);
+}
 
 export type ByteRangeParseResult =
   | { readonly kind: "none" }
@@ -115,10 +159,19 @@ export function createSafeRangeWebStream(
   fd: number,
   start: number,
   end: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onClosed?: () => void
 ): ReadableStream<Uint8Array> {
+  let closedNotified = false;
+  const notifyClosed = () => {
+    if (closedNotified) return;
+    closedNotified = true;
+    onClosed?.();
+  };
+
   if (signal?.aborted) {
     closeFdQuietly(fd);
+    notifyClosed();
     return new ReadableStream<Uint8Array>({
       start(controller) {
         controller.close();
@@ -133,10 +186,12 @@ export function createSafeRangeWebStream(
       start,
       end,
       autoClose: true,
+      emitClose: true,
       highWaterMark: STREAM_HIGH_WATER_MARK,
     });
   } catch (err) {
     closeFdQuietly(fd);
+    notifyClosed();
     throw err;
   }
 
@@ -145,6 +200,7 @@ export function createSafeRangeWebStream(
 
   const cleanup = () => {
     signal?.removeEventListener("abort", onAbort);
+    notifyClosed();
   };
 
   const onAbort = () => {
@@ -251,6 +307,7 @@ export function registerFilePreviewRoutes(
     readonly store: EventStoreApi;
     readonly filePreview: FilePreviewServiceApi;
     readonly localUnlock: LocalUnlockController;
+    readonly maxConcurrentMediaStreams?: number;
     readonly isDeviceCredentialActive?: (
       deviceId: string,
       source: "sqlite" | "legacy_v1",
@@ -259,6 +316,11 @@ export function registerFilePreviewRoutes(
   }
 ): void {
   const { portKind, store, filePreview, localUnlock, isDeviceCredentialActive } = ctx;
+  const maxConcurrentMediaStreams = Math.max(
+    1,
+    ctx.maxConcurrentMediaStreams ?? MAX_CONCURRENT_MEDIA_STREAMS
+  );
+  let activeMediaStreams = 0;
 
   const isRemoteDeviceAndUnlockActive = (
     unlockHash: string | null,
@@ -335,14 +397,15 @@ export function registerFilePreviewRoutes(
     const isHead = c.req.method === "HEAD";
     const viewError = (
       body: Record<string, unknown>,
-      status: 400 | 403 | 404 | 413
+      status: 400 | 403 | 404 | 413 | 503,
+      extraHeaders?: Record<string, string>
     ) => {
       const errHeaders: Record<string, string> = {
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "private, no-store",
         "Referrer-Policy": "no-referrer",
-        "X-Frame-Options": "SAMEORIGIN",
         "Content-Type": "application/json; charset=UTF-8",
+        ...extraHeaders,
       };
       if (isHead) {
         return c.newResponse(null, status, errHeaders);
@@ -391,8 +454,25 @@ export function registerFilePreviewRoutes(
         }
       };
 
+      let slotHeld = false;
+      const acquireStreamSlot = (): boolean => {
+        if (activeMediaStreams >= maxConcurrentMediaStreams) {
+          return false;
+        }
+        activeMediaStreams += 1;
+        slotHeld = true;
+        return true;
+      };
+      const releaseStreamSlot = () => {
+        if (slotHeld) {
+          slotHeld = false;
+          activeMediaStreams = Math.max(0, activeMediaStreams - 1);
+        }
+      };
+
       try {
-        const rangeRes = parseByteRangeHeader(c.req.header("range"), asset.sizeBytes);
+        const etag = buildStrongFileEtag(asset);
+        const lastModified = new Date(Math.floor(asset.mtimeMs / 1000) * 1000).toUTCString();
         const mediaBaseHeaders: Record<string, string> = {
           "X-Content-Type-Options": "nosniff",
           "Referrer-Policy": "no-referrer",
@@ -400,7 +480,25 @@ export function registerFilePreviewRoutes(
           "Cache-Control": "private, no-store, no-transform",
           "Content-Security-Policy": MEDIA_PREVIEW_CSP,
           "Accept-Ranges": "bytes",
+          ETag: etag,
+          "Last-Modified": lastModified,
         };
+
+        // RFC 9110 §14.2: Ignore Range / If-Range on HEAD; always return full 200 OK metadata with empty body.
+        if (isHead || asset.mode !== "stream") {
+          releaseFd();
+          return c.newResponse(null, 200, {
+            ...mediaBaseHeaders,
+            "Content-Type": asset.mimeType,
+            "Content-Length": String(asset.sizeBytes),
+          });
+        }
+
+        // RFC 9110 §13.1.5: Evaluate If-Range before Range; if it fails to match, ignore Range and serve full 200 OK.
+        const ifRangeOk = matchesIfRange(c.req.header("if-range"), etag, asset.mtimeMs);
+        const rangeRes: ByteRangeParseResult = ifRangeOk
+          ? parseByteRangeHeader(c.req.header("range"), asset.sizeBytes)
+          : { kind: "ignore" };
 
         if (rangeRes.kind === "unsatisfiable") {
           releaseFd();
@@ -412,6 +510,14 @@ export function registerFilePreviewRoutes(
         }
 
         if (rangeRes.kind === "range") {
+          if (!acquireStreamSlot()) {
+            releaseFd();
+            return viewError(
+              { ok: false, error: "Too many concurrent media streams." },
+              503,
+              { "Retry-After": "1" }
+            );
+          }
           const chunkLength = rangeRes.end - rangeRes.start + 1;
           const headers: Record<string, string> = {
             ...mediaBaseHeaders,
@@ -419,32 +525,49 @@ export function registerFilePreviewRoutes(
             "Content-Range": `bytes ${rangeRes.start}-${rangeRes.end}/${asset.sizeBytes}`,
             "Content-Length": String(chunkLength),
           };
-          if (isHead || asset.mode !== "stream") {
-            releaseFd();
-            return c.newResponse(null, 206, headers);
-          }
           const fd = asset.fd;
           fdToClose = null;
-          const stream = createSafeRangeWebStream(fd, rangeRes.start, rangeRes.end, c.req.raw.signal);
+          const stream = createSafeRangeWebStream(
+            fd,
+            rangeRes.start,
+            rangeRes.end,
+            c.req.raw.signal,
+            releaseStreamSlot
+          );
           return c.newResponse(stream, 206, headers);
         }
 
-        // Full 200 OK media representation (no Range header, or ignored non-bytes / multi-range)
+        // Full 200 OK media representation (no Range, ignored non-bytes / multi-range, or unmatched If-Range)
         const headers: Record<string, string> = {
           ...mediaBaseHeaders,
           "Content-Type": asset.mimeType,
           "Content-Length": String(asset.sizeBytes),
         };
-        if (isHead || asset.mode !== "stream" || asset.sizeBytes === 0) {
+        if (asset.sizeBytes === 0) {
           releaseFd();
           return c.newResponse(null, 200, headers);
         }
+        if (!acquireStreamSlot()) {
+          releaseFd();
+          return viewError(
+            { ok: false, error: "Too many concurrent media streams." },
+            503,
+            { "Retry-After": "1" }
+          );
+        }
         const fd = asset.fd;
         fdToClose = null;
-        const stream = createSafeRangeWebStream(fd, 0, asset.sizeBytes - 1, c.req.raw.signal);
+        const stream = createSafeRangeWebStream(
+          fd,
+          0,
+          asset.sizeBytes - 1,
+          c.req.raw.signal,
+          releaseStreamSlot
+        );
         return c.newResponse(stream, 200, headers);
       } catch (err) {
         releaseFd();
+        releaseStreamSlot();
         throw err;
       }
     }
@@ -453,7 +576,6 @@ export function registerFilePreviewRoutes(
       "X-Content-Type-Options": "nosniff",
       "Cache-Control": "private, no-store",
       "Referrer-Policy": "no-referrer",
-      "X-Frame-Options": "SAMEORIGIN",
       "Content-Type": asset.mimeType,
       "Content-Length": String(asset.sizeBytes),
     };

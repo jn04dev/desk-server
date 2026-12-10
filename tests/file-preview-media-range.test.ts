@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   FILE_PREVIEW_MEDIA_MAX_BYTES,
   FILE_PREVIEW_STREAM_MAX_BYTES,
+  MAX_CONCURRENT_MEDIA_STREAMS,
   buildDemoFixture,
+  buildStrongFileEtag,
   createDeskServer,
   createFilePreviewService,
   createSafeRangeWebStream,
@@ -17,6 +19,7 @@ import {
   makeRolloverAdapter,
   makeSecurityGuard,
   makeVoiceService,
+  matchesIfRange,
   parseByteRangeHeader,
   type DeskConfig,
 } from "@desk-v2/server";
@@ -100,7 +103,8 @@ function makeTestConfig(tmp: string): DeskConfig {
 async function startTestServer(
   tmp: string,
   portKind: "local" | "remote",
-  filePreview: ReturnType<typeof createFilePreviewService>
+  filePreview: ReturnType<typeof createFilePreviewService>,
+  opts: { readonly maxConcurrentMediaStreams?: number } = {}
 ) {
   const fixture = buildDemoFixture();
   const cfg = makeTestConfig(tmp);
@@ -149,7 +153,7 @@ async function startTestServer(
       telemetry,
       filePreview,
     },
-    { portKind, pollMs: 0 }
+    { portKind, pollMs: 0, maxConcurrentMediaStreams: opts.maxConcurrentMediaStreams }
   );
   handleRef = srv;
   await srv.refreshSnapshot();
@@ -173,7 +177,7 @@ async function startTestServer(
   };
 }
 
-function assertMediaSecurityHeaders(headers: Headers): void {
+function assertMediaSecurityHeaders(headers: Headers, expectValidators = true): void {
   expect(headers.get("accept-ranges")).toBe("bytes");
   expect(headers.get("cache-control")).toBe("private, no-store, no-transform");
   expect(headers.get("x-content-type-options")).toBe("nosniff");
@@ -183,6 +187,12 @@ function assertMediaSecurityHeaders(headers: Headers): void {
   expect(csp).toContain("default-src 'none'");
   expect(csp).toContain("media-src 'self'");
   expect(csp).toContain("frame-ancestors 'self'");
+  if (expectValidators) {
+    expect(headers.get("etag")).toMatch(/^"[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+"$/);
+    const lm = headers.get("last-modified");
+    expect(lm).toBeTruthy();
+    expect(Number.isFinite(Date.parse(lm!))).toBe(true);
+  }
 }
 
 describe("parseByteRangeHeader (RFC 9110 §14)", () => {
@@ -352,16 +362,18 @@ describe("Streamed HTTP Range 206 media previews & 100 MiB cap", () => {
       expect((await headRes.arrayBuffer()).byteLength).toBe(0);
     }
 
-    // HEAD with Range: bytes=0-1 -> 206 with exact Content-Range & empty body
-    const headRangeRes = await fetch(`${localSrv.baseUrl}${videoMeta.viewUrl}`, {
-      method: "HEAD",
-      headers: { Range: "bytes=0-1" },
-    });
-    expect(headRangeRes.status).toBe(206);
-    expect(headRangeRes.headers.get("content-range")).toBe("bytes 0-1/1024");
-    expect(headRangeRes.headers.get("content-length")).toBe("2");
-    assertMediaSecurityHeaders(headRangeRes.headers);
-    expect((await headRangeRes.arrayBuffer()).byteLength).toBe(0);
+    // RFC 9110 §14.2: HEAD ignores Range (valid or unsatisfiable) and always returns full 200 metadata with empty body
+    for (const headRange of ["bytes=0-1", "bytes=999999-"]) {
+      const headRangeRes = await fetch(`${localSrv.baseUrl}${videoMeta.viewUrl}`, {
+        method: "HEAD",
+        headers: { Range: headRange },
+      });
+      expect(headRangeRes.status).toBe(200);
+      expect(headRangeRes.headers.get("content-range")).toBeNull();
+      expect(headRangeRes.headers.get("content-length")).toBe("1024");
+      assertMediaSecurityHeaders(headRangeRes.headers);
+      expect((await headRangeRes.arrayBuffer()).byteLength).toBe(0);
+    }
 
     // Safari/AVPlayer probe: Range: bytes=0-1
     const probeRes = await fetch(`${localSrv.baseUrl}${videoMeta.viewUrl}`, {
@@ -513,12 +525,231 @@ describe("Streamed HTTP Range 206 media previews & 100 MiB cap", () => {
     expect(embeddedAudioHead.headers.get("content-length")).toBe("512");
     assertMediaSecurityHeaders(embeddedAudioHead.headers);
 
+    // Non-media HTML preview response keeps original framing headers (no X-Frame-Options override)
+    const htmlViewRes = await fetch(`${localSrv.baseUrl}/api/files/view/${htmlMeta.token}`);
+    expect(htmlViewRes.status).toBe(200);
+    expect(htmlViewRes.headers.get("x-frame-options")).toBeNull();
+
     // Unreferenced sibling .mp4 in HTML subdirectory MUST be blocked with 403 (S9 allowedAssetRelPaths)
     const unrefRes = await fetch(
       `${localSrv.baseUrl}/api/files/view/${htmlMeta.token}/assets/unreferenced.mp4`,
       { headers: { Range: "bytes=0-1" } }
     );
     expect(unrefRes.status).toBe(403);
+    expect(unrefRes.headers.get("x-frame-options")).toBeNull();
+  });
+
+  it("enforces RFC 9110 §13.1.5 If-Range with strong ETag & Last-Modified and rejects weak ETags", async () => {
+    const sampleStat = { dev: 0x10, ino: 0x20, sizeBytes: 1024, mtimeMs: 1_764_500_000_500 };
+    const sampleEtag = buildStrongFileEtag(sampleStat);
+    const sampleHttpDate = new Date(Math.floor(sampleStat.mtimeMs / 1000) * 1000).toUTCString();
+    expect(matchesIfRange(undefined, sampleEtag, sampleStat.mtimeMs)).toBe(true);
+    expect(matchesIfRange(sampleEtag, sampleEtag, sampleStat.mtimeMs)).toBe(true);
+    expect(matchesIfRange(`W/${sampleEtag}`, sampleEtag, sampleStat.mtimeMs)).toBe(false);
+    expect(matchesIfRange(`"stale-etag"`, sampleEtag, sampleStat.mtimeMs)).toBe(false);
+    expect(matchesIfRange(sampleHttpDate, sampleEtag, sampleStat.mtimeMs)).toBe(true);
+    expect(
+      matchesIfRange(new Date(sampleStat.mtimeMs - 5000).toUTCString(), sampleEtag, sampleStat.mtimeMs)
+    ).toBe(false);
+    expect(matchesIfRange("12345", sampleEtag, sampleStat.mtimeMs)).toBe(false);
+    expect(matchesIfRange("not-a-date", sampleEtag, sampleStat.mtimeMs)).toBe(false);
+
+    const tmp = makeTempDir("desk-v2-if-range-");
+    const allowedRoot = path.join(tmp, "media");
+    fs.mkdirSync(allowedRoot, { recursive: true });
+
+    const clipPath = path.join(allowedRoot, "versioned-clip.mp4");
+    const v1Payload = Buffer.from("VERSION-ONE-PAYLOAD-0123456789ABCDEF");
+    fs.writeFileSync(clipPath, v1Payload);
+
+    const filePreview = createFilePreviewService({ allowedRoots: [allowedRoot], homeDir: tmp });
+    const localSrv = await startTestServer(tmp, "local", filePreview);
+
+    const resolveRes = await fetch(`${localSrv.baseUrl}/api/files/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: localSrv.baseUrl },
+      body: JSON.stringify({ path: clipPath }),
+    });
+    expect(resolveRes.status).toBe(200);
+    const { viewUrl } = (await resolveRes.json()) as { viewUrl: string };
+
+    // Capture current strong ETag & Last-Modified via HEAD
+    const headRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, { method: "HEAD" });
+    expect(headRes.status).toBe(200);
+    const v1Etag = headRes.headers.get("etag")!;
+    const v1LastModified = headRes.headers.get("last-modified")!;
+    expect(v1Etag).toMatch(/^"[0-9a-f-]+?"$/);
+    expect(v1LastModified).toBeTruthy();
+
+    // Matching strong ETag -> 206 Partial Content
+    const matchEtagRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
+      headers: { Range: "bytes=0-10", "If-Range": v1Etag },
+    });
+    expect(matchEtagRes.status).toBe(206);
+    expect(matchEtagRes.headers.get("content-range")).toBe(`bytes 0-10/${v1Payload.length}`);
+    expect(Buffer.from(await matchEtagRes.arrayBuffer()).toString("utf8")).toBe("VERSION-ONE");
+
+    // Matching Last-Modified -> 206 Partial Content
+    const matchDateRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
+      headers: { Range: "bytes=0-10", "If-Range": v1LastModified },
+    });
+    expect(matchDateRes.status).toBe(206);
+    expect(Buffer.from(await matchDateRes.arrayBuffer()).toString("utf8")).toBe("VERSION-ONE");
+
+    // Weak ETag in If-Range MUST NOT match -> full 200 OK
+    const weakRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
+      headers: { Range: "bytes=0-10", "If-Range": `W/${v1Etag}` },
+    });
+    expect(weakRes.status).toBe(200);
+    expect(weakRes.headers.get("content-range")).toBeNull();
+    expect(Buffer.from(await weakRes.arrayBuffer()).equals(v1Payload)).toBe(true);
+
+    // Modify file in-place with shorter content & bumped mtime -> stale If-Range returns full 200 OK (even if Range would be OOB!)
+    const v2Payload = Buffer.from("V2-SHORT");
+    fs.writeFileSync(clipPath, v2Payload);
+    const futureTime = new Date(Date.now() + 10_000);
+    fs.utimesSync(clipPath, futureTime, futureTime);
+
+    const staleEtagRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
+      headers: { Range: "bytes=20-30", "If-Range": v1Etag },
+    });
+    expect(staleEtagRes.status).toBe(200);
+    expect(staleEtagRes.headers.get("content-length")).toBe(String(v2Payload.length));
+    expect(staleEtagRes.headers.get("etag")).not.toBe(v1Etag);
+    expect(Buffer.from(await staleEtagRes.arrayBuffer()).equals(v2Payload)).toBe(true);
+
+    const staleDateRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
+      headers: { Range: "bytes=0-3", "If-Range": v1LastModified },
+    });
+    expect(staleDateRes.status).toBe(200);
+    expect(Buffer.from(await staleDateRes.arrayBuffer()).equals(v2Payload)).toBe(true);
+  });
+
+  it("defeats ancestor-directory symlink swap TOCTOU between validation and openSync", async () => {
+    const tmp = makeTempDir("desk-v2-ancestor-toctou-");
+    const allowedRoot = path.join(tmp, "allowed");
+    const outsideRoot = path.join(tmp, "outside");
+    const realSubDir = path.join(allowedRoot, "clips");
+    const backupSubDir = path.join(tmp, "clips-backup");
+    const outsideSubDir = path.join(outsideRoot, "clips");
+    fs.mkdirSync(realSubDir, { recursive: true });
+    fs.mkdirSync(outsideSubDir, { recursive: true });
+
+    const inRootClip = path.join(realSubDir, "sample-clip.mp4");
+    const secretOutsideClip = path.join(outsideSubDir, "sample-clip.mp4");
+    fs.writeFileSync(inRootClip, Buffer.from("LEGIT-IN-ROOT-MEDIA-DATA"));
+    fs.writeFileSync(secretOutsideClip, Buffer.from("OUTSIDE-SECRET-PAYLOAD!!"));
+
+    let armedSwap = false;
+    const filePreview = createFilePreviewService({
+      allowedRoots: [allowedRoot],
+      homeDir: tmp,
+      _beforeOpenForTest: () => {
+        if (!armedSwap) return;
+        armedSwap = false;
+        // Simulate attacker swapping ancestor directory `allowed/clips` to a symlink pointing outside root
+        // right between pre-open path verification and fs.openSync(targetReal, O_NOFOLLOW).
+        fs.renameSync(realSubDir, backupSubDir);
+        fs.symlinkSync(outsideSubDir, realSubDir);
+      },
+    });
+    const localSrv = await startTestServer(tmp, "local", filePreview);
+
+    const resolveRes = await fetch(`${localSrv.baseUrl}/api/files/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: localSrv.baseUrl },
+      body: JSON.stringify({ path: inRootClip }),
+    });
+    expect(resolveRes.status).toBe(200);
+    const { token, viewUrl } = (await resolveRes.json()) as { token: string; viewUrl: string };
+
+    // 1) Armed ancestor symlink swap during HTTP Range request -> 403, zero secret bytes leaked
+    armedSwap = true;
+    const attackedRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
+      headers: { Range: "bytes=0-15" },
+    });
+    expect(attackedRes.status).toBe(403);
+    const attackedText = await attackedRes.text();
+    expect(attackedText).not.toContain("OUTSIDE-SECRET-PAYLOAD");
+
+    // Restore directory and verify openViewAsset also rejects a direct swap cleanly with no leaked fd
+    fs.unlinkSync(realSubDir);
+    fs.renameSync(backupSubDir, realSubDir);
+    const entry = filePreview.lookupToken(token)!;
+    expect(entry).not.toBeNull();
+    const directAttack = filePreview.openViewAsset(entry, null, {
+      _beforeOpenForTest: () => {
+        fs.renameSync(realSubDir, backupSubDir);
+        fs.symlinkSync(outsideSubDir, realSubDir);
+      },
+    });
+    expect(directAttack).toMatchObject({ ok: false, status: 403 });
+  });
+
+  it("caps concurrent active media streams with 503 and releases slots immediately on abort/close", async () => {
+    expect(MAX_CONCURRENT_MEDIA_STREAMS).toBe(32);
+    const tmp = makeTempDir("desk-v2-media-cap-streams-");
+    const allowedRoot = path.join(tmp, "streams");
+    fs.mkdirSync(allowedRoot, { recursive: true });
+
+    const clipPath = path.join(allowedRoot, "big-clip.mp4");
+    makeSparseFileWithMarkers(clipPath, 45 * 1024 * 1024, Buffer.from("CONC-HEAD-MARKER"), Buffer.from("CONC-TAIL-MARKER"));
+
+    const filePreview = createFilePreviewService({ allowedRoots: [allowedRoot], homeDir: tmp });
+    const localSrv = await startTestServer(tmp, "local", filePreview, {
+      maxConcurrentMediaStreams: 2,
+    });
+
+    const resolveRes = await fetch(`${localSrv.baseUrl}/api/files/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: localSrv.baseUrl },
+      body: JSON.stringify({ path: clipPath }),
+    });
+    expect(resolveRes.status).toBe(200);
+    const { viewUrl } = (await resolveRes.json()) as { viewUrl: string };
+
+    // Hold 2 active streams open
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const s1 = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
+      headers: { Range: "bytes=0-" },
+      signal: ac1.signal,
+    });
+    const s2 = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
+      headers: { Range: "bytes=0-" },
+      signal: ac2.signal,
+    });
+    expect(s1.status).toBe(206);
+    expect(s2.status).toBe(206);
+    const r1 = s1.body!.getReader();
+    const r2 = s2.body!.getReader();
+    expect((await r1.read()).done).toBe(false);
+    expect((await r2.read()).done).toBe(false);
+
+    // 3rd concurrent stream is rejected with 503 Retry-After: 1
+    const s3 = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
+      headers: { Range: "bytes=0-15" },
+    });
+    expect(s3.status).toBe(503);
+    expect(s3.headers.get("retry-after")).toBe("1");
+
+    // HEAD does not consume a stream slot and still succeeds
+    const headWhileBusy = await fetch(`${localSrv.baseUrl}${viewUrl}`, { method: "HEAD" });
+    expect(headWhileBusy.status).toBe(200);
+
+    // Abort one in-flight stream -> slot frees immediately -> new Range request succeeds
+    ac1.abort();
+    await r1.cancel().catch(() => {});
+    await new Promise((r) => setTimeout(r, 30));
+
+    const s4 = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
+      headers: { Range: "bytes=0-15" },
+    });
+    expect(s4.status).toBe(206);
+    expect(Buffer.from(await s4.arrayBuffer()).toString("utf8")).toBe("CONC-HEAD-MARKER");
+
+    ac2.abort();
+    await r2.cancel().catch(() => {});
   });
 
   it("enforces sparse-file 100 MiB media cap vs strict 25 MiB non-media cap without RAM buffering", async () => {

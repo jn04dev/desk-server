@@ -255,6 +255,9 @@ export type FileViewOpenResult =
       readonly realPath: string;
       readonly mimeType: string;
       readonly sizeBytes: number;
+      readonly dev: number;
+      readonly ino: number;
+      readonly mtimeMs: number;
       readonly bytes: Buffer;
       readonly isHtml: boolean;
       readonly isSvg: boolean;
@@ -268,6 +271,9 @@ export type FileViewOpenResult =
       readonly realPath: string;
       readonly mimeType: string;
       readonly sizeBytes: number;
+      readonly dev: number;
+      readonly ino: number;
+      readonly mtimeMs: number;
       readonly isHtml: false;
       readonly isSvg: false;
       readonly isMedia: true;
@@ -278,6 +284,9 @@ export type FileViewOpenResult =
       readonly realPath: string;
       readonly mimeType: string;
       readonly sizeBytes: number;
+      readonly dev: number;
+      readonly ino: number;
+      readonly mtimeMs: number;
       readonly isHtml: boolean;
       readonly isSvg: boolean;
       readonly isMedia: boolean;
@@ -295,7 +304,10 @@ export interface FilePreviewServiceApi {
   readonly openViewAsset: (
     entry: FilePreviewTokenEntry,
     subPath: string | null,
-    opts?: { readonly headOnly?: boolean }
+    opts?: {
+      readonly headOnly?: boolean;
+      readonly _beforeOpenForTest?: (realPath: string) => void;
+    }
   ) => FileViewOpenResult;
   readonly revokeForDevice: (deviceId: string) => void;
   readonly size: () => number;
@@ -424,12 +436,105 @@ function canonicalizeRoots(roots: ReadonlyArray<string>): ReadonlyArray<string> 
   return out;
 }
 
+type VerifiedPathResult =
+  | { readonly ok: true; readonly leafStat: fs.Stats }
+  | { readonly ok: false; readonly status: 403 | 404; readonly error: string };
+
+/**
+ * Walks every path component from a canonical allowed root down to `targetReal` using `lstatSync`,
+ * rejecting any symlink component (ancestor directory or leaf), and verifies `realpathSync(targetReal) === targetReal`.
+ * Defeats ancestor-directory symlink swap TOCTOU attacks that bypass `O_NOFOLLOW` on the final component.
+ */
+function verifyNoSymlinkPathInsideRoot(
+  rootReal: string,
+  targetReal: string
+): VerifiedPathResult {
+  if (!isWithinRoot(targetReal, rootReal)) {
+    return { ok: false, status: 403, error: "File is outside allowed preview directories." };
+  }
+  const rel = path.relative(rootReal, targetReal);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    return { ok: false, status: 403, error: "File is outside allowed preview directories." };
+  }
+
+  let cur = rootReal;
+  let lastStat: fs.Stats;
+  try {
+    lastStat = fs.lstatSync(cur);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { ok: false, status: 404, error: "File not found." };
+    }
+    return { ok: false, status: 403, error: "File cannot be opened safely." };
+  }
+  if (lastStat.isSymbolicLink()) {
+    return { ok: false, status: 403, error: "File cannot be opened safely." };
+  }
+
+  const parts = rel ? rel.split(path.sep).filter(Boolean) : [];
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i]!);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return { ok: false, status: 404, error: "File not found." };
+      }
+      return { ok: false, status: 403, error: "File cannot be opened safely." };
+    }
+    if (st.isSymbolicLink()) {
+      return { ok: false, status: 403, error: "File cannot be opened safely." };
+    }
+    if (i < parts.length - 1 && !st.isDirectory()) {
+      return { ok: false, status: 403, error: "File cannot be opened safely." };
+    }
+    lastStat = st;
+  }
+
+  let confirmedReal: string;
+  try {
+    confirmedReal = fs.realpathSync(targetReal);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { ok: false, status: 404, error: "File not found." };
+    }
+    return { ok: false, status: 403, error: "File cannot be opened safely." };
+  }
+  if (confirmedReal !== targetReal) {
+    return { ok: false, status: 403, error: "File cannot be opened safely." };
+  }
+  if (!lastStat.isFile()) {
+    return { ok: false, status: 403, error: "Only regular files can be previewed." };
+  }
+  return { ok: true, leafStat: lastStat };
+}
+
 function openValidatedRegularFd(
   realPath: string,
-  maxBytes: number
+  maxBytes: number,
+  verifyPath: (target: string) => VerifiedPathResult,
+  beforeOpenForTest?: (target: string) => void
 ):
-  | { readonly ok: true; readonly fd: number; readonly sizeBytes: number }
+  | {
+      readonly ok: true;
+      readonly fd: number;
+      readonly sizeBytes: number;
+      readonly dev: number;
+      readonly ino: number;
+      readonly mtimeMs: number;
+    }
   | { readonly ok: false; readonly status: 403 | 404 | 413; readonly error: string } {
+  const preCheck = verifyPath(realPath);
+  if (!preCheck.ok) {
+    return preCheck;
+  }
+
+  beforeOpenForTest?.(realPath);
+
   const flags =
     fs.constants.O_RDONLY |
     (fs.constants.O_NOFOLLOW ?? 0) |
@@ -450,11 +555,28 @@ function openValidatedRegularFd(
     if (!st.isFile()) {
       return { ok: false, status: 403, error: "Only regular files can be previewed." };
     }
+    // Re-verify the entire no-symlink path from allowed root down to leaf AFTER openSync and
+    // bind the opened fd's (dev, ino) to the verified in-root leaf stat so even a swapped-and-restored
+    // ancestor directory symlink race cannot serve out-of-root bytes.
+    const postCheck = verifyPath(realPath);
+    if (!postCheck.ok) {
+      return postCheck;
+    }
+    if (st.dev !== postCheck.leafStat.dev || st.ino !== postCheck.leafStat.ino) {
+      return { ok: false, status: 403, error: "File cannot be opened safely." };
+    }
     if (st.size > maxBytes) {
       return { ok: false, status: 413, error: previewSizeLimitError(maxBytes) };
     }
     keepOpen = true;
-    return { ok: true, fd, sizeBytes: st.size };
+    return {
+      ok: true,
+      fd,
+      sizeBytes: st.size,
+      dev: st.dev,
+      ino: st.ino,
+      mtimeMs: st.mtimeMs,
+    };
   } catch {
     return { ok: false, status: 403, error: "Failed to read file." };
   } finally {
@@ -470,11 +592,13 @@ function openValidatedRegularFd(
 
 function readRegularFileBounded(
   realPath: string,
-  maxBytes: number
+  maxBytes: number,
+  verifyPath: (target: string) => VerifiedPathResult,
+  beforeOpenForTest?: (target: string) => void
 ):
   | { readonly ok: true; readonly bytes: Buffer; readonly sizeBytes: number }
   | { readonly ok: false; readonly status: 403 | 404 | 413; readonly error: string } {
-  const opened = openValidatedRegularFd(realPath, maxBytes);
+  const opened = openValidatedRegularFd(realPath, maxBytes, verifyPath, beforeOpenForTest);
   if (!opened.ok) return opened;
   const { fd, sizeBytes } = opened;
   try {
@@ -521,12 +645,14 @@ export function createFilePreviewService(opts: {
   readonly ttlMs?: number;
   readonly maxTokens?: number;
   readonly clock?: () => number;
+  readonly _beforeOpenForTest?: (realPath: string) => void;
 } = {}): FilePreviewServiceApi {
   const rawRoots = opts.allowedRoots ?? DEFAULT_ALLOWED_PREVIEW_ROOTS;
   const homeDir = opts.homeDir ?? os.homedir();
   const ttlMs = opts.ttlMs ?? FILE_PREVIEW_TTL_MS;
   const maxTokens = Math.max(1, opts.maxTokens ?? FILE_PREVIEW_MAX_TOKENS);
   const clock = opts.clock ?? Date.now;
+  const beforeOpenHook = opts._beforeOpenForTest;
   const compiledExtraPatterns = compilePrivatePathPatterns(opts.extraPrivatePatterns);
   const extraPatternsInvalid = !compiledExtraPatterns.ok;
   const extraPrivateRegexes: ReadonlyArray<RegExp> = compiledExtraPatterns.ok ? compiledExtraPatterns.regexes : [];
@@ -546,9 +672,32 @@ export function createFilePreviewService(opts: {
     }
   };
 
-  const isInAllowedRoots = (realPath: string): boolean => {
+  const findMatchingAllowedRoot = (realPath: string): string | null => {
     const roots = canonicalizeRoots(rawRoots);
-    return roots.some((root) => isWithinRoot(realPath, root));
+    return roots.find((root) => isWithinRoot(realPath, root)) ?? null;
+  };
+
+  const isInAllowedRoots = (realPath: string): boolean => findMatchingAllowedRoot(realPath) !== null;
+
+  const verifySafePathInAllowedRoot = (
+    targetReal: string,
+    extraBoundaryRoot?: string | null,
+    expectedExactPath?: string | null
+  ): VerifiedPathResult => {
+    if (expectedExactPath && targetReal !== expectedExactPath) {
+      return { ok: false, status: 403, error: "File is no longer permitted for preview." };
+    }
+    if (isBlockedPreviewPath(targetReal)) {
+      return { ok: false, status: 403, error: "Access to sensitive or private files is blocked." };
+    }
+    const matchingRoot = findMatchingAllowedRoot(targetReal);
+    if (!matchingRoot) {
+      return { ok: false, status: 403, error: "File is outside allowed preview directories." };
+    }
+    if (extraBoundaryRoot && !isWithinRoot(targetReal, extraBoundaryRoot)) {
+      return { ok: false, status: 403, error: "Asset escapes HTML preview directory." };
+    }
+    return verifyNoSymlinkPathInsideRoot(matchingRoot, targetReal);
   };
 
   const storeToken = (entry: FilePreviewTokenEntry) => {
@@ -618,30 +767,27 @@ export function createFilePreviewService(opts: {
       };
     }
 
-    // Stat & check size/regular file via O_NOFOLLOW open
-    const flags =
-      fs.constants.O_RDONLY |
-      (fs.constants.O_NOFOLLOW ?? 0) |
-      (fs.constants.O_NONBLOCK ?? 0);
-    let fd: number;
-    try {
-      fd = fs.openSync(realPath, flags);
-    } catch {
-      return { status: 403, body: { ok: false, error: "File cannot be opened safely." } };
+    // Stat & check size/regular file via no-symlink ancestor walk + O_NOFOLLOW open + post-open (dev, ino) bind
+    const maxBytes = maxBytesForPreviewMime(classified.mimeType);
+    const opened = openValidatedRegularFd(
+      realPath,
+      maxBytes,
+      (target) => verifySafePathInAllowedRoot(target, null, realPath),
+      beforeOpenHook
+    );
+    if (!opened.ok) {
+      const status =
+        opened.status === 403 && opened.error === "Only regular files can be previewed."
+          ? (400 as const)
+          : opened.status;
+      const error =
+        status === 400 ? "Path must point to a regular file." : opened.error;
+      return { status, body: { ok: false, error } };
     }
 
-    let sizeBytes = 0;
+    const sizeBytes = opened.sizeBytes;
     let inlineContent: string | undefined;
     try {
-      const st = fs.fstatSync(fd);
-      if (!st.isFile()) {
-        return { status: 400, body: { ok: false, error: "Path must point to a regular file." } };
-      }
-      const maxBytes = maxBytesForPreviewMime(classified.mimeType);
-      if (st.size > maxBytes) {
-        return { status: 413, body: { ok: false, error: previewSizeLimitError(maxBytes) } };
-      }
-      sizeBytes = st.size;
       if (
         (classified.kind === "markdown" || classified.kind === "text" || classified.kind === "html") &&
         sizeBytes <= FILE_PREVIEW_INLINE_MAX_BYTES
@@ -649,14 +795,18 @@ export function createFilePreviewService(opts: {
         const buf = Buffer.allocUnsafe(sizeBytes);
         let offset = 0;
         while (offset < sizeBytes) {
-          const n = fs.readSync(fd, buf, offset, sizeBytes - offset, offset);
+          const n = fs.readSync(opened.fd, buf, offset, sizeBytes - offset, offset);
           if (n <= 0) break;
           offset += n;
         }
         inlineContent = buf.subarray(0, offset).toString("utf8");
       }
     } finally {
-      fs.closeSync(fd);
+      try {
+        fs.closeSync(opened.fd);
+      } catch {
+        // ignore close error
+      }
     }
 
     const token = crypto.randomBytes(32).toString("hex");
@@ -726,6 +876,7 @@ export function createFilePreviewService(opts: {
         readonly isHtml: boolean;
         readonly isSvg: boolean;
         readonly isMedia: boolean;
+        readonly isPrimary: boolean;
       }
     | {
         readonly ok: false;
@@ -810,22 +961,35 @@ export function createFilePreviewService(opts: {
     const isHtml = mimeType.startsWith("text/html");
     const isSvg = mimeType === "image/svg+xml";
     const isMedia = isStreamableMediaMime(mimeType);
-    return { ok: true, realPath: targetReal, mimeType, isHtml, isSvg, isMedia };
+    return { ok: true, realPath: targetReal, mimeType, isHtml, isSvg, isMedia, isPrimary };
   };
 
   const openViewAsset = (
     entry: FilePreviewTokenEntry,
     subPath: string | null,
-    opts?: { readonly headOnly?: boolean }
+    openOpts?: {
+      readonly headOnly?: boolean;
+      readonly _beforeOpenForTest?: (realPath: string) => void;
+    }
   ): FileViewOpenResult => {
     const target = resolveValidatedViewTarget(entry, subPath);
     if (!target.ok) return target;
 
     const maxBytes = maxBytesForPreviewMime(target.mimeType);
-    const opened = openValidatedRegularFd(target.realPath, maxBytes);
+    const opened = openValidatedRegularFd(
+      target.realPath,
+      maxBytes,
+      (candidate) =>
+        verifySafePathInAllowedRoot(
+          candidate,
+          entry.baseDir,
+          target.isPrimary ? entry.realPath : null
+        ),
+      openOpts?._beforeOpenForTest ?? beforeOpenHook
+    );
     if (!opened.ok) return opened;
 
-    if (opts?.headOnly) {
+    if (openOpts?.headOnly) {
       try {
         fs.closeSync(opened.fd);
       } catch {
@@ -837,6 +1001,9 @@ export function createFilePreviewService(opts: {
         realPath: target.realPath,
         mimeType: target.mimeType,
         sizeBytes: opened.sizeBytes,
+        dev: opened.dev,
+        ino: opened.ino,
+        mtimeMs: opened.mtimeMs,
         isHtml: target.isHtml,
         isSvg: target.isSvg,
         isMedia: target.isMedia,
@@ -851,6 +1018,9 @@ export function createFilePreviewService(opts: {
         realPath: target.realPath,
         mimeType: target.mimeType,
         sizeBytes: opened.sizeBytes,
+        dev: opened.dev,
+        ino: opened.ino,
+        mtimeMs: opened.mtimeMs,
         isHtml: false,
         isSvg: false,
         isMedia: true,
@@ -872,6 +1042,9 @@ export function createFilePreviewService(opts: {
         realPath: target.realPath,
         mimeType: target.mimeType,
         sizeBytes: offset,
+        dev: opened.dev,
+        ino: opened.ino,
+        mtimeMs: opened.mtimeMs,
         bytes: buf.subarray(0, offset),
         isHtml: target.isHtml,
         isSvg: target.isSvg,
@@ -895,7 +1068,17 @@ export function createFilePreviewService(opts: {
     const target = resolveValidatedViewTarget(entry, subPath);
     if (!target.ok) return target;
 
-    const readRes = readRegularFileBounded(target.realPath, FILE_PREVIEW_STREAM_MAX_BYTES);
+    const readRes = readRegularFileBounded(
+      target.realPath,
+      FILE_PREVIEW_STREAM_MAX_BYTES,
+      (candidate) =>
+        verifySafePathInAllowedRoot(
+          candidate,
+          entry.baseDir,
+          target.isPrimary ? entry.realPath : null
+        ),
+      beforeOpenHook
+    );
     if (!readRes.ok) {
       return readRes;
     }

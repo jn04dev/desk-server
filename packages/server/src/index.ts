@@ -83,7 +83,10 @@ export * from "./athena/service.js";
 export * from "./http/adminPage.js";
 export * from "./http/athenaRoutes.js";
 export {
+  MAX_CONCURRENT_MEDIA_STREAMS,
+  buildStrongFileEtag,
   createSafeRangeWebStream,
+  matchesIfRange,
   parseByteRangeHeader,
   type ByteRangeParseResult,
 } from "./http/filePreviewRoutes.js";
