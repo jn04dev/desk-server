@@ -418,12 +418,13 @@ describe("NBR PR 3: HTTP gzip/deflate and WebSocket permessage-deflate compressi
     expect(excludedGzip.headers.vary).toContain("Accept-Encoding");
     expect(excludedGzip.rawBody.equals(identityRes.rawBody)).toBe(true);
 
-    // 3. gzip preferred over deflate -> >= 55% wire reduction and exact round-trip JSON
+    // 3. gzip preferred over deflate -> >= 55% wire reduction, chunked streaming, and exact round-trip JSON
     const gzipRes = await rawHttpGet(port, "/api/snapshot", { "Accept-Encoding": "deflate, gzip" });
     expect(gzipRes.status).toBe(200);
     expect(gzipRes.headers["content-encoding"]).toBe("gzip");
     expect(gzipRes.headers.vary).toContain("Accept-Encoding");
-    expect(Number(gzipRes.headers["content-length"])).toBe(gzipRes.rawBody.byteLength);
+    expect(gzipRes.headers["content-length"]).toBeUndefined();
+    expect(gzipRes.headers["transfer-encoding"]).toBe("chunked");
     const gunzipped = zlib.gunzipSync(gzipRes.rawBody);
     expect(gunzipped.equals(identityRes.rawBody)).toBe(true);
 
@@ -435,7 +436,8 @@ describe("NBR PR 3: HTTP gzip/deflate and WebSocket permessage-deflate compressi
     expect(deflateRes.status).toBe(200);
     expect(deflateRes.headers["content-encoding"]).toBe("deflate");
     expect(deflateRes.headers.vary).toContain("Accept-Encoding");
-    expect(Number(deflateRes.headers["content-length"])).toBe(deflateRes.rawBody.byteLength);
+    expect(deflateRes.headers["content-length"]).toBeUndefined();
+    expect(deflateRes.headers["transfer-encoding"]).toBe("chunked");
     const inflated = zlib.inflateSync(deflateRes.rawBody);
     expect(inflated.equals(identityRes.rawBody)).toBe(true);
 
@@ -614,7 +616,8 @@ describe("NBR PR 3: HTTP gzip/deflate and WebSocket permessage-deflate compressi
     const svgRes = await rawHttpGet(port, "/_test/svg-etag-cookies", { "Accept-Encoding": "gzip" });
     expect(svgRes.headers["content-encoding"]).toBe("gzip");
     expect(svgRes.headers.vary).toBe("Origin, Accept-Encoding");
-    expect(Number(svgRes.headers["content-length"])).toBe(svgRes.rawBody.byteLength);
+    expect(svgRes.headers["content-length"]).toBeUndefined();
+    expect(svgRes.headers["transfer-encoding"]).toBe("chunked");
     expect(svgRes.headers.etag).toBe('W/"svg-strong-1"');
     const cookies = svgRes.headers["set-cookie"] ?? [];
     expect(cookies.some((v) => v.startsWith("desk_a=1"))).toBe(true);
@@ -633,6 +636,108 @@ describe("NBR PR 3: HTTP gzip/deflate and WebSocket permessage-deflate compressi
     const res304 = await rawHttpGet(port, "/_test/not-modified-304", { "Accept-Encoding": "gzip" });
     expect(res304.status).toBe(304);
     expect(res304.headers["content-encoding"]).toBeUndefined();
+  });
+
+  it("streams multi-chunk ReadableStream responses incrementally with O(1) memory (delivers chunk 1 before chunk 2 is produced)", async () => {
+    const { srv, port } = await makeCompressionTestServer();
+
+    const chunk1Text = "CHUNK-ONE-SENTINEL:" + "alpha-beta-gamma-".repeat(250) + "\n"; // ~4.3 KiB
+    const tailChunkCount = 40;
+    const tailChunkSize = 64 * 1024; // 40 * 64 KiB = 2.5 MiB total streamed body
+    const tailChunkLine = "streaming-payload-line-0123456789abcdef\n".repeat(1638) + "end\n";
+    const tailChunkBytes = Buffer.from(tailChunkLine.slice(0, tailChunkSize), "utf8");
+
+    let releaseRemainingChunks!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseRemainingChunks = resolve;
+    });
+    let producedTailChunks = 0;
+
+    srv.app.get("/_test/incremental-stream", () => {
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(new TextEncoder().encode(chunk1Text));
+          await gate;
+          for (let i = 0; i < tailChunkCount; i++) {
+            producedTailChunks += 1;
+            controller.enqueue(new Uint8Array(tailChunkBytes));
+          }
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+      });
+    });
+
+    const result = await new Promise<{
+      status: number;
+      contentEncoding: string | undefined;
+      contentLength: string | undefined;
+      vary: string | undefined;
+      sawChunk1BeforeGate: boolean;
+      wireBytes: number;
+      decodedBytes: number;
+    }>((resolve, reject) => {
+      let wireBytes = 0;
+      let decodedBytes = 0;
+      let decodedHead = "";
+      let gateReleased = false;
+      let sawChunk1BeforeGate = false;
+
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          path: "/_test/incremental-stream",
+          method: "GET",
+          headers: { "Accept-Encoding": "gzip" },
+        },
+        (res) => {
+          const gunzip = zlib.createGunzip();
+          res.on("data", (chunk: Buffer) => {
+            wireBytes += chunk.byteLength;
+          });
+          gunzip.on("data", (plain: Buffer) => {
+            decodedBytes += plain.byteLength;
+            if (decodedHead.length < chunk1Text.length + 64) {
+              decodedHead += plain.toString("utf8");
+            }
+            if (!gateReleased && decodedHead.includes("CHUNK-ONE-SENTINEL:")) {
+              sawChunk1BeforeGate = producedTailChunks === 0;
+              gateReleased = true;
+              releaseRemainingChunks();
+            }
+          });
+          gunzip.on("end", () => {
+            resolve({
+              status: res.statusCode ?? 0,
+              contentEncoding: res.headers["content-encoding"],
+              contentLength: res.headers["content-length"],
+              vary: res.headers.vary,
+              sawChunk1BeforeGate,
+              wireBytes,
+              decodedBytes,
+            });
+          });
+          gunzip.on("error", reject);
+          res.pipe(gunzip);
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+
+    const expectedTotalBytes = Buffer.byteLength(chunk1Text, "utf8") + tailChunkCount * tailChunkBytes.byteLength;
+    expect(result.status).toBe(200);
+    expect(result.contentEncoding).toBe("gzip");
+    expect(result.contentLength).toBeUndefined();
+    expect(result.vary).toContain("Accept-Encoding");
+    expect(result.sawChunk1BeforeGate).toBe(true);
+    expect(producedTailChunks).toBe(tailChunkCount);
+    expect(result.decodedBytes).toBe(expectedTotalBytes);
+    expect(result.wireBytes).toBeLessThan(expectedTotalBytes * 0.1);
   });
 
   it("enables permessage-deflate on /api/ws with >=55% raw TCP byte reduction and supports uncompressed clients", async () => {
@@ -766,7 +871,15 @@ describe("NBR PR 3: HTTP gzip/deflate and WebSocket permessage-deflate compressi
     // 2. /api/voicews MUST NOT negotiate permessage-deflate even when client advertises it
     const rootDir = makeTempDir("desk-voicews-nodeflate-");
     const store = createSqliteEventStore(":memory:");
-    const cfg = await Effect.runPromise(loadConfig({ port: 0, stateDir: rootDir, seatsDir: rootDir }));
+    const cfg = await Effect.runPromise(
+      loadConfig({
+        port: 0,
+        stateDir: rootDir,
+        deskV1StateDir: rootDir,
+        seatsDir: rootDir,
+        scratchDir: rootDir,
+      })
+    );
     const guard = makeSecurityGuard({ localPort: 0, devOrigins: [], tailnet: cfg.tailnet });
     const fixture = buildDemoFixture();
     const herdr = makeHerdrAdapter({

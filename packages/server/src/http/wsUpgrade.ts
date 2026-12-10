@@ -36,8 +36,8 @@ export const DEFAULT_MAX_TERMINAL_WS_CONSECUTIVE_DROPS = 20;
 
 /**
  * Memory-safe RFC 7692 permessage-deflate options for JSON/text WebSockets (/api/ws, /api/terminal/:paneId/ws).
- * - clientNoContextTakeover & serverNoContextTakeover release native zlib contexts after each frame,
- *   preventing per-connection sliding-window retention across long-lived sockets.
+ * - clientNoContextTakeover & serverNoContextTakeover reset the deflate/inflate sliding-window state
+ *   after each message (disabling cross-message LZ77 context retention across long-lived sockets).
  * - serverMaxWindowBits is omitted (defaults to 15 per RFC 7692) so Apple URLSessionWebSocketTask
  *   on macOS 15+ and iOS 18+ negotiates cleanly without rejecting explicit window-bits params.
  */
@@ -115,6 +115,7 @@ export function attachDeskWebSockets(
   const pushClients = new Map<
     WebSocket,
     {
+      readonly socket: Duplex;
       readonly deviceId: string | null;
       readonly authMethod: string | undefined;
       readonly liveCheck: () => boolean;
@@ -359,18 +360,23 @@ export function attachDeskWebSockets(
         }
         continue;
       }
+      const socketBuffered = meta.socket.writableLength;
       const buffered = ws.bufferedAmount;
-      if (buffered > maxPushBufferedBytes * 4) {
-        terminatePushClient(ws, `severe backpressure (${buffered} bytes buffered)`);
+      // Use socket.writableLength (actual TCP backlog) for severe-backpressure eviction so a single
+      // in-flight async permessage-deflate compression job on a healthy client never triggers a false kill.
+      if (socketBuffered > maxPushBufferedBytes * 4) {
+        terminatePushClient(ws, `severe backpressure (${socketBuffered} socket bytes buffered)`);
         continue;
       }
       if (buffered > maxPushBufferedBytes) {
-        meta.backpressureDrops += 1;
-        if (meta.backpressureDrops >= maxPushConsecutiveDrops) {
-          terminatePushClient(
-            ws,
-            `sustained backpressure (${buffered} bytes buffered across ${meta.backpressureDrops} snapshots)`
-          );
+        if (socketBuffered > maxPushBufferedBytes) {
+          meta.backpressureDrops += 1;
+          if (meta.backpressureDrops >= maxPushConsecutiveDrops) {
+            terminatePushClient(
+              ws,
+              `sustained backpressure (${buffered} bytes buffered, ${socketBuffered} socket bytes across ${meta.backpressureDrops} snapshots)`
+            );
+          }
         }
         continue;
       }
@@ -434,6 +440,7 @@ export function attachDeskWebSockets(
         const sock = socket as Duplex & { setKeepAlive?: (enable?: boolean, initialDelay?: number) => void };
         sock.setKeepAlive?.(true, 30_000);
         const meta = {
+          socket,
           deviceId,
           authMethod,
           liveCheck,
@@ -676,15 +683,20 @@ export function attachDeskWebSockets(
               return;
             }
             if (force || res.lines !== lastSent) {
+              const socketBuffered = sock.writableLength;
               const buffered = ws.bufferedAmount;
-              if (buffered > maxTerminalBufferedBytes * 4) {
-                terminateClient(`severe backpressure (${buffered} bytes buffered)`);
+              if (socketBuffered > maxTerminalBufferedBytes * 4) {
+                terminateClient(`severe backpressure (${socketBuffered} socket bytes buffered)`);
                 return;
               }
               if (buffered > maxTerminalBufferedBytes) {
-                backpressureDrops += 1;
-                if (backpressureDrops >= maxTerminalConsecutiveDrops) {
-                  terminateClient(`sustained backpressure (${buffered} bytes buffered across ${backpressureDrops} frames)`);
+                if (socketBuffered > maxTerminalBufferedBytes) {
+                  backpressureDrops += 1;
+                  if (backpressureDrops >= maxTerminalConsecutiveDrops) {
+                    terminateClient(
+                      `sustained backpressure (${buffered} bytes buffered, ${socketBuffered} socket bytes across ${backpressureDrops} frames)`
+                    );
+                  }
                 }
                 return;
               }

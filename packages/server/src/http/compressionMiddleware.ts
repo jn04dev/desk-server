@@ -1,14 +1,9 @@
-import { promisify } from "node:util";
 import zlib from "node:zlib";
 import type { MiddlewareHandler } from "hono";
-
-const gzipAsync = promisify(zlib.gzip);
-const deflateAsync = promisify(zlib.deflate);
 
 export const DEFAULT_COMPRESSION_THRESHOLD_BYTES = 1024;
 export const DEFAULT_COMPRESSION_LEVEL = 6;
 export const DEFAULT_COMPRESSION_MEM_LEVEL = 7;
-export const DEFAULT_MAX_COMPRESS_BODY_BYTES = 16 * 1024 * 1024;
 
 export type SupportedContentEncoding = "gzip" | "deflate";
 
@@ -16,7 +11,6 @@ export interface CompressionMiddlewareOptions {
   readonly thresholdBytes?: number;
   readonly level?: number;
   readonly memLevel?: number;
-  readonly maxBodyBytes?: number;
 }
 
 const QUALITY_RE = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/;
@@ -159,8 +153,139 @@ export function weakenStrongEtag(headers: Headers): void {
   headers.set("ETag", `W/${trimmed}`);
 }
 
+function waitForZlibDrain(zlibStream: zlib.Gzip | zlib.Deflate): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const onDone = () => {
+      zlibStream.off("drain", onDone);
+      zlibStream.off("close", onDone);
+      zlibStream.off("error", onDone);
+      resolve();
+    };
+    zlibStream.once("drain", onDone);
+    zlibStream.once("close", onDone);
+    zlibStream.once("error", onDone);
+  });
+}
+
 /**
- * Hono middleware providing bounded, RFC 9110-compliant gzip/deflate HTTP compression.
+ * Streams initial probed chunks followed by all remaining upstream chunks through
+ * a Node zlib Transform stream with O(1) memory, incremental Z_SYNC_FLUSH delivery,
+ * downstream backpressure handling, and full cleanup on cancel/error.
+ */
+function createCompressedWebStream(
+  initialChunks: ReadonlyArray<Uint8Array>,
+  initialSourceDone: boolean,
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  zlibStream: zlib.Gzip | zlib.Deflate
+): ReadableStream<Uint8Array> {
+  let closed = false;
+  let pumping = false;
+  let sourceDone = initialSourceDone;
+  let initialIndex = 0;
+
+  const cleanup = (cancelSource: boolean) => {
+    if (closed) return;
+    closed = true;
+    zlibStream.removeAllListeners();
+    if (!zlibStream.destroyed) {
+      zlibStream.destroy();
+    }
+    if (cancelSource) {
+      void reader.cancel().catch(() => {});
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // already released
+    }
+  };
+
+  return new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        zlibStream.on("data", (chunk: Buffer) => {
+          if (closed) return;
+          controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          if ((controller.desiredSize ?? 1) <= 0) {
+            zlibStream.pause();
+          }
+        });
+        zlibStream.on("end", () => {
+          if (closed) return;
+          closed = true;
+          try {
+            reader.releaseLock();
+          } catch {
+            // already released
+          }
+          controller.close();
+        });
+        zlibStream.on("error", (err) => {
+          if (closed) return;
+          cleanup(true);
+          controller.error(err);
+        });
+      },
+
+      async pull(controller) {
+        if (closed) return;
+        if (zlibStream.isPaused()) {
+          zlibStream.resume();
+        }
+        if (pumping) return;
+        pumping = true;
+        try {
+          while (!closed && (controller.desiredSize ?? 1) > 0) {
+            if (initialIndex < initialChunks.length) {
+              const chunk = initialChunks[initialIndex++]!;
+              if (!zlibStream.write(chunk)) {
+                await waitForZlibDrain(zlibStream);
+              }
+              continue;
+            }
+
+            if (sourceDone) {
+              if (!zlibStream.writableEnded) {
+                zlibStream.end();
+              }
+              return;
+            }
+
+            const { done, value } = await reader.read();
+            if (closed) return;
+            if (done) {
+              sourceDone = true;
+              if (!zlibStream.writableEnded) {
+                zlibStream.end();
+              }
+              return;
+            }
+            if (value && value.byteLength > 0) {
+              if (!zlibStream.write(value)) {
+                await waitForZlibDrain(zlibStream);
+              }
+            }
+          }
+        } catch (err) {
+          if (!closed) {
+            cleanup(true);
+            controller.error(err);
+          }
+        } finally {
+          pumping = false;
+        }
+      },
+
+      cancel() {
+        cleanup(true);
+      },
+    },
+    { highWaterMark: 2 }
+  );
+}
+
+/**
+ * Hono middleware providing O(1)-memory streaming RFC 9110 gzip/deflate HTTP compression.
  */
 export function createCompressionMiddleware(
   opts: CompressionMiddlewareOptions = {}
@@ -168,7 +293,6 @@ export function createCompressionMiddleware(
   const thresholdBytes = Math.max(0, opts.thresholdBytes ?? DEFAULT_COMPRESSION_THRESHOLD_BYTES);
   const level = opts.level ?? DEFAULT_COMPRESSION_LEVEL;
   const memLevel = opts.memLevel ?? DEFAULT_COMPRESSION_MEM_LEVEL;
-  const maxBodyBytes = Math.max(thresholdBytes, opts.maxBodyBytes ?? DEFAULT_MAX_COMPRESS_BODY_BYTES);
 
   return async (c, next) => {
     await next();
@@ -225,60 +349,84 @@ export function createCompressionMiddleware(
       return;
     }
 
-    // 6. Fast-path Content-Length bounds check before buffering.
+    // 6. Fast-path Content-Length check before touching the body stream.
     const rawContentLength = res.headers.get("content-length");
     if (rawContentLength !== null) {
       const parsedLen = Number(rawContentLength);
-      if (Number.isFinite(parsedLen) && (parsedLen < thresholdBytes || parsedLen > maxBodyBytes)) {
+      if (Number.isFinite(parsedLen) && parsedLen < thresholdBytes) {
         applyVaryOnly();
         return;
       }
     }
 
-    // 7. Read response bytes and verify size threshold.
-    const arrayBuf = await res.arrayBuffer();
-    const rawBuf = Buffer.from(arrayBuf);
+    // 7. Probe only up to thresholdBytes (never buffer full responses in heap).
+    const reader = res.body.getReader();
+    const initialChunks: Uint8Array[] = [];
+    let initialBytes = 0;
+    let sourceDone = false;
+    try {
+      while (initialBytes < thresholdBytes) {
+        const { done, value } = await reader.read();
+        if (done) {
+          sourceDone = true;
+          break;
+        }
+        if (value && value.byteLength > 0) {
+          initialChunks.push(value);
+          initialBytes += value.byteLength;
+        }
+      }
+    } catch (err) {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
     const headers = new Headers(res.headers);
 
-    if (rawBuf.byteLength < thresholdBytes || rawBuf.byteLength > maxBodyBytes) {
-      c.res = new Response(new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength), {
-        status: res.status,
-        statusText: res.statusText,
-        headers,
-      });
+    // Stream completed below thresholdBytes -> return tiny buffered body uncompressed.
+    if (sourceDone && initialBytes < thresholdBytes) {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+      const smallBuf = initialBytes === 0 ? new Uint8Array(0) : Buffer.concat(initialChunks, initialBytes);
+      c.res = new Response(
+        new Uint8Array(smallBuf.buffer, smallBuf.byteOffset, smallBuf.byteLength),
+        {
+          status: res.status,
+          statusText: res.statusText,
+          headers,
+        }
+      );
       mergeVaryAcceptEncoding(c.res.headers);
       return;
     }
 
-    // 8. Compress asynchronously via Node's zlib threadpool with bounded memory.
-    const zlibOpts: zlib.ZlibOptions = { level, memLevel };
-    const compressed =
-      encoding === "gzip" ? await gzipAsync(rawBuf, zlibOpts) : await deflateAsync(rawBuf, zlibOpts);
-
-    if (compressed.byteLength >= rawBuf.byteLength) {
-      c.res = new Response(new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength), {
-        status: res.status,
-        statusText: res.statusText,
-        headers,
-      });
-      mergeVaryAcceptEncoding(c.res.headers);
-      return;
-    }
+    // 8. Stream initial probed chunks + remaining upstream chunks through zlib in O(1) memory.
+    const zlibOpts: zlib.ZlibOptions = {
+      level,
+      memLevel,
+      flush: zlib.constants.Z_SYNC_FLUSH,
+    };
+    const zlibStream = encoding === "gzip" ? zlib.createGzip(zlibOpts) : zlib.createDeflate(zlibOpts);
+    const compressedStream = createCompressedWebStream(initialChunks, sourceDone, reader, zlibStream);
 
     // Note: Hono's `c.res` setter copies headers from the prior Response onto the new Response.
-    // Re-apply transformed headers on `c.res.headers` afterward so Content-Length, Vary,
-    // Content-Encoding, and weakened ETag are never overwritten by original route headers.
-    c.res = new Response(
-      new Uint8Array(compressed.buffer, compressed.byteOffset, compressed.byteLength),
-      {
-        status: res.status,
-        statusText: res.statusText,
-        headers,
-      }
-    );
+    // Re-apply transformed headers on `c.res.headers` afterward so stale uncompressed
+    // Content-Length is deleted (chunked transfer), Vary is merged, and strong ETag is weakened.
+    c.res = new Response(compressedStream, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
     mergeVaryAcceptEncoding(c.res.headers);
     c.res.headers.set("Content-Encoding", encoding);
-    c.res.headers.set("Content-Length", String(compressed.byteLength));
+    c.res.headers.delete("Content-Length");
     weakenStrongEtag(c.res.headers);
   };
 }
