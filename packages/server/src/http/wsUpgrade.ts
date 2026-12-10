@@ -34,6 +34,22 @@ export const DEFAULT_MAX_PUSH_WS_CONSECUTIVE_DROPS = 20;
 export const DEFAULT_MAX_TERMINAL_WS_BUFFERED_BYTES = 1 * 1024 * 1024;
 export const DEFAULT_MAX_TERMINAL_WS_CONSECUTIVE_DROPS = 20;
 
+/**
+ * Memory-safe RFC 7692 permessage-deflate options for JSON/text WebSockets (/api/ws, /api/terminal/:paneId/ws).
+ * - clientNoContextTakeover & serverNoContextTakeover release native zlib contexts after each frame,
+ *   preventing per-connection sliding-window retention across long-lived sockets.
+ * - serverMaxWindowBits is omitted (defaults to 15 per RFC 7692) so Apple URLSessionWebSocketTask
+ *   on macOS 15+ and iOS 18+ negotiates cleanly without rejecting explicit window-bits params.
+ */
+export const TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS: WebSocket.PerMessageDeflateOptions = {
+  zlibDeflateOptions: { level: 6, memLevel: 7 },
+  zlibInflateOptions: { chunkSize: 10 * 1024 },
+  clientNoContextTakeover: true,
+  serverNoContextTakeover: true,
+  concurrencyLimit: 10,
+  threshold: 1024,
+};
+
 export interface DeskWebSocketsApi {
   readonly broadcastSnapshot: (snap: DeskSnapshot) => void;
   readonly closeUnlockedClientsForDevice: (deviceId: string) => void;
@@ -170,11 +186,21 @@ export function attachDeskWebSockets(
     heartbeatTimer.unref?.();
   }
 
-  const pushWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE_BYTES });
-  const terminalWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE_BYTES });
+  const pushWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_MESSAGE_BYTES,
+    perMessageDeflate: TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS,
+  });
+  const terminalWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_MESSAGE_BYTES,
+    perMessageDeflate: TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS,
+  });
   const voiceWss = new WebSocketServer({
     noServer: true,
     maxPayload: MAX_WS_MESSAGE_BYTES,
+    // Raw PCM16 audio frames must remain uncompressed (no added latency or wasted CPU).
+    perMessageDeflate: false,
     handleProtocols: (protocols) => (protocols.has(VOICE_SUBPROTOCOL) ? VOICE_SUBPROTOCOL : false),
   });
 
