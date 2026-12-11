@@ -538,4 +538,53 @@ describe("Private Mac In-App Release API", () => {
     });
     expect(revokedDownload.status).toBe(403);
   });
+
+  it("supports custom releases.macBundleId while failing closed on mismatched bundle IDs", async () => {
+    const tmp = makeTempDir("desk-mac-rel-custom-bundle-");
+    const zipBytes = Buffer.from("PK\x03\x04custom-bundle-release");
+    const customDir = path.join(tmp, "custom");
+    stageRelease(customDir, zipBytes, { bundleId: "com.example.desk.mac" });
+
+    // Default service rejects non-default bundleId
+    const defaultSvc = createMacReleaseService(customDir, { onWarn: () => {} });
+    expect((await defaultSvc.getLatestResponse()).available).toBe(false);
+
+    // Configured custom bundleId accepts matching manifest and still rejects mismatched ones
+    const customSvc = createMacReleaseService(customDir, {
+      expectedBundleId: "com.example.desk.mac",
+      onWarn: () => {},
+    });
+    const latest = await customSvc.getLatestResponse();
+    expect(latest.available).toBe(true);
+    if (latest.available) {
+      expect(latest.release.bundleId).toBe("com.example.desk.mac");
+    }
+
+    const wrongDir = path.join(tmp, "wrong");
+    stageRelease(wrongDir, zipBytes, { bundleId: "dev.jn04.desk.mac" });
+    const wrongSvc = createMacReleaseService(wrongDir, {
+      expectedBundleId: "com.example.desk.mac",
+      onWarn: () => {},
+    });
+    expect((await wrongSvc.getLatestResponse()).available).toBe(false);
+
+    // Config loader accepts valid custom macBundleId and rejects invalid strings
+    const validCfg = await Effect.runPromise(
+      loadConfig({
+        stateDir: path.join(tmp, "state"),
+        deskV1StateDir: path.join(tmp, "v1"),
+        releases: { macDir: customDir, macBundleId: "com.example.desk.mac" },
+      })
+    );
+    expect(validCfg.releases?.macBundleId).toBe("com.example.desk.mac");
+
+    const invalidCfg = await Effect.runPromise(
+      loadConfig({
+        stateDir: path.join(tmp, "state"),
+        deskV1StateDir: path.join(tmp, "v1"),
+        releases: { macDir: customDir, macBundleId: "invalid" },
+      }).pipe(Effect.either)
+    );
+    expect(invalidCfg._tag).toBe("Left");
+  });
 });

@@ -729,6 +729,7 @@ export const DeskPushMessage = Schema.Union(
 export type DeskPushMessage = typeof DeskPushMessage.Type;
 
 export const MAC_RELEASE_BUNDLE_ID = "dev.jn04.desk.mac" as const;
+export const MAC_RELEASE_BUNDLE_ID_RE = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+){2,}$/;
 export const MAC_RELEASE_DOWNLOAD_PATH = "/api/releases/mac/download" as const;
 export const MAX_MAC_RELEASE_BYTES = 250_000_000;
 
@@ -741,10 +742,9 @@ const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z
 export const MacReleaseArch = Schema.Literal("arm64", "x86_64");
 export type MacReleaseArch = typeof MacReleaseArch.Type;
 
-const MacReleaseBaseFields = {
+const MacReleaseCommonFields = {
   version: Schema.String.pipe(Schema.pattern(SEMVER_RE)),
   build: Schema.Number.pipe(Schema.int(), Schema.positive()),
-  bundleId: Schema.Literal(MAC_RELEASE_BUNDLE_ID),
   minOsVersion: Schema.String.pipe(Schema.pattern(MIN_OS_RE)),
   arch: Schema.NonEmptyArray(MacReleaseArch).pipe(
     Schema.filter((arr) => new Set(arr).size === arr.length, {
@@ -786,11 +786,24 @@ const MacReleaseBaseFields = {
   ),
 };
 
-export const MacReleaseManifest = Schema.Struct(MacReleaseBaseFields);
+export function createMacReleaseManifestSchema(expectedBundleId: string = MAC_RELEASE_BUNDLE_ID) {
+  return Schema.Struct({
+    ...MacReleaseCommonFields,
+    bundleId: Schema.String.pipe(
+      Schema.pattern(MAC_RELEASE_BUNDLE_ID_RE),
+      Schema.filter((id) => id === expectedBundleId, {
+        message: () => `bundleId must match expected bundle ID (${expectedBundleId})`,
+      })
+    ),
+  });
+}
+
+export const MacReleaseManifest = createMacReleaseManifestSchema(MAC_RELEASE_BUNDLE_ID);
 export type MacReleaseManifest = typeof MacReleaseManifest.Type;
 
 export const MacReleaseDescriptor = Schema.Struct({
-  ...MacReleaseBaseFields,
+  ...MacReleaseCommonFields,
+  bundleId: Schema.String.pipe(Schema.pattern(MAC_RELEASE_BUNDLE_ID_RE)),
   downloadPath: Schema.Literal(MAC_RELEASE_DOWNLOAD_PATH),
 });
 export type MacReleaseDescriptor = typeof MacReleaseDescriptor.Type;

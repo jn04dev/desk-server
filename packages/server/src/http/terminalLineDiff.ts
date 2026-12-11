@@ -40,7 +40,7 @@ export type TerminalWsFramePayloadResult =
  * Parses advertised capability tokens from `?caps=...` query parameters and/or
  * the `X-Desk-Capabilities` HTTP upgrade header (comma-separated, trimmed).
  */
-export function parseDeskCapabilities(
+export function parseTerminalCapabilities(
   qs: URLSearchParams,
   headers: Record<string, string | string[] | undefined>
 ): Set<string> {
@@ -67,7 +67,7 @@ export function hasTerminalDiffCapability(
   qs: URLSearchParams,
   headers: Record<string, string | string[] | undefined>
 ): boolean {
-  return parseDeskCapabilities(qs, headers).has(TERMINAL_DIFF_CAPABILITY);
+  return parseTerminalCapabilities(qs, headers).has(TERMINAL_DIFF_CAPABILITY);
 }
 
 // ---------------------------------------------------------------------------

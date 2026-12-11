@@ -85,6 +85,7 @@ export interface VoiceConfig {
 
 export interface ReleasesConfig {
   readonly macDir: string;
+  readonly macBundleId?: string;
 }
 
 export interface SecurityConfig {
@@ -651,8 +652,28 @@ export function loadConfig(overrides: Partial<DeskConfig> = {}): Effect.Effect<D
     const expandedMacDir = rawMacDir.trim().startsWith("~/")
       ? path.join(home, rawMacDir.trim().slice(2))
       : rawMacDir.trim();
+    const rawMacBundleId =
+      overrides.releases?.macBundleId ??
+      (process.env.DESK_MAC_BUNDLE_ID?.trim() || undefined) ??
+      (typeof rRaw.macBundleId === "string" && rRaw.macBundleId.trim()
+        ? rRaw.macBundleId.trim()
+        : typeof rRaw.mac_bundle_id === "string" && rRaw.mac_bundle_id.trim()
+        ? rRaw.mac_bundle_id.trim()
+        : undefined);
+    if (
+      rawMacBundleId !== undefined &&
+      (refuseControlChars(rawMacBundleId) || !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+){2,}$/.test(rawMacBundleId))
+    ) {
+      return yield* Effect.fail(
+        new ConfigError({
+          key: "releases.macBundleId",
+          message: "releases.macBundleId must be a valid reverse-DNS bundle identifier",
+        })
+      );
+    }
     const releases: ReleasesConfig = {
       macDir: path.resolve(expandedMacDir),
+      ...(rawMacBundleId ? { macBundleId: rawMacBundleId } : {}),
     };
     const secPriv = resolveSecurityAndPrivacyConfig({
       rawJson,
