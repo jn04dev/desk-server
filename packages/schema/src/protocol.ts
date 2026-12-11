@@ -1,14 +1,26 @@
 import { Schema } from "effect";
 import {
   ArtifactKind,
+  ArtifactPreview,
+  ChecklistItem,
+  ChecklistSource,
+  DecisionCard,
   DeskSnapshot,
+  FeedItem,
+  FleetTelemetry,
   LocalLockMode,
+  Pane,
+  PaneStatus,
+  PermissionPrompt,
   PromptQueueMode,
   QueuedPromptItem,
   ReviewQueueItem,
   ReviewQueueItemStatus,
   ReviewQueuePriority,
   ReviewQueueSummary,
+  RolloverCandidate,
+  SnapshotSecurityState,
+  Space,
   VoiceEngineStatus,
   VoiceMode,
   VoicePendingConfirm,
@@ -23,6 +35,10 @@ export const AUDIO_MAGIC = 0x01;
 export const MIN_SAMPLE_RATE = 8000;
 export const MAX_SAMPLE_RATE = 48000;
 export const MAX_WS_MESSAGE_BYTES = 512 * 1024;
+export const DESK_CAPABILITIES_HEADER = "x-desk-capabilities" as const;
+export const CAP_SNAPSHOT_DELTA_V1 = "snapshot-delta-v1" as const;
+export const CAP_LAZY_FEEDS_V1 = "lazy-feeds-v1" as const;
+export const LAZY_BACKGROUND_FEED_TAIL = 3;
 
 export const SendPromptRequest = Schema.Struct({
   paneId: Schema.String,
@@ -269,7 +285,7 @@ export const ArtifactContentResponse = Schema.Struct({
 });
 export type ArtifactContentResponse = typeof ArtifactContentResponse.Type;
 
-export const FilePreviewKind = Schema.Literal("html", "markdown", "image", "pdf", "text");
+export const FilePreviewKind = Schema.Literal("html", "markdown", "image", "pdf", "text", "video", "audio");
 export type FilePreviewKind = typeof FilePreviewKind.Type;
 
 export const FileResolveRequest = Schema.Struct({
@@ -598,8 +614,99 @@ export const VoiceServerEvent = Schema.Union(
 );
 export type VoiceServerEvent = typeof VoiceServerEvent.Type;
 
+export const SpaceFeedResponse = Schema.Struct({
+  ok: Schema.Boolean,
+  spaceKey: Schema.String,
+  feed: Schema.Array(FeedItem),
+  totalCount: Schema.Number,
+  hasMore: Schema.Boolean,
+  updatedAt: Schema.optional(Schema.Number),
+  locked: Schema.optional(Schema.Boolean),
+  error: Schema.optional(Schema.String),
+});
+export type SpaceFeedResponse = typeof SpaceFeedResponse.Type;
+
+export const SpaceFeedDelta = Schema.Struct({
+  spaceKey: Schema.String,
+  space: Schema.optional(Space),
+  workspaceId: Schema.optional(Schema.String),
+  number: Schema.optional(Schema.Number),
+  label: Schema.optional(Schema.String),
+  isAthena: Schema.optional(Schema.Boolean),
+  focused: Schema.optional(Schema.Boolean),
+  status: Schema.optional(PaneStatus),
+  summary: Schema.optional(Schema.String),
+  checklist: Schema.optional(Schema.Array(ChecklistItem)),
+  checklistSource: Schema.optional(ChecklistSource),
+  ctxPct: Schema.optional(Schema.NullOr(Schema.Number)),
+  activeOffload: Schema.optional(Schema.NullOr(Schema.String)),
+  paneCount: Schema.optional(Schema.Number),
+  tabCount: Schema.optional(Schema.Number),
+  openDecisionCount: Schema.optional(Schema.Number),
+  blockedCount: Schema.optional(Schema.Number),
+  local: Schema.optional(Schema.Boolean),
+  primaryPaneId: Schema.optional(Schema.NullOr(Schema.String)),
+  panes: Schema.optional(Schema.Array(Pane)),
+  artifacts: Schema.optional(Schema.Array(ArtifactPreview)),
+  updatedAt: Schema.optional(Schema.Number),
+  lastFinishedAt: Schema.optional(Schema.NullOr(Schema.String)),
+  blockedSince: Schema.optional(Schema.NullOr(Schema.String)),
+  lastLine: Schema.optional(Schema.NullOr(Schema.String)),
+  gitBranch: Schema.optional(Schema.NullOr(Schema.String)),
+  queuedPrompts: Schema.optional(Schema.Array(QueuedPromptItem)),
+  feedTotalCount: Schema.optional(Schema.Number),
+  feedTruncated: Schema.optional(Schema.Boolean),
+  feedAppend: Schema.optional(Schema.Array(FeedItem)),
+  feedWindowCap: Schema.optional(Schema.Number),
+  feedReplace: Schema.optional(Schema.Array(FeedItem)),
+});
+export type SpaceFeedDelta = typeof SpaceFeedDelta.Type;
+
+export const SnapshotDeltaFields = {
+  baseSeq: Schema.Number,
+  seq: Schema.Number,
+  generatedAt: Schema.Number,
+  schemaVersion: Schema.optional(Schema.Literal("desk-v2-1")),
+  port: Schema.optional(Schema.Number),
+  portKind: Schema.optional(Schema.Literal("local", "remote")),
+  herdrOnline: Schema.optional(Schema.Boolean),
+  herdrError: Schema.optional(Schema.NullOr(Schema.String)),
+  spaceOrder: Schema.optional(Schema.Array(Schema.String)),
+  removedSpaceKeys: Schema.optional(Schema.Array(Schema.String)),
+  updatedSpaces: Schema.optional(Schema.Array(SpaceFeedDelta)),
+  decisions: Schema.optional(Schema.Array(DecisionCard)),
+  permissions: Schema.optional(Schema.Array(PermissionPrompt)),
+  rolloverCandidates: Schema.optional(Schema.Array(RolloverCandidate)),
+  voice: Schema.optional(VoiceEngineStatus),
+  telemetry: Schema.optional(FleetTelemetry),
+  reviewQueue: Schema.optional(Schema.NullOr(ReviewQueueSummary)),
+  security: Schema.optional(SnapshotSecurityState),
+};
+
+export const SnapshotDelta = Schema.Struct(SnapshotDeltaFields);
+export type SnapshotDelta = typeof SnapshotDelta.Type;
+
+export const WsSnapshotDeltaMessage = Schema.Struct({
+  type: Schema.Literal("snapshot_delta"),
+  ...SnapshotDeltaFields,
+});
+export type WsSnapshotDeltaMessage = typeof WsSnapshotDeltaMessage.Type;
+
+export const DeskWsClientMessage = Schema.Union(
+  Schema.Struct({ type: Schema.Literal("ping") }),
+  Schema.Struct({ type: Schema.Literal("refresh") }),
+  Schema.Struct({ type: Schema.Literal("resync") }),
+  Schema.Struct({ type: Schema.Literal("select_space"), spaceKey: Schema.String })
+);
+export type DeskWsClientMessage = typeof DeskWsClientMessage.Type;
+
 export const DeskPushMessage = Schema.Union(
-  Schema.Struct({ type: Schema.Literal("snapshot"), snapshot: DeskSnapshot }),
+  Schema.Struct({
+    type: Schema.Literal("snapshot"),
+    seq: Schema.optional(Schema.Number),
+    snapshot: DeskSnapshot,
+  }),
+  WsSnapshotDeltaMessage,
   Schema.Struct({ type: Schema.Literal("pong"), at: Schema.Number }),
   Schema.Struct({ type: Schema.Literal("error"), message: Schema.String })
 );

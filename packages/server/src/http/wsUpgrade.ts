@@ -13,6 +13,13 @@ import {
 } from "@desk-v2/schema";
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
 import { isSpacePrivateForRemote, redactTerminalForRemote } from "../remotePrivacy.js";
+import {
+  computeSnapshotDelta,
+  parseActiveSpaceParam,
+  parseDeskCapabilities,
+  SNAPSHOT_DELTA_FALLBACK_RATIO,
+  type DeskClientCapabilities,
+} from "../snapshotDelta.js";
 import type { HardwareAuthController } from "../security/cryptoAuth.js";
 import {
   extractRemoteDeviceCredential,
@@ -23,6 +30,11 @@ import {
 import type { VoiceServiceApi } from "../voice/hub.js";
 import { extractVoiceClientMeta } from "../voice/voiceDiagnostics.js";
 import type { LocalUnlockController } from "./deviceAuthRoutes.js";
+import {
+  createSnapshotBroadcastTracker,
+  resolveSnapshotBroadcastScope,
+  type SnapshotBroadcastScope,
+} from "./snapshotBroadcastDiff.js";
 import {
   buildTerminalWsPayload,
   hasTerminalDiffCapability,
@@ -39,6 +51,22 @@ export const DEFAULT_MAX_PUSH_WS_BUFFERED_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_MAX_PUSH_WS_CONSECUTIVE_DROPS = 20;
 export const DEFAULT_MAX_TERMINAL_WS_BUFFERED_BYTES = 1 * 1024 * 1024;
 export const DEFAULT_MAX_TERMINAL_WS_CONSECUTIVE_DROPS = 20;
+
+/**
+ * Memory-safe RFC 7692 permessage-deflate options for JSON/text WebSockets (/api/ws, /api/terminal/:paneId/ws).
+ * - clientNoContextTakeover & serverNoContextTakeover reset the deflate/inflate sliding-window state
+ *   after each message (disabling cross-message LZ77 context retention across long-lived sockets).
+ * - serverMaxWindowBits is omitted (defaults to 15 per RFC 7692) so Apple URLSessionWebSocketTask
+ *   on macOS 15+ and iOS 18+ negotiates cleanly without rejecting explicit window-bits params.
+ */
+export const TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS: WebSocket.PerMessageDeflateOptions = {
+  zlibDeflateOptions: { level: 6, memLevel: 7 },
+  zlibInflateOptions: { chunkSize: 10 * 1024 },
+  clientNoContextTakeover: true,
+  serverNoContextTakeover: true,
+  concurrencyLimit: 10,
+  threshold: 1024,
+};
 
 export interface DeskWebSocketsApi {
   readonly broadcastSnapshot: (snap: DeskSnapshot) => void;
@@ -77,7 +105,11 @@ export function attachDeskWebSockets(
     readonly hardwareAuth?: HardwareAuthController;
     readonly isStopping: () => boolean;
     readonly getSnapshot: () => DeskSnapshot;
-    readonly clientSnapshot: (snap: DeskSnapshot, localUnlocked?: boolean) => DeskSnapshot;
+    readonly clientSnapshot: (
+      snap: DeskSnapshot,
+      localUnlocked?: boolean,
+      opts?: { readonly lazyFeeds?: boolean; readonly activeSpaceKey?: string | null }
+    ) => DeskSnapshot;
     readonly findPaneOwner: (paneId: string) => Space | undefined;
     readonly triggerRefresh: () => void;
     readonly heartbeatIntervalMs?: number;
@@ -86,9 +118,16 @@ export function attachDeskWebSockets(
     readonly maxPushConsecutiveDrops?: number;
     readonly maxTerminalBufferedBytes?: number;
     readonly maxTerminalConsecutiveDrops?: number;
+    readonly volatileTelemetryThrottleMs?: number;
+    readonly clock?: () => number;
   }
 ): DeskWebSocketsApi {
   const { portKind, guard, deviceLookup, herdr, voice, localUnlock } = ctx;
+  const clock = ctx.clock ?? (() => Date.now());
+  const broadcastTracker = createSnapshotBroadcastTracker({
+    volatileTelemetryThrottleMs: ctx.volatileTelemetryThrottleMs,
+    clock,
+  });
   const maxPushClients = Math.max(1, ctx.maxPushClients ?? MAX_PUSH_WS);
   const maxPushBufferedBytes = Math.max(1024, ctx.maxPushBufferedBytes ?? DEFAULT_MAX_PUSH_WS_BUFFERED_BYTES);
   const maxPushConsecutiveDrops = Math.max(1, ctx.maxPushConsecutiveDrops ?? DEFAULT_MAX_PUSH_WS_CONSECUTIVE_DROPS);
@@ -102,17 +141,26 @@ export function attachDeskWebSockets(
   );
   const heartbeatIntervalMs = ctx.heartbeatIntervalMs ?? DEFAULT_WS_HEARTBEAT_MS;
 
-  const pushClients = new Map<
-    WebSocket,
-    {
-      readonly deviceId: string | null;
-      readonly authMethod: string | undefined;
-      readonly liveCheck: () => boolean;
-      readonly explicitUnlockCheck: (() => boolean) | null;
-      alive: boolean;
-      backpressureDrops: number;
-    }
-  >();
+  interface PushClientMeta {
+    readonly socket: Duplex;
+    readonly deviceId: string | null;
+    readonly authMethod: string | undefined;
+    readonly liveCheck: () => boolean;
+    readonly explicitUnlockCheck: (() => boolean) | null;
+    readonly caps: DeskClientCapabilities;
+    activeSpaceKey: string | null;
+    seq: number;
+    lastSentSnapshot: DeskSnapshot | null;
+    lastUnlocked: boolean;
+    forceFullNext: boolean;
+    alive: boolean;
+    backpressureDrops: number;
+    lastSentScope: SnapshotBroadcastScope | null;
+    lastSentHash: string | null;
+    pendingExplicitRefresh: boolean;
+  }
+
+  const pushClients = new Map<WebSocket, PushClientMeta>();
   const terminalClients = new Map<
     WebSocket,
     {
@@ -126,8 +174,27 @@ export function attachDeskWebSockets(
     }
   >();
 
+  const pruneUnusedScopes = () => {
+    if (pushClients.size === 0) {
+      broadcastTracker.clearAll();
+      return;
+    }
+    const activeScopes = new Set<SnapshotBroadcastScope>();
+    for (const meta of pushClients.values()) {
+      activeScopes.add(resolveSnapshotBroadcastScope(portKind, isPushClientUnlocked(meta)));
+      if (meta.lastSentScope) activeScopes.add(meta.lastSentScope);
+    }
+    broadcastTracker.retainScopes(activeScopes);
+  };
+
+  const removePushClient = (ws: WebSocket) => {
+    if (pushClients.delete(ws)) {
+      pruneUnusedScopes();
+    }
+  };
+
   const terminatePushClient = (ws: WebSocket, reason: string) => {
-    pushClients.delete(ws);
+    removePushClient(ws);
     console.warn(`[desk-server ws] terminating stalled ${portKind} /api/ws client (${reason})`);
     try {
       ws.terminate();
@@ -142,7 +209,7 @@ export function attachDeskWebSockets(
       if (ctx.isStopping()) return;
       for (const [ws, meta] of Array.from(pushClients.entries())) {
         if (ws.readyState !== WebSocket.OPEN) {
-          pushClients.delete(ws);
+          removePushClient(ws);
           continue;
         }
         if (!meta.alive) {
@@ -176,11 +243,21 @@ export function attachDeskWebSockets(
     heartbeatTimer.unref?.();
   }
 
-  const pushWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE_BYTES });
-  const terminalWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE_BYTES });
+  const pushWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_MESSAGE_BYTES,
+    perMessageDeflate: TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS,
+  });
+  const terminalWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_MESSAGE_BYTES,
+    perMessageDeflate: TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS,
+  });
   const voiceWss = new WebSocketServer({
     noServer: true,
     maxPayload: MAX_WS_MESSAGE_BYTES,
+    // Raw PCM16 audio frames must remain uncompressed (no added latency or wasted CPU).
+    perMessageDeflate: false,
     handleProtocols: (protocols) => (protocols.has(VOICE_SUBPROTOCOL) ? VOICE_SUBPROTOCOL : false),
   });
 
@@ -213,7 +290,7 @@ export function attachDeskWebSockets(
   const closeUnlockedClientsForDevice = (deviceId: string) => {
     for (const [ws, meta] of Array.from(pushClients.entries())) {
       if (meta.deviceId === deviceId && meta.explicitUnlockCheck) {
-        pushClients.delete(ws);
+        removePushClient(ws);
         try {
           ws.close(4403, "local unlock revoked");
         } catch {
@@ -231,7 +308,7 @@ export function attachDeskWebSockets(
   const closeAllUnlockedClients = () => {
     for (const [ws, meta] of Array.from(pushClients.entries())) {
       if (meta.explicitUnlockCheck) {
-        pushClients.delete(ws);
+        removePushClient(ws);
         try {
           ws.close(4403, "local unlock revoked");
         } catch {
@@ -264,7 +341,7 @@ export function attachDeskWebSockets(
     const stopping = ctx.isStopping();
     for (const [ws, meta] of Array.from(pushClients.entries())) {
       if (stopping) {
-        pushClients.delete(ws);
+        removePushClient(ws);
         try {
           ws.close(1001, "Desk Server stopping");
         } catch {
@@ -274,7 +351,7 @@ export function attachDeskWebSockets(
       }
       const revokedMatch = Boolean(revokedDeviceId && meta.deviceId === revokedDeviceId);
       if (revokedMatch || !meta.liveCheck()) {
-        pushClients.delete(ws);
+        removePushClient(ws);
         try {
           ws.close(4401, "device revoked or expired");
         } catch {
@@ -283,7 +360,7 @@ export function attachDeskWebSockets(
         continue;
       }
       if (meta.explicitUnlockCheck && !meta.explicitUnlockCheck()) {
-        pushClients.delete(ws);
+        removePushClient(ws);
         try {
           ws.close(4403, "local unlock expired");
         } catch {
@@ -310,13 +387,187 @@ export function attachDeskWebSockets(
     }
   };
 
+  const sendFullSnapshotToClient = (
+    ws: WebSocket,
+    meta: PushClientMeta,
+    rawSnap: DeskSnapshot,
+    unlocked: boolean
+  ): void => {
+    const clientSnap = ctx.clientSnapshot(rawSnap, unlocked, {
+      lazyFeeds: meta.caps.lazyFeeds,
+      activeSpaceKey: meta.activeSpaceKey,
+    });
+    if (meta.caps.snapshotDelta) {
+      meta.seq += 1;
+      meta.forceFullNext = false;
+      meta.lastUnlocked = unlocked;
+      meta.lastSentSnapshot = clientSnap;
+      const buf = Buffer.from(
+        JSON.stringify({ type: "snapshot", seq: meta.seq, snapshot: clientSnap }),
+        "utf8"
+      );
+      ws.send(buf, { binary: false });
+      return;
+    }
+    meta.lastUnlocked = unlocked;
+    const buf = Buffer.from(JSON.stringify({ type: "snapshot", snapshot: clientSnap }), "utf8");
+    ws.send(buf, { binary: false });
+  };
+
+  const sendUpdateToCapableClient = (
+    ws: WebSocket,
+    meta: PushClientMeta,
+    rawSnap: DeskSnapshot,
+    unlocked: boolean
+  ): void => {
+    if (!meta.caps.snapshotDelta) {
+      sendFullSnapshotToClient(ws, meta, rawSnap, unlocked);
+      return;
+    }
+    const lockFlipped = meta.lastUnlocked !== unlocked;
+    if (meta.forceFullNext || lockFlipped || !meta.lastSentSnapshot) {
+      sendFullSnapshotToClient(ws, meta, rawSnap, unlocked);
+      return;
+    }
+    const nextClientSnap = ctx.clientSnapshot(rawSnap, unlocked, {
+      lazyFeeds: meta.caps.lazyFeeds,
+      activeSpaceKey: meta.activeSpaceKey,
+    });
+    const nextSeq = meta.seq + 1;
+    const diff = computeSnapshotDelta(meta.lastSentSnapshot, nextClientSnap, {
+      baseSeq: meta.seq,
+      seq: nextSeq,
+      suppressLocalSpaceUpdates: portKind === "remote" && !unlocked,
+    });
+    if (!diff.hasChanges) {
+      return;
+    }
+    const fullJson = JSON.stringify({
+      type: "snapshot",
+      seq: nextSeq,
+      snapshot: diff.effectiveNext,
+    });
+    if (!diff.delta) {
+      meta.seq = nextSeq;
+      meta.lastSentSnapshot = diff.effectiveNext;
+      meta.lastUnlocked = unlocked;
+      ws.send(Buffer.from(fullJson, "utf8"), { binary: false });
+      return;
+    }
+    const deltaJson = JSON.stringify(diff.delta);
+    const deltaBytes = Buffer.byteLength(deltaJson, "utf8");
+    const fullBytes = Buffer.byteLength(fullJson, "utf8");
+    meta.seq = nextSeq;
+    meta.lastSentSnapshot = diff.effectiveNext;
+    meta.lastUnlocked = unlocked;
+    if (deltaBytes >= fullBytes * SNAPSHOT_DELTA_FALLBACK_RATIO) {
+      ws.send(Buffer.from(fullJson, "utf8"), { binary: false });
+    } else {
+      ws.send(Buffer.from(deltaJson, "utf8"), { binary: false });
+    }
+  };
+
+  const guardPushClientForSend = (
+    ws: WebSocket,
+    meta: PushClientMeta,
+    opts: { readonly isClientTriggered?: boolean } = {}
+  ): { readonly ok: true; readonly unlocked: boolean } | { readonly ok: false } => {
+    if (ctx.isStopping()) {
+      removePushClient(ws);
+      try {
+        ws.close(1001, "Desk Server stopping");
+      } catch {
+        // ignore
+      }
+      return { ok: false };
+    }
+    if (!meta.liveCheck()) {
+      removePushClient(ws);
+      try {
+        ws.close(4401, "device revoked or expired");
+      } catch {
+        // ignore
+      }
+      return { ok: false };
+    }
+    if (meta.explicitUnlockCheck && !meta.explicitUnlockCheck()) {
+      removePushClient(ws);
+      try {
+        ws.close(4403, "local unlock expired");
+      } catch {
+        // ignore
+      }
+      return { ok: false };
+    }
+    if (ws.readyState !== WebSocket.OPEN) {
+      if (ws.readyState >= WebSocket.CLOSING) {
+        removePushClient(ws);
+      }
+      return { ok: false };
+    }
+
+    const currentlyUnlocked = isPushClientUnlocked(meta);
+    const lostUnlockAccess = portKind === "remote" && meta.lastUnlocked && !currentlyUnlocked;
+    const socketBuffered = meta.socket.writableLength;
+    const buffered = ws.bufferedAmount;
+
+    // Use socket.writableLength (actual TCP backlog) for severe-backpressure eviction so a single
+    // in-flight async permessage-deflate compression job on a healthy client never triggers a false kill.
+    if (socketBuffered > maxPushBufferedBytes * 4) {
+      terminatePushClient(
+        ws,
+        lostUnlockAccess
+          ? `relock under severe backpressure (${socketBuffered} socket bytes buffered)`
+          : `severe backpressure (${socketBuffered} socket bytes buffered)`
+      );
+      return { ok: false };
+    }
+    if (buffered > maxPushBufferedBytes) {
+      if (lostUnlockAccess) {
+        // Never flush queued unlocked frames over a backed-up socket when unlock access is revoked.
+        terminatePushClient(ws, `local unlock expired under backpressure (${buffered} bytes buffered)`);
+        return { ok: false };
+      }
+      if (socketBuffered > maxPushBufferedBytes) {
+        meta.backpressureDrops += 1;
+        if (meta.caps.snapshotDelta) {
+          meta.forceFullNext = true;
+        }
+        if (meta.backpressureDrops >= maxPushConsecutiveDrops) {
+          terminatePushClient(
+            ws,
+            `sustained backpressure (${buffered} bytes buffered, ${socketBuffered} socket bytes across ${meta.backpressureDrops} ${
+              opts.isClientTriggered ? "requests" : "snapshots"
+            })`
+          );
+        }
+      } else if (meta.caps.snapshotDelta) {
+        meta.forceFullNext = true;
+      }
+      return { ok: false };
+    }
+
+    meta.backpressureDrops = 0;
+    return { ok: true, unlocked: currentlyUnlocked };
+  };
+
   const broadcastSnapshot = (snap: DeskSnapshot) => {
-    if (ctx.isStopping() || pushClients.size === 0) return;
-    let defaultPayloadBuf: Buffer | null = null;
-    let unlockedPayloadBuf: Buffer | null = null;
+    if (ctx.isStopping() || pushClients.size === 0) {
+      if (pushClients.size === 0) broadcastTracker.clearAll();
+      return;
+    }
+
+    const clientsByScope = new Map<
+      SnapshotBroadcastScope,
+      {
+        readonly isUnlocked: boolean;
+        readonly clients: Array<{ readonly ws: WebSocket; readonly meta: PushClientMeta }>;
+      }
+    >();
+
     for (const [ws, meta] of Array.from(pushClients.entries())) {
       if (!meta.liveCheck()) {
-        pushClients.delete(ws);
+        removePushClient(ws);
         try {
           ws.close(4401, "device revoked or expired");
         } catch {
@@ -325,7 +576,7 @@ export function attachDeskWebSockets(
         continue;
       }
       if (meta.explicitUnlockCheck && !meta.explicitUnlockCheck()) {
-        pushClients.delete(ws);
+        removePushClient(ws);
         try {
           ws.close(4403, "local unlock expired");
         } catch {
@@ -335,48 +586,72 @@ export function attachDeskWebSockets(
       }
       if (ws.readyState !== WebSocket.OPEN) {
         if (ws.readyState >= WebSocket.CLOSING) {
-          pushClients.delete(ws);
+          removePushClient(ws);
         }
         continue;
       }
-      const buffered = ws.bufferedAmount;
-      if (buffered > maxPushBufferedBytes * 4) {
-        terminatePushClient(ws, `severe backpressure (${buffered} bytes buffered)`);
-        continue;
-      }
-      if (buffered > maxPushBufferedBytes) {
-        meta.backpressureDrops += 1;
-        if (meta.backpressureDrops >= maxPushConsecutiveDrops) {
-          terminatePushClient(
-            ws,
-            `sustained backpressure (${buffered} bytes buffered across ${meta.backpressureDrops} snapshots)`
-          );
-        }
-        continue;
-      }
-      meta.backpressureDrops = 0;
-      try {
-        if (isPushClientUnlocked(meta)) {
-          if (!unlockedPayloadBuf) {
-            unlockedPayloadBuf = Buffer.from(
-              JSON.stringify({ type: "snapshot", snapshot: ctx.clientSnapshot(snap, true) }),
-              "utf8"
-            );
-          }
-          ws.send(unlockedPayloadBuf, { binary: false });
-        } else {
-          if (!defaultPayloadBuf) {
-            defaultPayloadBuf = Buffer.from(
-              JSON.stringify({ type: "snapshot", snapshot: ctx.clientSnapshot(snap, false) }),
-              "utf8"
-            );
-          }
-          ws.send(defaultPayloadBuf, { binary: false });
-        }
-      } catch {
-        // ignore dropped client
+      const isUnlocked = isPushClientUnlocked(meta);
+      const scope = resolveSnapshotBroadcastScope(portKind, isUnlocked);
+      const entry = clientsByScope.get(scope);
+      if (entry) {
+        entry.clients.push({ ws, meta });
+      } else {
+        clientsByScope.set(scope, { isUnlocked, clients: [{ ws, meta }] });
       }
     }
+
+    if (clientsByScope.size === 0) {
+      if (pushClients.size === 0) broadcastTracker.clearAll();
+      return;
+    }
+
+    broadcastTracker.retainScopes(new Set(clientsByScope.keys()));
+    const nowMs = clock();
+
+    for (const [scope, { isUnlocked, clients: scopeClients }] of clientsByScope.entries()) {
+      const scopedSnap = ctx.clientSnapshot(snap, isUnlocked);
+      const decision = broadcastTracker.evaluateBroadcast(scope, scopedSnap, nowMs);
+      const targets = decision.shouldBroadcast
+        ? scopeClients
+        : scopeClients.filter(
+            ({ meta }) =>
+              meta.lastSentHash !== decision.semanticHash ||
+              meta.lastSentScope !== scope ||
+              meta.pendingExplicitRefresh ||
+              meta.forceFullNext ||
+              meta.lastUnlocked !== isUnlocked
+          );
+      if (targets.length === 0) continue;
+
+      let legacyPayloadBuf: Buffer | null = null;
+
+      for (const { ws, meta } of targets) {
+        const ready = guardPushClientForSend(ws, meta);
+        if (!ready.ok) continue;
+        try {
+          const unlocked = ready.unlocked;
+          if (meta.caps.snapshotDelta || meta.caps.lazyFeeds) {
+            sendUpdateToCapableClient(ws, meta, snap, unlocked);
+          } else {
+            if (!legacyPayloadBuf) {
+              legacyPayloadBuf = Buffer.from(
+                JSON.stringify({ type: "snapshot", snapshot: scopedSnap }),
+                "utf8"
+              );
+            }
+            meta.lastUnlocked = unlocked;
+            ws.send(legacyPayloadBuf, { binary: false });
+          }
+          meta.lastSentScope = scope;
+          meta.lastSentHash = decision.semanticHash;
+          meta.pendingExplicitRefresh = false;
+        } catch {
+          // leave lastSentHash unchanged so next tick retries if client stays open
+        }
+      }
+    }
+
+    pruneUnusedScopes();
   };
 
   server.on("upgrade", async (req, socket, head) => {
@@ -410,16 +685,30 @@ export function attachDeskWebSockets(
         return;
       }
 
+      const wsQuery = new URL(req.url ?? urlPath, "http://127.0.0.1").searchParams;
+      const clientCaps = parseDeskCapabilities(hdrs, wsQuery);
+      const initialActiveSpaceKey = parseActiveSpaceParam(wsQuery);
+
       pushWss.handleUpgrade(req, socket, head, (ws) => {
         const sock = socket as Duplex & { setKeepAlive?: (enable?: boolean, initialDelay?: number) => void };
         sock.setKeepAlive?.(true, 30_000);
-        const meta = {
+        const meta: PushClientMeta = {
+          socket,
           deviceId,
           authMethod,
           liveCheck,
           explicitUnlockCheck,
+          caps: clientCaps,
+          activeSpaceKey: initialActiveSpaceKey,
+          seq: 0,
+          lastSentSnapshot: null,
+          lastUnlocked: false,
+          forceFullNext: false,
           alive: true,
           backpressureDrops: 0,
+          lastSentScope: null,
+          lastSentHash: null,
+          pendingExplicitRefresh: false,
         };
         pushClients.set(ws, meta);
         ws.on("pong", () => {
@@ -427,21 +716,19 @@ export function attachDeskWebSockets(
         });
         try {
           const initialUnlocked = isPushClientUnlocked(meta);
-          const initialBuf = Buffer.from(
-            JSON.stringify({
-              type: "snapshot",
-              snapshot: ctx.clientSnapshot(ctx.getSnapshot(), initialUnlocked),
-            }),
-            "utf8"
-          );
-          ws.send(initialBuf, { binary: false });
+          const initialScope = resolveSnapshotBroadcastScope(portKind, initialUnlocked);
+          const rawInitialSnap = ctx.getSnapshot();
+          sendFullSnapshotToClient(ws, meta, rawInitialSnap, initialUnlocked);
+          const initialScopedSnap = ctx.clientSnapshot(rawInitialSnap, initialUnlocked);
+          meta.lastSentScope = initialScope;
+          meta.lastSentHash = broadcastTracker.observeInitialClientSend(initialScope, initialScopedSnap, clock());
         } catch {
-          // ignore
+          // leave lastSentHash null so next tick catches up if client stays open
         }
         ws.on("message", (raw) => {
           meta.alive = true;
           if (ctx.isStopping()) {
-            pushClients.delete(ws);
+            removePushClient(ws);
             try {
               ws.close(1001, "Desk Server stopping");
             } catch {
@@ -450,7 +737,7 @@ export function attachDeskWebSockets(
             return;
           }
           if (!liveCheck()) {
-            pushClients.delete(ws);
+            removePushClient(ws);
             try {
               ws.close(4401, "device revoked or expired");
             } catch {
@@ -459,7 +746,7 @@ export function attachDeskWebSockets(
             return;
           }
           if (explicitUnlockCheck && !explicitUnlockCheck()) {
-            pushClients.delete(ws);
+            removePushClient(ws);
             try {
               ws.close(4403, "local unlock expired");
             } catch {
@@ -468,18 +755,40 @@ export function attachDeskWebSockets(
             return;
           }
           try {
-            const msg = JSON.parse(raw.toString()) as { type?: string };
+            const msg = JSON.parse(raw.toString()) as { type?: string; spaceKey?: unknown };
             if (msg.type === "ping") {
               ws.send(JSON.stringify({ type: "pong", at: Date.now() }));
             } else if (msg.type === "refresh") {
+              const ready = guardPushClientForSend(ws, meta, { isClientTriggered: true });
+              if (!ready.ok) return;
+              meta.pendingExplicitRefresh = true;
+              if (meta.caps.snapshotDelta) {
+                meta.forceFullNext = true;
+              }
               ctx.triggerRefresh();
+            } else if (msg.type === "resync") {
+              const ready = guardPushClientForSend(ws, meta, { isClientTriggered: true });
+              if (!ready.ok) return;
+              sendFullSnapshotToClient(ws, meta, ctx.getSnapshot(), ready.unlocked);
+            } else if (msg.type === "select_space") {
+              if (typeof msg.spaceKey === "string") {
+                const cleanKey = msg.spaceKey.trim();
+                if (cleanKey.length > 0 && cleanKey.length <= 256) {
+                  meta.activeSpaceKey = cleanKey;
+                  if (meta.caps.lazyFeeds) {
+                    const ready = guardPushClientForSend(ws, meta, { isClientTriggered: true });
+                    if (!ready.ok) return;
+                    sendUpdateToCapableClient(ws, meta, ctx.getSnapshot(), ready.unlocked);
+                  }
+                }
+              }
             }
           } catch {
             // ignore
           }
         });
-        ws.on("close", () => pushClients.delete(ws));
-        ws.on("error", () => pushClients.delete(ws));
+        ws.on("close", () => removePushClient(ws));
+        ws.on("error", () => removePushClient(ws));
       });
       return;
     }
@@ -670,19 +979,24 @@ export function attachDeskWebSockets(
             }
             if (!supportsLineDiff) {
               if (mustSendFull || res.lines !== lastSent) {
+                const socketBuffered = sock.writableLength;
                 const buffered = ws.bufferedAmount;
-                if (buffered > maxTerminalBufferedBytes * 4) {
-                  terminateClient(`severe backpressure (${buffered} bytes buffered)`);
+                if (socketBuffered > maxTerminalBufferedBytes * 4) {
+                  terminateClient(`severe backpressure (${socketBuffered} socket bytes buffered)`);
                   return;
                 }
                 if (buffered > maxTerminalBufferedBytes) {
-                  backpressureDrops += 1;
                   if (mustSendFull || forceQueuedWhileInFlight) {
                     forceOnNextTick = true;
                     forceQueuedWhileInFlight = false;
                   }
-                  if (backpressureDrops >= maxTerminalConsecutiveDrops) {
-                    terminateClient(`sustained backpressure (${buffered} bytes buffered across ${backpressureDrops} frames)`);
+                  if (socketBuffered > maxTerminalBufferedBytes) {
+                    backpressureDrops += 1;
+                    if (backpressureDrops >= maxTerminalConsecutiveDrops) {
+                      terminateClient(
+                        `sustained backpressure (${buffered} bytes buffered, ${socketBuffered} socket bytes across ${backpressureDrops} frames)`
+                      );
+                    }
                   }
                   return;
                 }
@@ -720,19 +1034,24 @@ export function attachDeskWebSockets(
               if (built.kind === "unchanged") {
                 return;
               }
+              const socketBuffered = sock.writableLength;
               const buffered = ws.bufferedAmount;
-              if (buffered > maxTerminalBufferedBytes * 4) {
-                terminateClient(`severe backpressure (${buffered} bytes buffered)`);
+              if (socketBuffered > maxTerminalBufferedBytes * 4) {
+                terminateClient(`severe backpressure (${socketBuffered} socket bytes buffered)`);
                 return;
               }
               if (buffered > maxTerminalBufferedBytes) {
-                backpressureDrops += 1;
                 if (mustSendFull || forceQueuedWhileInFlight) {
                   forceOnNextTick = true;
                   forceQueuedWhileInFlight = false;
                 }
-                if (backpressureDrops >= maxTerminalConsecutiveDrops) {
-                  terminateClient(`sustained backpressure (${buffered} bytes buffered across ${backpressureDrops} frames)`);
+                if (socketBuffered > maxTerminalBufferedBytes) {
+                  backpressureDrops += 1;
+                  if (backpressureDrops >= maxTerminalConsecutiveDrops) {
+                    terminateClient(
+                      `sustained backpressure (${buffered} bytes buffered, ${socketBuffered} socket bytes across ${backpressureDrops} frames)`
+                    );
+                  }
                 }
                 return;
               }
@@ -878,6 +1197,7 @@ export function attachDeskWebSockets(
         }
       }
       pushClients.clear();
+      broadcastTracker.clearAll();
       pushWss.close();
       terminalWss.close();
       voiceWss.close();
