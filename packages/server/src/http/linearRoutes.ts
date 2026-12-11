@@ -14,12 +14,21 @@ import {
 } from "../adapters/linearWrite.js";
 import { sanitizeLinearRoadmapForRemote } from "../remotePrivacy.js";
 import type { PortKind } from "../security/guard.js";
+import { computeEntityTag, ifNoneMatchMatches } from "./httpCache.js";
 
 const UNCONFIGURED_SNAPSHOT: LinearRoadmapSnapshot = {
   ...EMPTY_LINEAR_ROADMAP_SNAPSHOT,
   available: false,
   error: "Linear roadmap service is not configured.",
 };
+
+interface CachedRoadmapSerialization {
+  readonly snapRef: LinearRoadmapSnapshot;
+  readonly updatedAt: number;
+  readonly mutationEpoch: number;
+  readonly json: string;
+  readonly etag: string;
+}
 
 export function registerLinearRoutes(
   app: Hono,
@@ -34,22 +43,58 @@ export function registerLinearRoutes(
   const formatResponse = (snap: LinearRoadmapSnapshot): LinearRoadmapSnapshot =>
     portKind === "remote" ? sanitizeLinearRoadmapForRemote(snap) : snap;
 
-  app.get("/api/linear/roadmap", async (c) => {
-    c.header("Cache-Control", "no-store");
-    if (!linearRoadmap) {
-      return c.json(formatResponse(UNCONFIGURED_SNAPSHOT), 200);
+  let cachedRoadmap: CachedRoadmapSerialization | null = null;
+  let mutationEpoch = 0;
+
+  const invalidateCache = () => {
+    mutationEpoch += 1;
+    cachedRoadmap = null;
+  };
+
+  const serializeRoadmap = (snap: LinearRoadmapSnapshot): CachedRoadmapSerialization => {
+    if (
+      cachedRoadmap &&
+      cachedRoadmap.snapRef === snap &&
+      cachedRoadmap.updatedAt === snap.updatedAt &&
+      cachedRoadmap.mutationEpoch === mutationEpoch
+    ) {
+      return cachedRoadmap;
     }
-    const snap = await linearRoadmap.ensureLoaded();
-    return c.json(formatResponse(snap), 200);
+    const formatted = formatResponse(snap);
+    const json = JSON.stringify(formatted);
+    const etag = computeEntityTag(json);
+    const entry: CachedRoadmapSerialization = {
+      snapRef: snap,
+      updatedAt: snap.updatedAt,
+      mutationEpoch,
+      json,
+      etag,
+    };
+    cachedRoadmap = entry;
+    return entry;
+  };
+
+  app.get("/api/linear/roadmap", async (c) => {
+    c.header("Cache-Control", "private, no-cache");
+    c.header("Vary", "Accept-Encoding");
+    const snap = linearRoadmap ? await linearRoadmap.ensureLoaded() : UNCONFIGURED_SNAPSHOT;
+    const entry = serializeRoadmap(snap);
+    c.header("ETag", entry.etag);
+    if (ifNoneMatchMatches(c.req.header("if-none-match"), entry.etag)) {
+      return c.body(null, 304);
+    }
+    c.header("Content-Type", "application/json; charset=UTF-8");
+    return c.body(entry.json, 200);
   });
 
   app.post("/api/linear/refresh", async (c) => {
     c.header("Cache-Control", "no-store");
-    if (!linearRoadmap) {
-      return c.json(formatResponse(UNCONFIGURED_SNAPSHOT), 200);
-    }
-    const snap = await linearRoadmap.refreshNow();
-    return c.json(formatResponse(snap), 200);
+    invalidateCache();
+    const snap = linearRoadmap ? await linearRoadmap.refreshNow() : UNCONFIGURED_SNAPSHOT;
+    const entry = serializeRoadmap(snap);
+    c.header("ETag", entry.etag);
+    c.header("Content-Type", "application/json; charset=UTF-8");
+    return c.body(entry.json, 200);
   });
 
   app.post("/api/linear/issues/:id/stage", async (c) => {
@@ -99,6 +144,8 @@ export function registerLinearRoutes(
     if (!result.ok) {
       return c.json({ ok: false, error: result.error }, result.status);
     }
+
+    invalidateCache();
 
     return c.json(
       {

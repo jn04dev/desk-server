@@ -40,6 +40,12 @@ import { registerAuditRoutes } from "./http/auditRoutes.js";
 import { registerAuthHandshakeRoutes } from "./http/authHandshakeRoutes.js";
 import { registerDeviceAuthRoutes } from "./http/deviceAuthRoutes.js";
 import { registerFilePreviewRoutes } from "./http/filePreviewRoutes.js";
+import {
+  computeEntityTag,
+  ifNoneMatchMatches,
+  sanitizeHeaderToken,
+  wantsBinaryArtifactPayload,
+} from "./http/httpCache.js";
 import { registerLinearRoutes } from "./http/linearRoutes.js";
 import { registerPermissionRoutes } from "./http/permissionRoutes.js";
 import { registerQueueRoutes } from "./http/queueRoutes.js";
@@ -424,7 +430,11 @@ export function createDeskServer(
       c.header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
       c.header(
         "Access-Control-Allow-Headers",
-        "Content-Type, Authorization, X-Desk-Local-Unlock, X-Desk-Biometric-Challenge, X-Desk-Biometric-Signature"
+        "Content-Type, Authorization, X-Desk-Local-Unlock, X-Desk-Biometric-Challenge, X-Desk-Biometric-Signature, If-None-Match, X-Desk-Capabilities, X-Desk-Sample-Rate, X-Desk-Condition"
+      );
+      c.header(
+        "Access-Control-Expose-Headers",
+        "ETag, X-Desk-Artifact-Id, X-Desk-Artifact-Kind, X-Desk-Artifact-Title, X-Desk-Artifact-Local, X-Desk-Payload-Format"
       );
       if (c.req.method === "OPTIONS") {
         return c.body(null, 204);
@@ -565,6 +575,8 @@ export function createDeskServer(
     triggerRefresh,
   });
 
+  const IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
+
   const handleArtifactRead = async (c: Context) => {
     const id = c.req.param("id") ?? "";
     let artOwner: {
@@ -594,18 +606,88 @@ export function createDeskServer(
         403
       );
     }
-    if (portKind === "remote" && artIsLocal && localUnlocked) {
-      c.header("Cache-Control", "no-store");
-    }
     const rawRes = await Effect.runPromise(deps.herdr.readArtifactContent(id));
+    let effectiveRes = rawRes;
     if (portKind === "remote" && !localUnlocked) {
       const checked = redactArtifactForRemote(rawRes, artIsLocal);
       if (checked.blocked) {
         return c.json(checked.response, 403);
       }
-      return c.json(checked.response, checked.response.ok ? 200 : 404);
+      effectiveRes = checked.response;
     }
-    return c.json(rawRes, rawRes.ok ? 200 : 404);
+    if (!effectiveRes.ok) {
+      return c.json(effectiveRes, 404);
+    }
+
+    const isRemotePrivateUnlocked =
+      portKind === "remote" && (artIsLocal || effectiveRes.local === true) && localUnlocked;
+    const wantRaw = wantsBinaryArtifactPayload(
+      c.req.header("accept"),
+      c.req.header("x-desk-capabilities")
+    );
+
+    if (wantRaw) {
+      let bodyBytes: Uint8Array<ArrayBuffer> | null = null;
+      let contentType = "text/plain; charset=utf-8";
+      let payloadFormat: "binary" | "raw" = "raw";
+
+      if (effectiveRes.kind === "image" && typeof effectiveRes.dataUrl === "string") {
+        const match = IMAGE_DATA_URL_RE.exec(effectiveRes.dataUrl);
+        if (match) {
+          contentType = match[1]!.toLowerCase();
+          const decoded = Buffer.from(match[2]!, "base64");
+          bodyBytes = new Uint8Array(decoded);
+          payloadFormat = "binary";
+        }
+      } else if (typeof effectiveRes.content === "string") {
+        // Always serve markdown/html raw artifacts as text/plain + nosniff (never unsandboxed text/html)
+        contentType = "text/plain; charset=utf-8";
+        bodyBytes = new Uint8Array(Buffer.from(effectiveRes.content, "utf8"));
+        payloadFormat = "raw";
+      }
+
+      if (bodyBytes !== null) {
+        c.header("X-Content-Type-Options", "nosniff");
+        c.header("X-Desk-Artifact-Id", sanitizeHeaderToken(effectiveRes.id));
+        c.header("X-Desk-Artifact-Kind", effectiveRes.kind);
+        c.header("X-Desk-Artifact-Title", encodeURIComponent(effectiveRes.title));
+        c.header("X-Desk-Artifact-Local", effectiveRes.local === true ? "true" : "false");
+        c.header("X-Desk-Payload-Format", payloadFormat);
+        c.header("Vary", "Accept, X-Desk-Capabilities, Accept-Encoding");
+
+        if (isRemotePrivateUnlocked) {
+          c.header("Cache-Control", "no-store");
+        } else {
+          const metaPrefix = Buffer.from(
+            `raw:${effectiveRes.kind}:${effectiveRes.title}:${effectiveRes.local === true ? "1" : "0"}:`,
+            "utf8"
+          );
+          const etag = computeEntityTag(Buffer.concat([metaPrefix, bodyBytes]));
+          c.header("Cache-Control", "private, no-cache");
+          c.header("ETag", etag);
+          if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
+            return c.body(null, 304);
+          }
+        }
+        c.header("Content-Type", contentType);
+        return c.body(bodyBytes, 200);
+      }
+    }
+
+    const jsonBody = JSON.stringify(effectiveRes);
+    c.header("Vary", "Accept, X-Desk-Capabilities, Accept-Encoding");
+    if (isRemotePrivateUnlocked) {
+      c.header("Cache-Control", "no-store");
+    } else {
+      const etag = computeEntityTag(jsonBody);
+      c.header("Cache-Control", "private, no-cache");
+      c.header("ETag", etag);
+      if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
+        return c.body(null, 304);
+      }
+    }
+    c.header("Content-Type", "application/json; charset=UTF-8");
+    return c.body(jsonBody, 200);
   };
 
   app.get("/api/artifacts/:id/content", handleArtifactRead);
