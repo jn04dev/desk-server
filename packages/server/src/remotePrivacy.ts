@@ -549,6 +549,28 @@ export function redactTerminalForRemote(res: TerminalReadResponse, spaceIsLocal:
   };
 }
 
+/**
+ * Redacts a single Space's feed for `GET /api/spaces/:spaceKey/feed` on the remote listener.
+ * Fails closed: returns `blocked: true` whenever the Space is private (`isSpacePrivateForRemote`)
+ * and `allowLocalSpaces !== true`, and redacts individual `local !== false` feed items inside
+ * otherwise non-private Spaces while locked.
+ */
+export function redactSpaceFeedForRemote(
+  space: Space,
+  opts: { readonly allowLocalSpaces?: boolean } = {}
+): { readonly blocked: boolean; readonly feed: ReadonlyArray<FeedItem> } {
+  if (opts.allowLocalSpaces === true) {
+    return { blocked: false, feed: space.feed };
+  }
+  if (isSpacePrivateForRemote(space)) {
+    return { blocked: true, feed: [] };
+  }
+  return {
+    blocked: false,
+    feed: space.feed.map((item) => (isLocalRecord(item) ? buildRedactedFeedItem(item) : item)),
+  };
+}
+
 export function redactArtifactForRemote(
   res: ArtifactContentResponse,
   artifactIsLocal: boolean

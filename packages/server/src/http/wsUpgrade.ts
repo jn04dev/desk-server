@@ -13,6 +13,13 @@ import {
 } from "@desk-v2/schema";
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
 import { isSpacePrivateForRemote, redactTerminalForRemote } from "../remotePrivacy.js";
+import {
+  computeSnapshotDelta,
+  parseActiveSpaceParam,
+  parseDeskCapabilities,
+  SNAPSHOT_DELTA_FALLBACK_RATIO,
+  type DeskClientCapabilities,
+} from "../snapshotDelta.js";
 import type { HardwareAuthController } from "../security/cryptoAuth.js";
 import {
   extractRemoteDeviceCredential,
@@ -71,7 +78,11 @@ export function attachDeskWebSockets(
     readonly hardwareAuth?: HardwareAuthController;
     readonly isStopping: () => boolean;
     readonly getSnapshot: () => DeskSnapshot;
-    readonly clientSnapshot: (snap: DeskSnapshot, localUnlocked?: boolean) => DeskSnapshot;
+    readonly clientSnapshot: (
+      snap: DeskSnapshot,
+      localUnlocked?: boolean,
+      opts?: { readonly lazyFeeds?: boolean; readonly activeSpaceKey?: string | null }
+    ) => DeskSnapshot;
     readonly findPaneOwner: (paneId: string) => Space | undefined;
     readonly triggerRefresh: () => void;
     readonly heartbeatIntervalMs?: number;
@@ -96,17 +107,22 @@ export function attachDeskWebSockets(
   );
   const heartbeatIntervalMs = ctx.heartbeatIntervalMs ?? DEFAULT_WS_HEARTBEAT_MS;
 
-  const pushClients = new Map<
-    WebSocket,
-    {
-      readonly deviceId: string | null;
-      readonly authMethod: string | undefined;
-      readonly liveCheck: () => boolean;
-      readonly explicitUnlockCheck: (() => boolean) | null;
-      alive: boolean;
-      backpressureDrops: number;
-    }
-  >();
+  interface PushClientMeta {
+    readonly deviceId: string | null;
+    readonly authMethod: string | undefined;
+    readonly liveCheck: () => boolean;
+    readonly explicitUnlockCheck: (() => boolean) | null;
+    readonly caps: DeskClientCapabilities;
+    activeSpaceKey: string | null;
+    seq: number;
+    lastSentSnapshot: DeskSnapshot | null;
+    lastUnlocked: boolean;
+    forceFullNext: boolean;
+    alive: boolean;
+    backpressureDrops: number;
+  }
+
+  const pushClients = new Map<WebSocket, PushClientMeta>();
   const terminalClients = new Map<
     WebSocket,
     {
@@ -304,6 +320,79 @@ export function attachDeskWebSockets(
     }
   };
 
+  const sendFullSnapshotToClient = (
+    ws: WebSocket,
+    meta: PushClientMeta,
+    rawSnap: DeskSnapshot,
+    unlocked: boolean
+  ): void => {
+    const clientSnap = ctx.clientSnapshot(rawSnap, unlocked, {
+      lazyFeeds: meta.caps.lazyFeeds,
+      activeSpaceKey: meta.activeSpaceKey,
+    });
+    if (meta.caps.snapshotDelta) {
+      meta.seq += 1;
+      meta.forceFullNext = false;
+      meta.lastUnlocked = unlocked;
+      meta.lastSentSnapshot = clientSnap;
+      const buf = Buffer.from(
+        JSON.stringify({ type: "snapshot", seq: meta.seq, snapshot: clientSnap }),
+        "utf8"
+      );
+      ws.send(buf, { binary: false });
+      return;
+    }
+    meta.lastUnlocked = unlocked;
+    const buf = Buffer.from(JSON.stringify({ type: "snapshot", snapshot: clientSnap }), "utf8");
+    ws.send(buf, { binary: false });
+  };
+
+  const sendUpdateToCapableClient = (
+    ws: WebSocket,
+    meta: PushClientMeta,
+    rawSnap: DeskSnapshot,
+    unlocked: boolean
+  ): void => {
+    if (!meta.caps.snapshotDelta) {
+      sendFullSnapshotToClient(ws, meta, rawSnap, unlocked);
+      return;
+    }
+    const lockFlipped = meta.lastUnlocked !== unlocked;
+    if (meta.forceFullNext || lockFlipped || !meta.lastSentSnapshot) {
+      sendFullSnapshotToClient(ws, meta, rawSnap, unlocked);
+      return;
+    }
+    const nextClientSnap = ctx.clientSnapshot(rawSnap, unlocked, {
+      lazyFeeds: meta.caps.lazyFeeds,
+      activeSpaceKey: meta.activeSpaceKey,
+    });
+    const nextSeq = meta.seq + 1;
+    const diff = computeSnapshotDelta(meta.lastSentSnapshot, nextClientSnap, {
+      baseSeq: meta.seq,
+      seq: nextSeq,
+      suppressLocalSpaceUpdates: portKind === "remote" && !unlocked,
+    });
+    if (!diff.hasChanges) {
+      return;
+    }
+    const deltaJson = JSON.stringify(diff.delta);
+    const fullJson = JSON.stringify({
+      type: "snapshot",
+      seq: nextSeq,
+      snapshot: diff.effectiveNext,
+    });
+    const deltaBytes = Buffer.byteLength(deltaJson, "utf8");
+    const fullBytes = Buffer.byteLength(fullJson, "utf8");
+    meta.seq = nextSeq;
+    meta.lastSentSnapshot = diff.effectiveNext;
+    meta.lastUnlocked = unlocked;
+    if (deltaBytes >= fullBytes * SNAPSHOT_DELTA_FALLBACK_RATIO) {
+      ws.send(Buffer.from(fullJson, "utf8"), { binary: false });
+    } else {
+      ws.send(Buffer.from(deltaJson, "utf8"), { binary: false });
+    }
+  };
+
   const broadcastSnapshot = (snap: DeskSnapshot) => {
     if (ctx.isStopping() || pushClients.size === 0) return;
     let defaultPayloadBuf: Buffer | null = null;
@@ -340,6 +429,9 @@ export function attachDeskWebSockets(
       }
       if (buffered > maxPushBufferedBytes) {
         meta.backpressureDrops += 1;
+        if (meta.caps.snapshotDelta) {
+          meta.forceFullNext = true;
+        }
         if (meta.backpressureDrops >= maxPushConsecutiveDrops) {
           terminatePushClient(
             ws,
@@ -350,13 +442,17 @@ export function attachDeskWebSockets(
       }
       meta.backpressureDrops = 0;
       try {
-        if (isPushClientUnlocked(meta)) {
+        const unlocked = isPushClientUnlocked(meta);
+        if (meta.caps.snapshotDelta || meta.caps.lazyFeeds) {
+          sendUpdateToCapableClient(ws, meta, snap, unlocked);
+        } else if (unlocked) {
           if (!unlockedPayloadBuf) {
             unlockedPayloadBuf = Buffer.from(
               JSON.stringify({ type: "snapshot", snapshot: ctx.clientSnapshot(snap, true) }),
               "utf8"
             );
           }
+          meta.lastUnlocked = true;
           ws.send(unlockedPayloadBuf, { binary: false });
         } else {
           if (!defaultPayloadBuf) {
@@ -365,6 +461,7 @@ export function attachDeskWebSockets(
               "utf8"
             );
           }
+          meta.lastUnlocked = false;
           ws.send(defaultPayloadBuf, { binary: false });
         }
       } catch {
@@ -404,14 +501,24 @@ export function attachDeskWebSockets(
         return;
       }
 
+      const wsQuery = new URL(req.url ?? urlPath, "http://127.0.0.1").searchParams;
+      const clientCaps = parseDeskCapabilities(hdrs, wsQuery);
+      const initialActiveSpaceKey = parseActiveSpaceParam(wsQuery);
+
       pushWss.handleUpgrade(req, socket, head, (ws) => {
         const sock = socket as Duplex & { setKeepAlive?: (enable?: boolean, initialDelay?: number) => void };
         sock.setKeepAlive?.(true, 30_000);
-        const meta = {
+        const meta: PushClientMeta = {
           deviceId,
           authMethod,
           liveCheck,
           explicitUnlockCheck,
+          caps: clientCaps,
+          activeSpaceKey: initialActiveSpaceKey,
+          seq: 0,
+          lastSentSnapshot: null,
+          lastUnlocked: false,
+          forceFullNext: false,
           alive: true,
           backpressureDrops: 0,
         };
@@ -421,14 +528,7 @@ export function attachDeskWebSockets(
         });
         try {
           const initialUnlocked = isPushClientUnlocked(meta);
-          const initialBuf = Buffer.from(
-            JSON.stringify({
-              type: "snapshot",
-              snapshot: ctx.clientSnapshot(ctx.getSnapshot(), initialUnlocked),
-            }),
-            "utf8"
-          );
-          ws.send(initialBuf, { binary: false });
+          sendFullSnapshotToClient(ws, meta, ctx.getSnapshot(), initialUnlocked);
         } catch {
           // ignore
         }
@@ -462,11 +562,28 @@ export function attachDeskWebSockets(
             return;
           }
           try {
-            const msg = JSON.parse(raw.toString()) as { type?: string };
+            const msg = JSON.parse(raw.toString()) as { type?: string; spaceKey?: unknown };
             if (msg.type === "ping") {
               ws.send(JSON.stringify({ type: "pong", at: Date.now() }));
             } else if (msg.type === "refresh") {
+              if (meta.caps.snapshotDelta) {
+                meta.forceFullNext = true;
+              }
               ctx.triggerRefresh();
+            } else if (msg.type === "resync") {
+              const unlocked = isPushClientUnlocked(meta);
+              sendFullSnapshotToClient(ws, meta, ctx.getSnapshot(), unlocked);
+            } else if (msg.type === "select_space") {
+              if (typeof msg.spaceKey === "string") {
+                const cleanKey = msg.spaceKey.trim();
+                if (cleanKey.length > 0 && cleanKey.length <= 256) {
+                  meta.activeSpaceKey = cleanKey;
+                  if (meta.caps.lazyFeeds) {
+                    const unlocked = isPushClientUnlocked(meta);
+                    sendUpdateToCapableClient(ws, meta, ctx.getSnapshot(), unlocked);
+                  }
+                }
+              }
             }
           } catch {
             // ignore
