@@ -38,6 +38,7 @@ import { registerAdminPageRoutes } from "./http/adminPage.js";
 import { registerAthenaRoutes } from "./http/athenaRoutes.js";
 import { registerAuditRoutes } from "./http/auditRoutes.js";
 import { registerAuthHandshakeRoutes } from "./http/authHandshakeRoutes.js";
+import { createCompressionMiddleware } from "./http/compressionMiddleware.js";
 import { registerDeviceAuthRoutes } from "./http/deviceAuthRoutes.js";
 import { registerFilePreviewRoutes } from "./http/filePreviewRoutes.js";
 import { registerLinearRoutes } from "./http/linearRoutes.js";
@@ -149,6 +150,8 @@ export function createDeskServer(
     wsMaxPushClients?: number;
     wsMaxPushBufferedBytes?: number;
     wsMaxPushConsecutiveDrops?: number;
+    wsVolatileTelemetryThrottleMs?: number;
+    wsClock?: () => number;
     memoryMonitorIntervalMs?: number;
     maxConcurrentMediaStreams?: number;
   } = {}
@@ -412,6 +415,9 @@ export function createDeskServer(
   };
 
   const app = new Hono();
+
+  // RFC 9110 HTTP gzip/deflate compression across API and HTML routes
+  app.use("*", createCompressionMiddleware());
 
   // Security guard middleware on all /api/* routes
   app.use("/api/*", async (c, next) => {
@@ -801,6 +807,8 @@ export function createDeskServer(
     maxPushClients: opts.wsMaxPushClients,
     maxPushBufferedBytes: opts.wsMaxPushBufferedBytes,
     maxPushConsecutiveDrops: opts.wsMaxPushConsecutiveDrops,
+    volatileTelemetryThrottleMs: opts.wsVolatileTelemetryThrottleMs,
+    clock: opts.wsClock,
   });
 
   const pollTimer = pollMs > 0 ? setInterval(() => triggerRefresh(), pollMs) : null;
