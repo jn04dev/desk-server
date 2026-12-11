@@ -86,7 +86,8 @@ interface RecordedWsFrame {
 
 async function connectSnapshotWs(
   url: string,
-  headers: Record<string, string>
+  headers: Record<string, string>,
+  opts: { perMessageDeflate?: boolean } = {}
 ): Promise<{
   readonly ws: WebSocket;
   readonly frames: RecordedWsFrame[];
@@ -94,7 +95,7 @@ async function connectSnapshotWs(
   readonly waitForCount: (minCount: number, timeoutMs?: number) => Promise<boolean>;
 }> {
   const frames: RecordedWsFrame[] = [];
-  const ws = new WebSocket(url, { headers });
+  const ws = new WebSocket(url, { headers, perMessageDeflate: opts.perMessageDeflate ?? true });
   cleanupTasks.push(() => {
     try {
       ws.terminate();
@@ -1309,7 +1310,11 @@ describe("NBR PR2: snapshot semantic hash & broadcast deduplication", () => {
     const base = `http://127.0.0.1:${port}`;
 
     const healthyClient = await connectSnapshotWs(`ws://127.0.0.1:${port}/api/ws`, { Origin: base });
-    const slowClient = await connectSnapshotWs(`ws://127.0.0.1:${port}/api/ws`, { Origin: base });
+    const slowClient = await connectSnapshotWs(
+      `ws://127.0.0.1:${port}/api/ws`,
+      { Origin: base },
+      { perMessageDeflate: false }
+    );
     expect(srv.getWsClientCount()).toBe(2);
 
     const slowSocket = (slowClient.ws as unknown as { _socket?: net.Socket })._socket;
