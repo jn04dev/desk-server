@@ -30,7 +30,7 @@ import {
   scrubLinearError,
   scrubLinearName,
 } from "./adapters/linearRoadmapParser.js";
-import { isLocalRecord, summarizePlainEnglish } from "./privacy.js";
+import { hideCredentials, isLocalRecord, summarizePlainEnglish } from "./privacy.js";
 
 export const REMOTE_REDACTED_PRIVATE_SPACE_LABEL = "Private Space";
 
@@ -540,7 +540,10 @@ export function redactSnapshotForRemote(
 
 export function redactTerminalForRemote(res: TerminalReadResponse, spaceIsLocal: boolean): TerminalReadResponse {
   if (!res.ok) return res;
-  if (!spaceIsLocal) return res;
+  if (!spaceIsLocal) {
+    const scrubbed = hideCredentials(res.lines);
+    return scrubbed === res.lines ? res : { ...res, lines: scrubbed };
+  }
   return {
     ok: true,
     paneId: res.paneId,

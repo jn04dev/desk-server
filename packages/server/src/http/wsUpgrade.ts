@@ -23,6 +23,12 @@ import {
 import type { VoiceServiceApi } from "../voice/hub.js";
 import { extractVoiceClientMeta } from "../voice/voiceDiagnostics.js";
 import type { LocalUnlockController } from "./deviceAuthRoutes.js";
+import {
+  buildTerminalWsPayload,
+  hasTerminalDiffCapability,
+  normalizeTerminalOutput,
+  splitTerminalLines,
+} from "./terminalLineDiff.js";
 import { checkRemoteTerminalInputPolicy, PANE_ID_RE } from "./terminalRoutes.js";
 
 const MAX_PUSH_WS = 32;
@@ -544,6 +550,7 @@ export function attachDeskWebSockets(
       const source: TerminalSource = qs.get("source") === "recent" ? "recent" : "visible";
       const rawWsLines = Number(qs.get("lines") ?? 80);
       const lines = Number.isFinite(rawWsLines) ? rawWsLines : 80;
+      const supportsLineDiff = hasTerminalDiffCapability(qs, hdrs);
       const deviceId = checked.right.deviceId;
       const liveCheck = makeLiveCheck(hdrs, deviceId);
 
@@ -553,6 +560,9 @@ export function attachDeskWebSockets(
         let closed = false;
         let inFlight = false;
         let lastSent: string | null = null;
+        let lastSentLines: string[] | null = null;
+        let currentSeq = 0;
+        let pendingForceFull = false;
         let backpressureDrops = 0;
         let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -612,7 +622,13 @@ export function attachDeskWebSockets(
         };
 
         const pushFrame = async (force = false) => {
-          if (closed || inFlight || ws.readyState !== WebSocket.OPEN) return;
+          if (closed || ws.readyState !== WebSocket.OPEN) return;
+          if (inFlight) {
+            if (force) pendingForceFull = true;
+            return;
+          }
+          const mustSendFull = force || pendingForceFull;
+          pendingForceFull = false;
           if (ctx.isStopping()) {
             closeClient(1001, "Desk Server stopping");
             return;
@@ -639,17 +655,66 @@ export function attachDeskWebSockets(
             }
             const curOwner = ctx.findPaneOwner(paneId);
             const stillUnlocked = Boolean(termUnlockCheck && termUnlockCheck());
+            const spaceIsPrivate = isSpacePrivateForRemote(curOwner);
             const res =
-              portKind === "remote" && !stillUnlocked
-                ? { ...redactTerminalForRemote(rawRes, isSpacePrivateForRemote(curOwner)), format, source }
+              portKind === "remote"
+                ? { ...redactTerminalForRemote(rawRes, spaceIsPrivate && !stillUnlocked), format, source }
                 : rawRes;
             if (!res.ok) {
-              if (force) {
+              if (mustSendFull) {
                 ws.send(JSON.stringify({ type: "error", message: res.error ?? "terminal read failed" }));
               }
               return;
             }
-            if (force || res.lines !== lastSent) {
+            if (!supportsLineDiff) {
+              if (mustSendFull || res.lines !== lastSent) {
+                const buffered = ws.bufferedAmount;
+                if (buffered > maxTerminalBufferedBytes * 4) {
+                  terminateClient(`severe backpressure (${buffered} bytes buffered)`);
+                  return;
+                }
+                if (buffered > maxTerminalBufferedBytes) {
+                  backpressureDrops += 1;
+                  if (mustSendFull) pendingForceFull = true;
+                  if (backpressureDrops >= maxTerminalConsecutiveDrops) {
+                    terminateClient(`sustained backpressure (${buffered} bytes buffered across ${backpressureDrops} frames)`);
+                  }
+                  return;
+                }
+                backpressureDrops = 0;
+                lastSent = res.lines;
+                const frameBuf = Buffer.from(
+                  JSON.stringify({
+                    type: "terminal",
+                    paneId,
+                    format,
+                    source,
+                    lines: res.lines,
+                    at: Date.now(),
+                  }),
+                  "utf8"
+                );
+                ws.send(frameBuf, { binary: false });
+              }
+            } else {
+              const normalized = normalizeTerminalOutput(res.lines, format);
+              const nextLines = splitTerminalLines(normalized);
+              const nextSeq = currentSeq + 1;
+              const built = buildTerminalWsPayload({
+                paneId,
+                format,
+                source,
+                capturedAt: Date.now(),
+                prevLines: mustSendFull ? null : lastSentLines,
+                nextLines,
+                nextText: normalized,
+                baseSeq: currentSeq,
+                seq: nextSeq,
+                forceFull: mustSendFull,
+              });
+              if (built.kind === "unchanged") {
+                return;
+              }
               const buffered = ws.bufferedAmount;
               if (buffered > maxTerminalBufferedBytes * 4) {
                 terminateClient(`severe backpressure (${buffered} bytes buffered)`);
@@ -657,30 +722,25 @@ export function attachDeskWebSockets(
               }
               if (buffered > maxTerminalBufferedBytes) {
                 backpressureDrops += 1;
+                if (mustSendFull) pendingForceFull = true;
                 if (backpressureDrops >= maxTerminalConsecutiveDrops) {
                   terminateClient(`sustained backpressure (${buffered} bytes buffered across ${backpressureDrops} frames)`);
                 }
                 return;
               }
               backpressureDrops = 0;
-              lastSent = res.lines;
-              const frameBuf = Buffer.from(
-                JSON.stringify({
-                  type: "terminal",
-                  paneId,
-                  format,
-                  source,
-                  lines: res.lines,
-                  at: Date.now(),
-                }),
-                "utf8"
-              );
-              ws.send(frameBuf, { binary: false });
+              currentSeq = nextSeq;
+              lastSentLines = nextLines;
+              lastSent = normalized;
+              ws.send(Buffer.from(built.json, "utf8"), { binary: false });
             }
           } catch {
             // ignore transient poll errors
           } finally {
             inFlight = false;
+            if (pendingForceFull && !closed && ws.readyState === WebSocket.OPEN) {
+              void pushFrame(true);
+            }
           }
         };
 
@@ -713,7 +773,7 @@ export function attachDeskWebSockets(
             ws.send(JSON.stringify({ type: "pong", at: Date.now() }));
             return;
           }
-          if (msg.type === "refresh") {
+          if (msg.type === "refresh" || msg.type === "resync") {
             void pushFrame(true);
             return;
           }
@@ -754,7 +814,7 @@ export function attachDeskWebSockets(
                 ws.send(JSON.stringify({ type: "input_result", ok: res.ok, paneId, error: res.error }));
                 if (res.ok) {
                   ctx.triggerRefresh();
-                  void pushFrame(true);
+                  void pushFrame(!supportsLineDiff);
                 }
               })
               .catch(() => {

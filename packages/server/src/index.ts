@@ -84,6 +84,7 @@ export * from "./http/adminPage.js";
 export * from "./http/athenaRoutes.js";
 export * from "./http/linearRoutes.js";
 export * from "./http/qr.js";
+export * from "./http/terminalLineDiff.js";
 export * from "./http/voiceSpeakerGateRoutes.js";
 export * from "./voice/engines.js";
 export * from "./voice/micGate.js";

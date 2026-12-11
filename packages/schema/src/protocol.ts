@@ -16,6 +16,8 @@ import {
 } from "./models.js";
 
 export const VOICE_SUBPROTOCOL = "desk-voice-v1" as const;
+export const TERMINAL_DIFF_CAPABILITY = "terminal-diff-v1" as const;
+export const DESK_CAPABILITIES_HEADER = "x-desk-capabilities" as const;
 export const TICKET_PREFIX = "desk-ticket-" as const;
 export const AUDIO_MAGIC = 0x01;
 export const MIN_SAMPLE_RATE = 8000;
@@ -214,6 +216,25 @@ export const TerminalInputResponse = Schema.Struct({
 });
 export type TerminalInputResponse = typeof TerminalInputResponse.Type;
 
+export const TerminalLineDiffPatch = Schema.Struct({
+  index: Schema.Number.pipe(Schema.int(), Schema.nonNegative()),
+  text: Schema.String,
+});
+export type TerminalLineDiffPatch = typeof TerminalLineDiffPatch.Type;
+
+export const WsTerminalDiffMessage = Schema.Struct({
+  type: Schema.Literal("frame_diff"),
+  paneId: Schema.String,
+  baseSeq: Schema.Number.pipe(Schema.int(), Schema.nonNegative()),
+  seq: Schema.Number.pipe(Schema.int(), Schema.nonNegative()),
+  format: TerminalFormat,
+  source: TerminalSource,
+  lineCount: Schema.Number.pipe(Schema.int(), Schema.nonNegative()),
+  changedLines: Schema.Array(TerminalLineDiffPatch),
+  capturedAt: Schema.Number,
+});
+export type WsTerminalDiffMessage = typeof WsTerminalDiffMessage.Type;
+
 export const TerminalWsServerMessage = Schema.Union(
   Schema.Struct({
     type: Schema.Literal("terminal"),
@@ -222,7 +243,9 @@ export const TerminalWsServerMessage = Schema.Union(
     source: TerminalSource,
     lines: Schema.String,
     at: Schema.Number,
+    seq: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.nonNegative())),
   }),
+  WsTerminalDiffMessage,
   Schema.Struct({
     type: Schema.Literal("input_result"),
     ok: Schema.Boolean,
