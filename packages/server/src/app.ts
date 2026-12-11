@@ -155,6 +155,8 @@ export function createDeskServer(
     wsMaxPushClients?: number;
     wsMaxPushBufferedBytes?: number;
     wsMaxPushConsecutiveDrops?: number;
+    wsMaxTerminalBufferedBytes?: number;
+    wsMaxTerminalConsecutiveDrops?: number;
     wsVolatileTelemetryThrottleMs?: number;
     wsClock?: () => number;
     memoryMonitorIntervalMs?: number;
@@ -829,6 +831,8 @@ export function createDeskServer(
     maxPushClients: opts.wsMaxPushClients,
     maxPushBufferedBytes: opts.wsMaxPushBufferedBytes,
     maxPushConsecutiveDrops: opts.wsMaxPushConsecutiveDrops,
+    maxTerminalBufferedBytes: opts.wsMaxTerminalBufferedBytes,
+    maxTerminalConsecutiveDrops: opts.wsMaxTerminalConsecutiveDrops,
     volatileTelemetryThrottleMs: opts.wsVolatileTelemetryThrottleMs,
     clock: opts.wsClock,
   });

@@ -95,6 +95,7 @@ export {
 export * from "./http/linearRoutes.js";
 export * from "./http/qr.js";
 export * from "./http/snapshotBroadcastDiff.js";
+export * from "./http/terminalLineDiff.js";
 export * from "./http/voiceSpeakerGateRoutes.js";
 export { TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS } from "./http/wsUpgrade.js";
 export * from "./voice/engines.js";
