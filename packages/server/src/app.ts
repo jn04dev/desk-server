@@ -593,6 +593,9 @@ export function createDeskServer(
     const artIsLocal =
       !artOwner || artOwner.space.local || artOwner.space.panes.some((p) => p.local) || artOwner.artifact.local;
     const localUnlocked = localUnlock.isRequestLocalUnlocked(c);
+    if (portKind === "remote" && artIsLocal) {
+      c.header("Cache-Control", "no-store");
+    }
     if (portKind === "remote" && artIsLocal && !localUnlocked) {
       return c.json(
         {
@@ -607,10 +610,14 @@ export function createDeskServer(
       );
     }
     const rawRes = await Effect.runPromise(deps.herdr.readArtifactContent(id));
+    if (portKind === "remote" && rawRes.local === true) {
+      c.header("Cache-Control", "no-store");
+    }
     let effectiveRes = rawRes;
     if (portKind === "remote" && !localUnlocked) {
       const checked = redactArtifactForRemote(rawRes, artIsLocal);
       if (checked.blocked) {
+        c.header("Cache-Control", "no-store");
         return c.json(checked.response, 403);
       }
       effectiveRes = checked.response;

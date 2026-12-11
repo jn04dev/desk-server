@@ -22,14 +22,6 @@ const UNCONFIGURED_SNAPSHOT: LinearRoadmapSnapshot = {
   error: "Linear roadmap service is not configured.",
 };
 
-interface CachedRoadmapSerialization {
-  readonly snapRef: LinearRoadmapSnapshot;
-  readonly updatedAt: number;
-  readonly mutationEpoch: number;
-  readonly json: string;
-  readonly etag: string;
-}
-
 export function registerLinearRoutes(
   app: Hono,
   ctx: {
@@ -43,58 +35,33 @@ export function registerLinearRoutes(
   const formatResponse = (snap: LinearRoadmapSnapshot): LinearRoadmapSnapshot =>
     portKind === "remote" ? sanitizeLinearRoadmapForRemote(snap) : snap;
 
-  let cachedRoadmap: CachedRoadmapSerialization | null = null;
-  let mutationEpoch = 0;
-
-  const invalidateCache = () => {
-    mutationEpoch += 1;
-    cachedRoadmap = null;
-  };
-
-  const serializeRoadmap = (snap: LinearRoadmapSnapshot): CachedRoadmapSerialization => {
-    if (
-      cachedRoadmap &&
-      cachedRoadmap.snapRef === snap &&
-      cachedRoadmap.updatedAt === snap.updatedAt &&
-      cachedRoadmap.mutationEpoch === mutationEpoch
-    ) {
-      return cachedRoadmap;
-    }
-    const formatted = formatResponse(snap);
-    const json = JSON.stringify(formatted);
-    const etag = computeEntityTag(json);
-    const entry: CachedRoadmapSerialization = {
-      snapRef: snap,
-      updatedAt: snap.updatedAt,
-      mutationEpoch,
-      json,
-      etag,
-    };
-    cachedRoadmap = entry;
-    return entry;
+  // Serialize directly from the shared adapter snapshot on every read so local (8765) and
+  // remote (8766) listeners can never diverge or serve stale 304s after cross-listener mutations.
+  const serializeRoadmap = (snap: LinearRoadmapSnapshot): { readonly json: string; readonly etag: string } => {
+    const json = JSON.stringify(formatResponse(snap));
+    return { json, etag: computeEntityTag(json) };
   };
 
   app.get("/api/linear/roadmap", async (c) => {
-    c.header("Cache-Control", "private, no-cache");
+    c.header("Cache-Control", "no-store");
     c.header("Vary", "Accept-Encoding");
     const snap = linearRoadmap ? await linearRoadmap.ensureLoaded() : UNCONFIGURED_SNAPSHOT;
-    const entry = serializeRoadmap(snap);
-    c.header("ETag", entry.etag);
-    if (ifNoneMatchMatches(c.req.header("if-none-match"), entry.etag)) {
+    const { json, etag } = serializeRoadmap(snap);
+    c.header("ETag", etag);
+    if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
       return c.body(null, 304);
     }
     c.header("Content-Type", "application/json; charset=UTF-8");
-    return c.body(entry.json, 200);
+    return c.body(json, 200);
   });
 
   app.post("/api/linear/refresh", async (c) => {
     c.header("Cache-Control", "no-store");
-    invalidateCache();
     const snap = linearRoadmap ? await linearRoadmap.refreshNow() : UNCONFIGURED_SNAPSHOT;
-    const entry = serializeRoadmap(snap);
-    c.header("ETag", entry.etag);
+    const { json, etag } = serializeRoadmap(snap);
+    c.header("ETag", etag);
     c.header("Content-Type", "application/json; charset=UTF-8");
-    return c.body(entry.json, 200);
+    return c.body(json, 200);
   });
 
   app.post("/api/linear/issues/:id/stage", async (c) => {
@@ -144,8 +111,6 @@ export function registerLinearRoutes(
     if (!result.ok) {
       return c.json({ ok: false, error: result.error }, result.status);
     }
-
-    invalidateCache();
 
     return c.json(
       {

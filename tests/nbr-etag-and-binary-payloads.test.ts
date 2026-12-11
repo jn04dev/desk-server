@@ -458,10 +458,10 @@ describe("PR 7A: Linear Roadmap ETag / 304 Not Modified", () => {
   it("returns ETag, serves 304 on strong & weak If-None-Match (>99% reduction), and invalidates on stage/refresh", async () => {
     const { port, base } = await bootFullTestServer({ portKind: "local" });
 
-    // 1. Initial GET returns 200 OK with ETag and Cache-Control: private, no-cache
+    // 1. Initial GET returns 200 OK with ETag and Cache-Control: no-store
     const first = await rawHttpRequest(port, "GET", "/api/linear/roadmap");
     expect(first.status).toBe(200);
-    expect(first.headers["cache-control"]).toBe("private, no-cache");
+    expect(first.headers["cache-control"]).toBe("no-store");
     const etag1 = String(first.headers["etag"] ?? "");
     expect(etag1).toMatch(/^"[0-9a-f]{32}"$/);
     const fullBodyBytes = first.body.byteLength;
@@ -473,7 +473,7 @@ describe("PR 7A: Linear Roadmap ETag / 304 Not Modified", () => {
     });
     expect(hitStrong.status).toBe(304);
     expect(hitStrong.headers["etag"]).toBe(etag1);
-    expect(hitStrong.headers["cache-control"]).toBe("private, no-cache");
+    expect(hitStrong.headers["cache-control"]).toBe("no-store");
     expect(hitStrong.body.byteLength).toBe(0);
     const savedFraction = 1 - hitStrong.wireHeaderEstimateBytes / (fullBodyBytes + first.wireHeaderEstimateBytes);
     expect(savedFraction).toBeGreaterThan(0.99);
@@ -562,10 +562,183 @@ describe("PR 7A: Linear Roadmap ETag / 304 Not Modified", () => {
     expect(r2.status).toBe(304);
     expect(r2.body.byteLength).toBe(0);
   });
+
+  it("never serves stale 304 across local (8765) and remote (8766) listeners sharing one Linear adapter", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-nbr-pr7-dual-"));
+    cleanupHandles.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const fixture = buildDemoFixture();
+    const store = createSqliteEventStore(":memory:");
+    const localPort = await listenPort0();
+    const remotePort = await listenPort0();
+    const cfg = await Effect.runPromise(
+      loadConfig({
+        port: localPort,
+        stateDir: tmpDir,
+        tailnet: {
+          enabled: true,
+          port: remotePort,
+          host: "desk.example.ts.net",
+          https: true,
+          logins: ["alice@example.com"],
+          deviceDays: 30,
+        },
+      })
+    );
+    const herdr = makeHerdrAdapter({
+      deskV1StateDir: "/tmp/desk-v2-unused",
+      seatsDir: cfg.seatsDir,
+      scratchDir: cfg.scratchDir,
+      userName: "Alice",
+      store,
+      fixture,
+    });
+    const askJake = makeAskJakeAdapter({
+      deskV1StateDir: "/tmp/desk-v2-unused",
+      store,
+      fixtureDecisions: [],
+    });
+    const rollover = makeRolloverAdapter({ seatsDir: cfg.seatsDir, store, fixtureMode: true });
+    const speakerGate = createSpeakerGateController({
+      stateDir: tmpDir,
+      embeddingProvider: makeFakeSpeakerProvider(),
+    });
+    let roadmapNow = 1_796_000_000_000;
+    const sharedRoadmap = makeLinearRoadmapAdapter({
+      fixture: makeLargeRoadmapFixture(2, 5),
+      now: () => {
+        roadmapNow += 1000;
+        return roadmapNow;
+      },
+    });
+    const sharedWrite = makeLinearWriteAdapter({
+      fixtureMode: true,
+      getSnapshot: () => sharedRoadmap.getSnapshot(),
+      patchIssue: (issueId, patch) => Boolean(sharedRoadmap.patchIssue?.(issueId, patch)),
+    });
+
+    let localRef: DeskServerHandle | null = null;
+    const voice = makeVoiceService({
+      cfg: cfg.voice,
+      userName: "Alice",
+      stateDir: tmpDir,
+      getSnapshot: () => localRef!.getSnapshot(),
+      herdr,
+      askJake,
+      store,
+      stderrLog: () => {},
+      speakerGate,
+    });
+    const guard = makeSecurityGuard({ localPort, devOrigins: [], tailnet: cfg.tailnet });
+    const sharedDeps = {
+      cfg,
+      guard,
+      store,
+      herdr,
+      askJake,
+      rollover,
+      voice,
+      speakerGate,
+      linearRoadmap: sharedRoadmap,
+      linearWrite: sharedWrite,
+    };
+
+    const localSrv = createDeskServer(sharedDeps, { portKind: "local", pollMs: 0 });
+    localRef = localSrv;
+    const remoteSrv = createDeskServer(sharedDeps, { portKind: "remote", pollMs: 0 });
+    await localSrv.refreshSnapshot();
+    remoteSrv.pushExternalSnapshot(localSrv.getSnapshot());
+
+    await new Promise<void>((resolve, reject) => {
+      localSrv.server.once("error", reject);
+      localSrv.server.listen(localPort, "127.0.0.1", () => resolve());
+    });
+    await new Promise<void>((resolve, reject) => {
+      remoteSrv.server.once("error", reject);
+      remoteSrv.server.listen(remotePort, "127.0.0.1", () => resolve());
+    });
+    cleanupHandles.push(async () => {
+      await remoteSrv.close();
+      await localSrv.close();
+      await speakerGate.close();
+      store.close();
+    });
+
+    const rawKey = "desk_nbr_dual_listener_token_1234567890";
+    store.upsertDevice("dev-dual-1", "iPhone", rawKey, Date.now() + 86_400_000);
+    const remoteAuth = {
+      "Tailscale-User-Login": "alice@example.com",
+      Authorization: `Bearer ${rawKey}`,
+    };
+
+    // 1. Fetch initial ETag on local listener (A)
+    const localGet1 = await rawHttpRequest(localPort, "GET", "/api/linear/roadmap");
+    expect(localGet1.status).toBe(200);
+    const localETag1 = String(localGet1.headers["etag"] ?? "");
+    expect(localETag1).toMatch(/^"[0-9a-f]{32}"$/);
+
+    const localHit304 = await rawHttpRequest(localPort, "GET", "/api/linear/roadmap", {
+      "If-None-Match": localETag1,
+    });
+    expect(localHit304.status).toBe(304);
+
+    // 2. Stage issue via remote listener (B) — simulates iPhone staging while Mac holds localETag1
+    const remoteStage = await rawHttpRequest(
+      remotePort,
+      "POST",
+      "/api/linear/issues/iss-bulk-100/stage",
+      {
+        ...remoteAuth,
+        "Content-Type": "application/json",
+      },
+      JSON.stringify({ action: "overnight_goal" })
+    );
+    expect(remoteStage.status).toBe(200);
+
+    // 3. Local listener (A) with old ETag MUST return 200 OK + fresh ETag + updated stage (never stale 304!)
+    const localGet2 = await rawHttpRequest(localPort, "GET", "/api/linear/roadmap", {
+      "If-None-Match": localETag1,
+    });
+    expect(localGet2.status).toBe(200);
+    const localETag2 = String(localGet2.headers["etag"] ?? "");
+    expect(localETag2).toMatch(/^"[0-9a-f]{32}"$/);
+    expect(localETag2).not.toBe(localETag1);
+    const localSnap2 = JSON.parse(localGet2.body.toString("utf8")) as LinearRoadmapSnapshot;
+    const stagedIssue = localSnap2.projects.flatMap((p) => p.issues).find((i) => i.id === "iss-bulk-100");
+    expect(stagedIssue?.labels).toContain("Overnight Goal");
+
+    // 4. Reverse direction: fetch ETag on remote listener (B), stage on local listener (A), verify B returns 200 + new ETag
+    const remoteGet1 = await rawHttpRequest(remotePort, "GET", "/api/linear/roadmap", remoteAuth);
+    expect(remoteGet1.status).toBe(200);
+    const remoteETag1 = String(remoteGet1.headers["etag"] ?? "");
+
+    const localStage = await rawHttpRequest(
+      localPort,
+      "POST",
+      "/api/linear/issues/iss-bulk-100/stage",
+      {
+        Origin: `http://127.0.0.1:${localPort}`,
+        "Content-Type": "application/json",
+      },
+      JSON.stringify({ action: "stretch_goal" })
+    );
+    expect(localStage.status).toBe(200);
+
+    const remoteGet2 = await rawHttpRequest(remotePort, "GET", "/api/linear/roadmap", {
+      ...remoteAuth,
+      "If-None-Match": remoteETag1,
+    });
+    expect(remoteGet2.status).toBe(200);
+    const remoteETag2 = String(remoteGet2.headers["etag"] ?? "");
+    expect(remoteETag2).not.toBe(remoteETag1);
+    const remoteSnap2 = JSON.parse(remoteGet2.body.toString("utf8")) as LinearRoadmapSnapshot;
+    const reStaged = remoteSnap2.projects.flatMap((p) => p.issues).find((i) => i.id === "iss-bulk-100");
+    expect(reStaged?.labels).toContain("Stretch Goal");
+  });
 });
 
 describe("PR 7B: Binary Voice Enrollment PCM16 Upload", () => {
-  it("accepts raw application/octet-stream & audio/L16 PCM16 (~25% smaller uplink) while preserving legacy JSON and strict validation", async () => {
+  it("accepts raw application/octet-stream PCM16 (~25% smaller uplink) while preserving legacy JSON and strict validation", async () => {
     const { port, base } = await bootFullTestServer({ portKind: "local" });
     const pcm16 = makeVoicedPcm16(3.0); // 96,000 raw bytes
     const legacyJsonPayload = JSON.stringify({
@@ -606,23 +779,23 @@ describe("PR 7B: Binary Voice Enrollment PCM16 Upload", () => {
     expect(binJson.clipCount).toBe(1);
     expect(binJson.voicedSeconds).toBeGreaterThanOrEqual(2.5);
 
-    // 2. audio/L16 with default sampleRate (omitted header) and query ?condition=airpods succeeds
-    const l16Res = await rawHttpRequest(
+    // 2. application/octet-stream with default sampleRate (omitted header) and query ?condition=airpods succeeds
+    const defaultRateRes = await rawHttpRequest(
       port,
       "POST",
       "/api/voice/enroll?condition=airpods",
       {
         Origin: base,
-        "Content-Type": "audio/L16; rate=16000; channels=1",
+        "Content-Type": "application/octet-stream",
       },
       pcm16
     );
-    expect(l16Res.status).toBe(200);
-    const l16Json = JSON.parse(l16Res.body.toString("utf8")) as { ok: boolean; condition: string };
-    expect(l16Json.ok).toBe(true);
-    expect(l16Json.condition).toBe("airpods");
+    expect(defaultRateRes.status).toBe(200);
+    const defaultRateJson = JSON.parse(defaultRateRes.body.toString("utf8")) as { ok: boolean; condition: string };
+    expect(defaultRateJson.ok).toBe(true);
+    expect(defaultRateJson.condition).toBe("airpods");
 
-    // 3. Legacy JSON pcm16Base64 remains 100% compatible
+    // 3. Legacy JSON pcm16Base64 (including older clients omitting Content-Type) remains 100% compatible
     const jsonRes = await rawHttpRequest(
       port,
       "POST",
@@ -638,8 +811,19 @@ describe("PR 7B: Binary Voice Enrollment PCM16 Upload", () => {
     expect(jsonParsed.ok).toBe(true);
     expect(jsonParsed.clipCount).toBe(2);
 
+    const omittedCtJsonRes = await rawHttpRequest(
+      port,
+      "POST",
+      "/api/voice/enroll",
+      {
+        Origin: base,
+      },
+      legacyJsonPayload
+    );
+    expect(omittedCtJsonRes.status).toBe(200);
+
     // 4. Validation parity on binary path: oversized (413), wrong rate (400), non-numeric rate (400),
-    // missing condition (400), silence (400), odd byte length (400), unsupported content-type (415)
+    // missing condition (400), silence (400), odd byte length (400), non-JSON fallback body (400)
     const tooBig = await rawHttpRequest(
       port,
       "POST",
@@ -723,7 +907,8 @@ describe("PR 7B: Binary Voice Enrollment PCM16 Upload", () => {
     );
     expect(oddBytes.status).toBe(400);
 
-    const badMediaType = await rawHttpRequest(
+    // Non-octet-stream Content-Type (including audio/L16) falls through to legacy JSON path (400 on non-JSON)
+    const nonBinaryInvalidJson = await rawHttpRequest(
       port,
       "POST",
       "/api/voice/enroll",
@@ -733,7 +918,7 @@ describe("PR 7B: Binary Voice Enrollment PCM16 Upload", () => {
       },
       "hello"
     );
-    expect(badMediaType.status).toBe(415);
+    expect(nonBinaryInvalidJson.status).toBe(400);
   });
 
   it("enforces remote Tailscale auth and mid-extraction device revocation on binary enrollment", async () => {
@@ -896,6 +1081,7 @@ describe("PR 7C: Artifact Content Negotiation, ETag/304 & Privacy Redaction", ()
       "If-None-Match": "*",
     });
     expect(lockedPriv.status).toBe(403);
+    expect(lockedPriv.headers["cache-control"]).toBe("no-store");
     expect(lockedPriv.headers["etag"]).toBeUndefined();
     expect(lockedPriv.body.toString("utf8")).not.toContain("SECRET-TAX-FILING-DATA");
 
@@ -941,5 +1127,13 @@ describe("PR 7C: Artifact Content Negotiation, ETag/304 & Privacy Redaction", ()
     expect(unlockedPriv.headers["cache-control"]).toBe("no-store");
     expect(unlockedPriv.headers["etag"]).toBeUndefined();
     expect(unlockedPriv.body.toString("utf8")).toBe("SECRET-TAX-FILING-DATA");
+
+    // 4. Unlocked unknown/missing artifact (fail-closed artIsLocal=true) returns 404 with Cache-Control: no-store
+    const missingPriv = await rawHttpRequest(port, "GET", "/api/artifacts/art-does-not-exist/content", {
+      ...authHeaders,
+      "X-Desk-Local-Unlock": unlockToken,
+    });
+    expect(missingPriv.status).toBe(404);
+    expect(missingPriv.headers["cache-control"]).toBe("no-store");
   });
 });

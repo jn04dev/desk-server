@@ -15,13 +15,7 @@ const STRICT_SAMPLE_RATE_RE = /^\d{1,7}$/;
 function isBinaryEnrollContentType(rawHeader: string | undefined): boolean {
   if (!rawHeader) return false;
   const mediaType = rawHeader.split(";")[0]?.trim().toLowerCase() ?? "";
-  return mediaType === "application/octet-stream" || mediaType === "audio/l16";
-}
-
-function isJsonEnrollContentType(rawHeader: string | undefined): boolean {
-  if (!rawHeader) return true;
-  const mediaType = rawHeader.split(";")[0]?.trim().toLowerCase() ?? "";
-  return mediaType === "" || mediaType === "application/json" || mediaType.endsWith("+json");
+  return mediaType === "application/octet-stream";
 }
 
 function parseBinarySampleRate(raw: string | undefined): { ok: true; sampleRate: number } | { ok: false; error: string } {
@@ -225,12 +219,6 @@ export function registerVoiceSpeakerGateRoutes(
 
     const rawContentType = c.req.header("content-type");
     const isBinary = isBinaryEnrollContentType(rawContentType);
-    if (!isBinary && !isJsonEnrollContentType(rawContentType)) {
-      return c.json(
-        { ok: false, error: "Unsupported Content-Type; use application/json or application/octet-stream" },
-        415
-      );
-    }
 
     let condition: unknown;
     let sampleRate: unknown;
