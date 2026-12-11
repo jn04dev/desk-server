@@ -84,7 +84,7 @@ export * from "./http/adminPage.js";
 export * from "./http/athenaRoutes.js";
 export {
   MAX_CONCURRENT_MEDIA_STREAMS,
-  buildStrongFileEtag,
+  buildWeakMediaEtag,
   createSafeRangeWebStream,
   matchesIfRange,
   parseByteRangeHeader,

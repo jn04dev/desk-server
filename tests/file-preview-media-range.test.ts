@@ -8,7 +8,7 @@ import {
   FILE_PREVIEW_STREAM_MAX_BYTES,
   MAX_CONCURRENT_MEDIA_STREAMS,
   buildDemoFixture,
-  buildStrongFileEtag,
+  buildWeakMediaEtag,
   createDeskServer,
   createFilePreviewService,
   createSafeRangeWebStream,
@@ -188,7 +188,7 @@ function assertMediaSecurityHeaders(headers: Headers, expectValidators = true): 
   expect(csp).toContain("media-src 'self'");
   expect(csp).toContain("frame-ancestors 'self'");
   if (expectValidators) {
-    expect(headers.get("etag")).toMatch(/^"[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+"$/);
+    expect(headers.get("etag")).toMatch(/^W\/"[0-9a-f]{32}"$/);
     const lm = headers.get("last-modified");
     expect(lm).toBeTruthy();
     expect(Number.isFinite(Date.parse(lm!))).toBe(true);
@@ -207,6 +207,17 @@ describe("parseByteRangeHeader (RFC 9110 §14)", () => {
     expect(parseByteRangeHeader("bytes=-64", 1000)).toEqual({ kind: "range", start: 936, end: 999 });
     expect(parseByteRangeHeader("bytes=-5000", 1000)).toEqual({ kind: "range", start: 0, end: 999 });
     expect(parseByteRangeHeader("bytes=0-0", 1)).toEqual({ kind: "range", start: 0, end: 0 });
+    // BigInt clamping for 64-bit / beyond-MAX_SAFE_INTEGER endpoints (RFC 9110 §14.1.2)
+    expect(parseByteRangeHeader("bytes=0-9223372036854775807", 1024)).toEqual({
+      kind: "range",
+      start: 0,
+      end: 1023,
+    });
+    expect(parseByteRangeHeader("bytes=-9223372036854775807", 1024)).toEqual({
+      kind: "range",
+      start: 0,
+      end: 1023,
+    });
   });
 
   it("ignores non-bytes units and multi-range headers per RFC 9110 §14.2", () => {
@@ -226,47 +237,67 @@ describe("parseByteRangeHeader (RFC 9110 §14)", () => {
     expect(parseByteRangeHeader("bytes=-", 1000)).toEqual({ kind: "unsatisfiable" });
     expect(parseByteRangeHeader("bytes=0-0", 0)).toEqual({ kind: "unsatisfiable" });
     expect(parseByteRangeHeader("bytes=-1", 0)).toEqual({ kind: "unsatisfiable" });
+    expect(parseByteRangeHeader("bytes=9223372036854775807-", 1024)).toEqual({ kind: "unsatisfiable" });
     expect(parseByteRangeHeader("bytes=999999999999999999999-", 1000)).toEqual({ kind: "unsatisfiable" });
+    expect(parseByteRangeHeader(`bytes=0-${"9".repeat(31)}`, 1000)).toEqual({ kind: "unsatisfiable" });
   });
 });
 
 describe("createSafeRangeWebStream FD lifecycle safety (JND-41)", () => {
-  it("immediately closes the underlying fd on reader cancel, AbortSignal abort, and pre-aborted signal", async () => {
+  it("keeps fd & slot held while stalled, and closes fd + fires onClosed once on cancel, abort, or pre-abort", async () => {
     const tmp = makeTempDir("desk-v2-fd-life-");
     const clipPath = path.join(tmp, "sample-clip.mp4");
     makeSparseFileWithMarkers(clipPath, 4 * 1024 * 1024, Buffer.from("START"), Buffer.from("END"));
 
-    // 1) Web stream cancel closes fd immediately
+    // 1) Stalled reader keeps fd open & onClosed uncalled until cancel()
     const fd1 = fs.openSync(clipPath, fs.constants.O_RDONLY);
-    const stream1 = createSafeRangeWebStream(fd1, 0, 4 * 1024 * 1024 - 1);
+    let closed1 = 0;
+    const stream1 = createSafeRangeWebStream(fd1, 0, 4 * 1024 * 1024 - 1, undefined, () => {
+      closed1 += 1;
+    });
     const reader1 = stream1.getReader();
     const first = await reader1.read();
     expect(first.done).toBe(false);
     expect(first.value?.byteLength).toBeGreaterThan(0);
+    expect(first.value?.byteLength).toBeLessThanOrEqual(64 * 1024);
+    await new Promise((r) => setTimeout(r, 40));
+    // Still stalled: fd must remain open and slot must remain held!
+    expect(fs.fstatSync(fd1).isFile()).toBe(true);
+    expect(closed1).toBe(0);
     await reader1.cancel();
-    await new Promise((r) => setTimeout(r, 25));
+    expect(closed1).toBe(1);
     expect(() => fs.fstatSync(fd1)).toThrow(/EBADF/);
 
-    // 2) AbortSignal mid-stream closes fd immediately
+    // 2) AbortSignal mid-stream closes fd immediately & fires onClosed once
     const fd2 = fs.openSync(clipPath, fs.constants.O_RDONLY);
+    let closed2 = 0;
     const ac2 = new AbortController();
-    const stream2 = createSafeRangeWebStream(fd2, 0, 4 * 1024 * 1024 - 1, ac2.signal);
+    const stream2 = createSafeRangeWebStream(fd2, 0, 4 * 1024 * 1024 - 1, ac2.signal, () => {
+      closed2 += 1;
+    });
     const reader2 = stream2.getReader();
     const first2 = await reader2.read();
     expect(first2.done).toBe(false);
     ac2.abort();
     await new Promise((r) => setTimeout(r, 25));
+    expect(closed2).toBe(1);
     expect(() => fs.fstatSync(fd2)).toThrow(/EBADF/);
     await reader2.cancel().catch(() => {});
+    expect(closed2).toBe(1);
 
-    // 3) Pre-aborted signal closes fd synchronously
+    // 3) Pre-aborted signal closes fd synchronously & fires onClosed once
     const fd3 = fs.openSync(clipPath, fs.constants.O_RDONLY);
+    let closed3 = 0;
     const ac3 = new AbortController();
     ac3.abort();
-    const stream3 = createSafeRangeWebStream(fd3, 0, 1024, ac3.signal);
+    const stream3 = createSafeRangeWebStream(fd3, 0, 1024, ac3.signal, () => {
+      closed3 += 1;
+    });
+    expect(closed3).toBe(1);
     expect(() => fs.fstatSync(fd3)).toThrow(/EBADF/);
     const reader3 = stream3.getReader();
     expect((await reader3.read()).done).toBe(true);
+    expect(closed3).toBe(1);
   });
 });
 
@@ -425,6 +456,18 @@ describe("Streamed HTTP Range 206 media previews & 100 MiB cap", () => {
     expect(clampedRes.headers.get("content-length")).toBe("124");
     expect(Buffer.from(await clampedRes.arrayBuffer()).equals(videoBytes.subarray(900))).toBe(true);
 
+    // 64-bit BigInt clamped endpoints: bytes=0-9223372036854775807 and bytes=-9223372036854775807 -> 206 bytes 0-1023/1024
+    for (const hugeRange of ["bytes=0-9223372036854775807", "bytes=-9223372036854775807"]) {
+      const hugeRes = await fetch(`${localSrv.baseUrl}${videoMeta.viewUrl}`, {
+        headers: { Range: hugeRange },
+      });
+      expect(hugeRes.status, `expected 206 for ${hugeRange}`).toBe(206);
+      expect(hugeRes.headers.get("content-range")).toBe("bytes 0-1023/1024");
+      expect(hugeRes.headers.get("content-length")).toBe("1024");
+      assertMediaSecurityHeaders(hugeRes.headers);
+      expect(Buffer.from(await hugeRes.arrayBuffer()).equals(videoBytes)).toBe(true);
+    }
+
     // Unsatisfiable ranges -> 416 with Content-Range: bytes */1024 & empty body & security headers
     for (const badRange of ["bytes=999999-", "bytes=500-100", "bytes=-0", "bytes=bad-range"]) {
       const badRes = await fetch(`${localSrv.baseUrl}${videoMeta.viewUrl}`, {
@@ -539,20 +582,18 @@ describe("Streamed HTTP Range 206 media previews & 100 MiB cap", () => {
     expect(unrefRes.headers.get("x-frame-options")).toBeNull();
   });
 
-  it("enforces RFC 9110 §13.1.5 If-Range with strong ETag & Last-Modified and rejects weak ETags", async () => {
-    const sampleStat = { dev: 0x10, ino: 0x20, sizeBytes: 1024, mtimeMs: 1_764_500_000_500 };
-    const sampleEtag = buildStrongFileEtag(sampleStat);
-    const sampleHttpDate = new Date(Math.floor(sampleStat.mtimeMs / 1000) * 1000).toUTCString();
-    expect(matchesIfRange(undefined, sampleEtag, sampleStat.mtimeMs)).toBe(true);
-    expect(matchesIfRange(sampleEtag, sampleEtag, sampleStat.mtimeMs)).toBe(true);
-    expect(matchesIfRange(`W/${sampleEtag}`, sampleEtag, sampleStat.mtimeMs)).toBe(false);
-    expect(matchesIfRange(`"stale-etag"`, sampleEtag, sampleStat.mtimeMs)).toBe(false);
-    expect(matchesIfRange(sampleHttpDate, sampleEtag, sampleStat.mtimeMs)).toBe(true);
-    expect(
-      matchesIfRange(new Date(sampleStat.mtimeMs - 5000).toUTCString(), sampleEtag, sampleStat.mtimeMs)
-    ).toBe(false);
-    expect(matchesIfRange("12345", sampleEtag, sampleStat.mtimeMs)).toBe(false);
-    expect(matchesIfRange("not-a-date", sampleEtag, sampleStat.mtimeMs)).toBe(false);
+  it("emits opaque weak ETag (W/\"...\") without leaking dev/ino and fails safe to 200 OK on any If-Range", async () => {
+    const sampleStat = { dev: 0xdeadbeef, ino: 0xcafebabe, sizeBytes: 1024, mtimeMs: 1_764_500_000_500 };
+    const sampleEtag = buildWeakMediaEtag(sampleStat);
+    expect(sampleEtag).toMatch(/^W\/"[0-9a-f]{32}"$/);
+    expect(sampleEtag.toLowerCase()).not.toContain("deadbeef");
+    expect(sampleEtag.toLowerCase()).not.toContain("cafebabe");
+
+    expect(matchesIfRange(undefined)).toBe(true);
+    expect(matchesIfRange("   ")).toBe(true);
+    expect(matchesIfRange(sampleEtag)).toBe(false);
+    expect(matchesIfRange(`"strong-etag"`)).toBe(false);
+    expect(matchesIfRange(new Date(sampleStat.mtimeMs).toUTCString())).toBe(false);
 
     const tmp = makeTempDir("desk-v2-if-range-");
     const allowedRoot = path.join(tmp, "media");
@@ -573,56 +614,48 @@ describe("Streamed HTTP Range 206 media previews & 100 MiB cap", () => {
     expect(resolveRes.status).toBe(200);
     const { viewUrl } = (await resolveRes.json()) as { viewUrl: string };
 
-    // Capture current strong ETag & Last-Modified via HEAD
+    // Capture current opaque weak ETag & Last-Modified via HEAD
     const headRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, { method: "HEAD" });
     expect(headRes.status).toBe(200);
     const v1Etag = headRes.headers.get("etag")!;
     const v1LastModified = headRes.headers.get("last-modified")!;
-    expect(v1Etag).toMatch(/^"[0-9a-f-]+?"$/);
+    expect(v1Etag).toMatch(/^W\/"[0-9a-f]{32}"$/);
     expect(v1LastModified).toBeTruthy();
 
-    // Matching strong ETag -> 206 Partial Content
-    const matchEtagRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
-      headers: { Range: "bytes=0-10", "If-Range": v1Etag },
+    // Standard Range request without If-Range returns 206 Partial Content cleanly
+    const standardRangeRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
+      headers: { Range: "bytes=0-10" },
     });
-    expect(matchEtagRes.status).toBe(206);
-    expect(matchEtagRes.headers.get("content-range")).toBe(`bytes 0-10/${v1Payload.length}`);
-    expect(Buffer.from(await matchEtagRes.arrayBuffer()).toString("utf8")).toBe("VERSION-ONE");
+    expect(standardRangeRes.status).toBe(206);
+    expect(standardRangeRes.headers.get("content-range")).toBe(`bytes 0-10/${v1Payload.length}`);
+    expect(Buffer.from(await standardRangeRes.arrayBuffer()).toString("utf8")).toBe("VERSION-ONE");
 
-    // Matching Last-Modified -> 206 Partial Content
-    const matchDateRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
-      headers: { Range: "bytes=0-10", "If-Range": v1LastModified },
-    });
-    expect(matchDateRes.status).toBe(206);
-    expect(Buffer.from(await matchDateRes.arrayBuffer()).toString("utf8")).toBe("VERSION-ONE");
+    // Any If-Range (weak ETag, strong ETag, or Last-Modified HTTP-date) fails safe to full 200 OK per RFC 9110 §13.1.5
+    for (const ifRangeVal of [v1Etag, `"arbitrary-strong-etag"`, v1LastModified]) {
+      const res = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
+        headers: { Range: "bytes=0-10", "If-Range": ifRangeVal },
+      });
+      expect(res.status, `expected 200 for If-Range: ${ifRangeVal}`).toBe(200);
+      expect(res.headers.get("content-range")).toBeNull();
+      expect(res.headers.get("content-length")).toBe(String(v1Payload.length));
+      expect(Buffer.from(await res.arrayBuffer()).equals(v1Payload)).toBe(true);
+    }
 
-    // Weak ETag in If-Range MUST NOT match -> full 200 OK
-    const weakRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
-      headers: { Range: "bytes=0-10", "If-Range": `W/${v1Etag}` },
-    });
-    expect(weakRes.status).toBe(200);
-    expect(weakRes.headers.get("content-range")).toBeNull();
-    expect(Buffer.from(await weakRes.arrayBuffer()).equals(v1Payload)).toBe(true);
-
-    // Modify file in-place with shorter content & bumped mtime -> stale If-Range returns full 200 OK (even if Range would be OOB!)
+    // Modify file in-place with shorter content & bumped mtime -> If-Range returns full 200 OK with updated bytes (never 206/416)
     const v2Payload = Buffer.from("V2-SHORT");
     fs.writeFileSync(clipPath, v2Payload);
     const futureTime = new Date(Date.now() + 10_000);
     fs.utimesSync(clipPath, futureTime, futureTime);
 
-    const staleEtagRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
-      headers: { Range: "bytes=20-30", "If-Range": v1Etag },
-    });
-    expect(staleEtagRes.status).toBe(200);
-    expect(staleEtagRes.headers.get("content-length")).toBe(String(v2Payload.length));
-    expect(staleEtagRes.headers.get("etag")).not.toBe(v1Etag);
-    expect(Buffer.from(await staleEtagRes.arrayBuffer()).equals(v2Payload)).toBe(true);
-
-    const staleDateRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
-      headers: { Range: "bytes=0-3", "If-Range": v1LastModified },
-    });
-    expect(staleDateRes.status).toBe(200);
-    expect(Buffer.from(await staleDateRes.arrayBuffer()).equals(v2Payload)).toBe(true);
+    for (const ifRangeVal of [v1Etag, v1LastModified]) {
+      const staleRes = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
+        headers: { Range: "bytes=20-30", "If-Range": ifRangeVal },
+      });
+      expect(staleRes.status).toBe(200);
+      expect(staleRes.headers.get("content-length")).toBe(String(v2Payload.length));
+      expect(staleRes.headers.get("etag")).not.toBe(v1Etag);
+      expect(Buffer.from(await staleRes.arrayBuffer()).equals(v2Payload)).toBe(true);
+    }
   });
 
   it("defeats ancestor-directory symlink swap TOCTOU between validation and openSync", async () => {
@@ -686,7 +719,7 @@ describe("Streamed HTTP Range 206 media previews & 100 MiB cap", () => {
     expect(directAttack).toMatchObject({ ok: false, status: 403 });
   });
 
-  it("caps concurrent active media streams with 503 and releases slots immediately on abort/close", async () => {
+  it("holds concurrency slot for stalled pull-based readers until drain/abort and returns 503 past cap", async () => {
     expect(MAX_CONCURRENT_MEDIA_STREAMS).toBe(32);
     const tmp = makeTempDir("desk-v2-media-cap-streams-");
     const allowedRoot = path.join(tmp, "streams");
@@ -708,15 +741,15 @@ describe("Streamed HTTP Range 206 media previews & 100 MiB cap", () => {
     expect(resolveRes.status).toBe(200);
     const { viewUrl } = (await resolveRes.json()) as { viewUrl: string };
 
-    // Hold 2 active streams open
+    // Hold 2 stalled pull-based 206 streams open (read 1 chunk each, do not drain)
     const ac1 = new AbortController();
     const ac2 = new AbortController();
     const s1 = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
-      headers: { Range: "bytes=0-" },
+      headers: { Range: "bytes=0-20971519" },
       signal: ac1.signal,
     });
     const s2 = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
-      headers: { Range: "bytes=0-" },
+      headers: { Range: "bytes=0-20971519" },
       signal: ac2.signal,
     });
     expect(s1.status).toBe(206);
@@ -725,6 +758,9 @@ describe("Streamed HTTP Range 206 media previews & 100 MiB cap", () => {
     const r2 = s2.body!.getReader();
     expect((await r1.read()).done).toBe(false);
     expect((await r2.read()).done).toBe(false);
+
+    // Wait 100ms while both readers remain stalled: slots MUST stay held (pull-based stream never releases early)
+    await new Promise((r) => setTimeout(r, 100));
 
     // 3rd concurrent stream is rejected with 503 Retry-After: 1
     const s3 = await fetch(`${localSrv.baseUrl}${viewUrl}`, {
@@ -737,7 +773,7 @@ describe("Streamed HTTP Range 206 media previews & 100 MiB cap", () => {
     const headWhileBusy = await fetch(`${localSrv.baseUrl}${viewUrl}`, { method: "HEAD" });
     expect(headWhileBusy.status).toBe(200);
 
-    // Abort one in-flight stream -> slot frees immediately -> new Range request succeeds
+    // Abort one stalled stream -> slot frees immediately -> new Range request succeeds
     ac1.abort();
     await r1.cancel().catch(() => {});
     await new Promise((r) => setTimeout(r, 30));

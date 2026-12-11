@@ -1,5 +1,5 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
-import { Readable } from "node:stream";
 import { Schema } from "effect";
 import type { Context, Hono } from "hono";
 import { FileResolveRequest } from "@desk-v2/schema";
@@ -24,48 +24,39 @@ const BYTES_RANGE_UNIT_RE = /^bytes=/i;
 const RANGE_START_END_RE = /^(\d+)-(\d+)$/;
 const RANGE_OPEN_END_RE = /^(\d+)-$/;
 const RANGE_SUFFIX_RE = /^-(\d+)$/;
-const HTTP_DATE_ALPHA_RE = /[A-Za-z]{3}/;
+const MAX_RANGE_DIGITS = 30;
+const ETAG_PROCESS_SECRET = crypto.randomBytes(16).toString("hex");
 
-export function buildStrongFileEtag(stat: {
+/**
+ * Build an opaque weak `ETag` (`W/"..."`) hashed with a process-scoped secret so raw filesystem
+ * `dev`/`ino` identifiers are never leaked and metadata-based validation is declared accurately.
+ */
+export function buildWeakMediaEtag(stat: {
   readonly dev: number;
   readonly ino: number;
   readonly sizeBytes: number;
   readonly mtimeMs: number;
 }): string {
-  return `"${stat.dev.toString(16)}-${stat.ino.toString(16)}-${stat.sizeBytes.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+  const digest = crypto
+    .createHash("sha256")
+    .update(`${ETAG_PROCESS_SECRET}:${stat.dev}:${stat.ino}:${stat.sizeBytes}:${Math.floor(stat.mtimeMs)}`)
+    .digest("hex")
+    .slice(0, 32);
+  return `W/"${digest}"`;
 }
 
 /**
- * Evaluate RFC 9110 §13.1.5 `If-Range` against the current strong `ETag` and `mtimeMs`.
+ * Evaluate RFC 9110 §13.1.5 `If-Range` fail-closed for metadata-validated streamed media.
  *
- * - Missing/empty `If-Range` -> `true` (apply `Range` normally).
- * - Weak entity-tag (`W/...`) -> `false` (weak ETags MUST NOT match `If-Range`).
- * - Quoted strong entity-tag (`"..."`) -> strict byte-for-byte match against `currentEtag`.
- * - HTTP-date -> exact match at 1-second HTTP-date resolution against `Math.floor(mtimeMs / 1000)`.
+ * Because streamed media files (up to 100 MiB) use weak metadata validators (`W/"..."` and
+ * second-resolution `Last-Modified`) rather than full-body cryptographic digests, any non-empty
+ * `If-Range` header fails safe to `false`, ignoring `Range` and serving the full `200 OK`
+ * representation so mismatched bytes can never be spliced into a `206`.
+ * Standard `Range` requests without `If-Range` return `true` and stream `206 Partial Content`.
  */
-export function matchesIfRange(
-  rawIfRange: string | undefined | null,
-  currentEtag: string,
-  mtimeMs: number
-): boolean {
+export function matchesIfRange(rawIfRange: string | undefined | null): boolean {
   if (!rawIfRange) return true;
-  const trimmed = rawIfRange.trim();
-  if (!trimmed) return true;
-
-  if (trimmed.startsWith("W/") || trimmed.startsWith("w/")) {
-    return false;
-  }
-  if (trimmed.startsWith('"')) {
-    return trimmed === currentEtag;
-  }
-  if (!HTTP_DATE_ALPHA_RE.test(trimmed)) {
-    return false;
-  }
-  const parsedMs = Date.parse(trimmed);
-  if (!Number.isFinite(parsedMs)) {
-    return false;
-  }
-  return Math.floor(parsedMs / 1000) === Math.floor(mtimeMs / 1000);
+  return rawIfRange.trim().length === 0;
 }
 
 export type ByteRangeParseResult =
@@ -79,7 +70,8 @@ export type ByteRangeParseResult =
  *
  * - Missing/empty header -> `{ kind: "none" }` (serve full 200 OK).
  * - Non-`bytes=` unit or multi-range (`bytes=0-10, 20-30`) -> `{ kind: "ignore" }` (serve full 200 OK per RFC 9110 §14.2).
- * - Valid single byte-range (`start-end`, `start-`, `-suffixLength`) -> `{ kind: "range", start, end }` with `end` clamped to `totalSize - 1`.
+ * - Valid single byte-range (`start-end`, `start-`, `-suffixLength`) -> `{ kind: "range", start, end }`
+ *   using `BigInt` before clamping `end >= totalSize` to `totalSize - 1` and suffix `>= totalSize` to `totalSize`.
  * - Malformed `bytes=` syntax, 0-byte file, `start >= totalSize`, `start > end`, or `bytes=-0` -> `{ kind: "unsatisfiable" }` (serve 416 with `Content-Range: bytes *\/<totalSize>`).
  */
 export function parseByteRangeHeader(
@@ -108,34 +100,49 @@ export function parseByteRangeHeader(
   if (!Number.isSafeInteger(totalSize) || totalSize <= 0) {
     return { kind: "unsatisfiable" };
   }
+  const totalBig = BigInt(totalSize);
 
   const startEnd = RANGE_START_END_RE.exec(rangeSet);
   if (startEnd) {
-    const start = Number(startEnd[1]);
-    const rawEnd = Number(startEnd[2]);
-    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(rawEnd) || start > rawEnd || start >= totalSize) {
+    const startStr = startEnd[1]!;
+    const endStr = startEnd[2]!;
+    if (startStr.length > MAX_RANGE_DIGITS || endStr.length > MAX_RANGE_DIGITS) {
       return { kind: "unsatisfiable" };
     }
-    return { kind: "range", start, end: Math.min(rawEnd, totalSize - 1) };
+    const startBig = BigInt(startStr);
+    const endBig = BigInt(endStr);
+    if (startBig > endBig || startBig >= totalBig) {
+      return { kind: "unsatisfiable" };
+    }
+    const clampedEnd = endBig >= totalBig ? totalBig - 1n : endBig;
+    return { kind: "range", start: Number(startBig), end: Number(clampedEnd) };
   }
 
   const openEnd = RANGE_OPEN_END_RE.exec(rangeSet);
   if (openEnd) {
-    const start = Number(openEnd[1]);
-    if (!Number.isSafeInteger(start) || start >= totalSize) {
+    const startStr = openEnd[1]!;
+    if (startStr.length > MAX_RANGE_DIGITS) {
       return { kind: "unsatisfiable" };
     }
-    return { kind: "range", start, end: totalSize - 1 };
+    const startBig = BigInt(startStr);
+    if (startBig >= totalBig) {
+      return { kind: "unsatisfiable" };
+    }
+    return { kind: "range", start: Number(startBig), end: totalSize - 1 };
   }
 
   const suffix = RANGE_SUFFIX_RE.exec(rangeSet);
   if (suffix) {
-    const suffixLength = Number(suffix[1]);
-    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) {
+    const suffixStr = suffix[1]!;
+    if (suffixStr.length > MAX_RANGE_DIGITS) {
       return { kind: "unsatisfiable" };
     }
-    const start = suffixLength >= totalSize ? 0 : totalSize - suffixLength;
-    return { kind: "range", start, end: totalSize - 1 };
+    const suffixBig = BigInt(suffixStr);
+    if (suffixBig <= 0n) {
+      return { kind: "unsatisfiable" };
+    }
+    const startBig = suffixBig >= totalBig ? 0n : totalBig - suffixBig;
+    return { kind: "range", start: Number(startBig), end: totalSize - 1 };
   }
 
   return { kind: "unsatisfiable" };
@@ -150,10 +157,12 @@ function closeFdQuietly(fd: number): void {
 }
 
 /**
- * Convert an already-opened, validated regular-file `fd` into a Web `ReadableStream<Uint8Array>`
- * spanning `[start, end]` inclusive via `fs.createReadStream` + `Readable.toWeb`, ensuring the
- * underlying stream and file descriptor are destroyed/closed immediately on client cancel or abort
- * with zero leaked descriptors and zero unhandled `'error'` events (JND-41).
+ * Pull-based O(1)-memory (64 KiB) Web `ReadableStream<Uint8Array>` over an already-opened,
+ * validated regular-file `fd` spanning `[start, end]` inclusive via positional `fs.read`.
+ *
+ * Guarantees that `fd` is closed and `onClosed` (concurrency slot release) is invoked at most once,
+ * and ONLY upon exact range EOF, read error, `cancel()`, or `AbortSignal` abort — never early while
+ * a stalled reader still holds the stream open (JND-41).
  */
 export function createSafeRangeWebStream(
   fd: number,
@@ -162,16 +171,47 @@ export function createSafeRangeWebStream(
   signal?: AbortSignal,
   onClosed?: () => void
 ): ReadableStream<Uint8Array> {
-  let closedNotified = false;
-  const notifyClosed = () => {
-    if (closedNotified) return;
-    closedNotified = true;
+  let position = start;
+  let remaining = end - start + 1;
+  let closed = false;
+  let fdClosed = false;
+  let slotReleased = false;
+  let inFlightRead = false;
+  let inFlightPromise: Promise<void> | null = null;
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+
+  const releaseSlotOnce = () => {
+    if (slotReleased) return;
+    slotReleased = true;
     onClosed?.();
   };
 
-  if (signal?.aborted) {
+  const closeFdNowIfIdle = () => {
+    if (fdClosed || inFlightRead) return;
+    fdClosed = true;
     closeFdQuietly(fd);
-    notifyClosed();
+    releaseSlotOnce();
+  };
+
+  const finishAndClose = () => {
+    if (!closed) {
+      closed = true;
+      signal?.removeEventListener("abort", onAbort);
+    }
+    closeFdNowIfIdle();
+  };
+
+  const onAbort = () => {
+    finishAndClose();
+    try {
+      streamController?.close();
+    } catch {
+      // controller already closed or errored
+    }
+  };
+
+  if (signal?.aborted || remaining <= 0) {
+    finishAndClose();
     return new ReadableStream<Uint8Array>({
       start(controller) {
         controller.close();
@@ -179,50 +219,111 @@ export function createSafeRangeWebStream(
     });
   }
 
-  let readStream: fs.ReadStream;
-  try {
-    readStream = fs.createReadStream("", {
-      fd,
-      start,
-      end,
-      autoClose: true,
-      emitClose: true,
-      highWaterMark: STREAM_HIGH_WATER_MARK,
-    });
-  } catch (err) {
-    closeFdQuietly(fd);
-    notifyClosed();
-    throw err;
-  }
-
-  // Prevent unhandled 'error' events from crashing the process during rapid seek/abort teardown.
-  readStream.on("error", () => {});
-
-  const cleanup = () => {
-    signal?.removeEventListener("abort", onAbort);
-    notifyClosed();
-  };
-
-  const onAbort = () => {
-    cleanup();
-    if (!readStream.destroyed) {
-      readStream.destroy();
-    }
-  };
-
-  readStream.once("close", cleanup);
-
-  const webStream = Readable.toWeb(readStream) as unknown as ReadableStream<Uint8Array>;
-
   if (signal) {
-    if (signal.aborted) {
-      onAbort();
-    } else {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
+    signal.addEventListener("abort", onAbort, { once: true });
   }
 
-  return webStream;
+  return new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        streamController = controller;
+      },
+      pull(controller) {
+        if (closed) {
+          closeFdNowIfIdle();
+          try {
+            controller.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (remaining <= 0) {
+          finishAndClose();
+          try {
+            controller.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+
+        const want = Math.min(STREAM_HIGH_WATER_MARK, remaining);
+        const buf = Buffer.allocUnsafe(want);
+        inFlightRead = true;
+
+        const p = new Promise<void>((resolve) => {
+          fs.read(fd, buf, 0, want, position, (err, bytesRead) => {
+            inFlightRead = false;
+            inFlightPromise = null;
+
+            if (closed) {
+              closeFdNowIfIdle();
+              try {
+                controller.close();
+              } catch {
+                // ignore
+              }
+              resolve();
+              return;
+            }
+            if (err) {
+              finishAndClose();
+              try {
+                controller.error(err);
+              } catch {
+                // ignore
+              }
+              resolve();
+              return;
+            }
+            if (bytesRead <= 0) {
+              finishAndClose();
+              try {
+                controller.error(new Error("Media file truncated during stream"));
+              } catch {
+                // ignore
+              }
+              resolve();
+              return;
+            }
+
+            position += bytesRead;
+            remaining -= bytesRead;
+            const chunk = new Uint8Array(buf.buffer, buf.byteOffset, bytesRead);
+            try {
+              controller.enqueue(chunk);
+            } catch {
+              finishAndClose();
+              resolve();
+              return;
+            }
+
+            if (remaining <= 0) {
+              finishAndClose();
+              try {
+                controller.close();
+              } catch {
+                // ignore
+              }
+            }
+            resolve();
+          });
+        });
+
+        inFlightPromise = p;
+        return p;
+      },
+      async cancel() {
+        finishAndClose();
+        if (inFlightPromise) {
+          await inFlightPromise;
+          closeFdNowIfIdle();
+        }
+      },
+    },
+    new ByteLengthQueuingStrategy({ highWaterMark: STREAM_HIGH_WATER_MARK })
+  );
 }
 
 /**
@@ -471,7 +572,7 @@ export function registerFilePreviewRoutes(
       };
 
       try {
-        const etag = buildStrongFileEtag(asset);
+        const etag = buildWeakMediaEtag(asset);
         const lastModified = new Date(Math.floor(asset.mtimeMs / 1000) * 1000).toUTCString();
         const mediaBaseHeaders: Record<string, string> = {
           "X-Content-Type-Options": "nosniff",
@@ -494,8 +595,8 @@ export function registerFilePreviewRoutes(
           });
         }
 
-        // RFC 9110 §13.1.5: Evaluate If-Range before Range; if it fails to match, ignore Range and serve full 200 OK.
-        const ifRangeOk = matchesIfRange(c.req.header("if-range"), etag, asset.mtimeMs);
+        // RFC 9110 §13.1.5: Fail-safe If-Range evaluation before Range; any non-empty If-Range ignores Range and serves full 200 OK.
+        const ifRangeOk = matchesIfRange(c.req.header("if-range"));
         const rangeRes: ByteRangeParseResult = ifRangeOk
           ? parseByteRangeHeader(c.req.header("range"), asset.sizeBytes)
           : { kind: "ignore" };

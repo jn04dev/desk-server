@@ -513,6 +513,15 @@ function verifyNoSymlinkPathInsideRoot(
   return { ok: true, leafStat: lastStat };
 }
 
+/**
+ * Safely opens `realPath` for bounded reading or streaming.
+ *
+ * Note: Node.js `node:fs` does not expose POSIX `openat(2)` / `O_RESOLVE_BENEATH`, so performing a
+ * full no-symlink `lstatSync` ancestor-to-leaf walk inside the canonical allowed root both BEFORE
+ * and AFTER `openSync(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK)` and binding the opened `fd`'s
+ * `(dev, ino)` to BOTH `preCheck.leafStat` and `postCheck.leafStat` is the strongest pure-Node
+ * containment check available (strictly stronger than `readFileSync`).
+ */
 function openValidatedRegularFd(
   realPath: string,
   maxBytes: number,
@@ -556,13 +565,18 @@ function openValidatedRegularFd(
       return { ok: false, status: 403, error: "Only regular files can be previewed." };
     }
     // Re-verify the entire no-symlink path from allowed root down to leaf AFTER openSync and
-    // bind the opened fd's (dev, ino) to the verified in-root leaf stat so even a swapped-and-restored
-    // ancestor directory symlink race cannot serve out-of-root bytes.
+    // bind the opened fd's (dev, ino) to BOTH pre-open and post-open verified in-root leaf stats so
+    // even a swapped-and-restored ancestor directory symlink race cannot serve out-of-root bytes.
     const postCheck = verifyPath(realPath);
     if (!postCheck.ok) {
       return postCheck;
     }
-    if (st.dev !== postCheck.leafStat.dev || st.ino !== postCheck.leafStat.ino) {
+    if (
+      st.dev !== preCheck.leafStat.dev ||
+      st.ino !== preCheck.leafStat.ino ||
+      st.dev !== postCheck.leafStat.dev ||
+      st.ino !== postCheck.leafStat.ino
+    ) {
       return { ok: false, status: 403, error: "File cannot be opened safely." };
     }
     if (st.size > maxBytes) {
