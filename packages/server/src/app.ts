@@ -38,8 +38,15 @@ import { registerAdminPageRoutes } from "./http/adminPage.js";
 import { registerAthenaRoutes } from "./http/athenaRoutes.js";
 import { registerAuditRoutes } from "./http/auditRoutes.js";
 import { registerAuthHandshakeRoutes } from "./http/authHandshakeRoutes.js";
+import { createCompressionMiddleware } from "./http/compressionMiddleware.js";
 import { registerDeviceAuthRoutes } from "./http/deviceAuthRoutes.js";
 import { registerFilePreviewRoutes } from "./http/filePreviewRoutes.js";
+import {
+  computeEntityTag,
+  ifNoneMatchMatches,
+  sanitizeHeaderToken,
+  wantsBinaryArtifactPayload,
+} from "./http/httpCache.js";
 import { registerLinearRoutes } from "./http/linearRoutes.js";
 import { registerPermissionRoutes } from "./http/permissionRoutes.js";
 import { registerQueueRoutes } from "./http/queueRoutes.js";
@@ -65,6 +72,11 @@ import {
   REMOTE_REDACTED_ARTIFACT_ERROR,
   REMOTE_REDACTED_ARTIFACT_TITLE,
 } from "./remotePrivacy.js";
+import {
+  parseActiveSpaceParam,
+  parseDeskCapabilities,
+  projectSnapshotForLazyFeeds,
+} from "./snapshotDelta.js";
 import {
   createHardwareAuthController,
   type HardwareAuthController,
@@ -149,7 +161,12 @@ export function createDeskServer(
     wsMaxPushClients?: number;
     wsMaxPushBufferedBytes?: number;
     wsMaxPushConsecutiveDrops?: number;
+    wsMaxTerminalBufferedBytes?: number;
+    wsMaxTerminalConsecutiveDrops?: number;
+    wsVolatileTelemetryThrottleMs?: number;
+    wsClock?: () => number;
     memoryMonitorIntervalMs?: number;
+    maxConcurrentMediaStreams?: number;
   } = {}
 ): DeskServerHandle {
   const portKind: PortKind = opts.portKind ?? "local";
@@ -232,12 +249,20 @@ export function createDeskServer(
   const findPaneOwner = (paneId: string) =>
     latestSnapshot.spaces.find((s) => s.panes.some((p) => p.paneId === paneId));
 
-  const clientSnapshot = (snap: DeskSnapshot, localUnlocked = false): DeskSnapshot =>
-    enforceSnapshotByteBudget(
+  const clientSnapshot = (
+    snap: DeskSnapshot,
+    localUnlocked = false,
+    clientOpts?: { readonly lazyFeeds?: boolean; readonly activeSpaceKey?: string | null }
+  ): DeskSnapshot => {
+    const base =
       portKind === "remote"
         ? redactSnapshotForRemote(snap, { allowLocalSpaces: localUnlocked })
-        : { ...snap, portKind: "local" }
-    );
+        : { ...snap, portKind: "local" as const };
+    const projected = clientOpts?.lazyFeeds
+      ? projectSnapshotForLazyFeeds(base, clientOpts.activeSpaceKey)
+      : base;
+    return enforceSnapshotByteBudget(projected);
+  };
 
   let refreshInFlight: Promise<DeskSnapshot> | null = null;
   const pendingFastFeedSpaces = new Set<string>();
@@ -412,6 +437,9 @@ export function createDeskServer(
 
   const app = new Hono();
 
+  // RFC 9110 HTTP gzip/deflate compression across API and HTML routes
+  app.use("*", createCompressionMiddleware());
+
   // Security guard middleware on all /api/* routes
   app.use("/api/*", async (c, next) => {
     if (stopping) {
@@ -421,10 +449,14 @@ export function createDeskServer(
     const reqOrigin = typeof hdrs.origin === "string" ? hdrs.origin : "";
     if (portKind === "local" && reqOrigin && deps.cfg.devOrigins.includes(reqOrigin)) {
       c.header("Access-Control-Allow-Origin", reqOrigin);
-      c.header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
+      c.header("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, DELETE, OPTIONS");
       c.header(
         "Access-Control-Allow-Headers",
-        "Content-Type, Authorization, X-Desk-Local-Unlock, X-Desk-Biometric-Challenge, X-Desk-Biometric-Signature"
+        "Content-Type, Authorization, Range, If-Range, If-None-Match, X-Desk-Local-Unlock, X-Desk-Biometric-Challenge, X-Desk-Biometric-Signature, X-Desk-Capabilities, X-Desk-Sample-Rate, X-Desk-Condition"
+      );
+      c.header(
+        "Access-Control-Expose-Headers",
+        "Content-Range, Accept-Ranges, Content-Length, ETag, Last-Modified, X-Desk-Artifact-Id, X-Desk-Artifact-Kind, X-Desk-Artifact-Title, X-Desk-Artifact-Local, X-Desk-Payload-Format"
       );
       if (c.req.method === "OPTIONS") {
         return c.body(null, 204);
@@ -495,6 +527,7 @@ export function createDeskServer(
     store: deps.store,
     filePreview,
     localUnlock,
+    maxConcurrentMediaStreams: opts.maxConcurrentMediaStreams,
     isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
       deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
   });
@@ -549,7 +582,16 @@ export function createDeskServer(
     if (portKind === "remote" && unlocked) {
       c.header("Cache-Control", "no-store");
     }
-    return c.json(clientSnapshot(latestSnapshot, unlocked));
+    const reqUrl = new URL(c.req.url, "http://127.0.0.1");
+    const caps = parseDeskCapabilities(normalizeHeaders(c.req.raw.headers), reqUrl.searchParams);
+    const activeSpaceKey = parseActiveSpaceParam(reqUrl.searchParams);
+    return c.json(
+      clientSnapshot(
+        latestSnapshot,
+        unlocked,
+        caps.lazyFeeds ? { lazyFeeds: true, activeSpaceKey } : undefined
+      )
+    );
   });
 
   registerMacReleaseRoutes(app, macReleases);
@@ -564,6 +606,8 @@ export function createDeskServer(
     deskWorkspaceLabel: deps.cfg.deskWorkspaceLabel,
     triggerRefresh,
   });
+
+  const IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
 
   const handleArtifactRead = async (c: Context) => {
     const id = c.req.param("id") ?? "";
@@ -581,6 +625,9 @@ export function createDeskServer(
     const artIsLocal =
       !artOwner || artOwner.space.local || artOwner.space.panes.some((p) => p.local) || artOwner.artifact.local;
     const localUnlocked = localUnlock.isRequestLocalUnlocked(c);
+    if (portKind === "remote" && artIsLocal) {
+      c.header("Cache-Control", "no-store");
+    }
     if (portKind === "remote" && artIsLocal && !localUnlocked) {
       return c.json(
         {
@@ -594,18 +641,92 @@ export function createDeskServer(
         403
       );
     }
-    if (portKind === "remote" && artIsLocal && localUnlocked) {
+    const rawRes = await Effect.runPromise(deps.herdr.readArtifactContent(id));
+    if (portKind === "remote" && rawRes.local === true) {
       c.header("Cache-Control", "no-store");
     }
-    const rawRes = await Effect.runPromise(deps.herdr.readArtifactContent(id));
+    let effectiveRes = rawRes;
     if (portKind === "remote" && !localUnlocked) {
       const checked = redactArtifactForRemote(rawRes, artIsLocal);
       if (checked.blocked) {
+        c.header("Cache-Control", "no-store");
         return c.json(checked.response, 403);
       }
-      return c.json(checked.response, checked.response.ok ? 200 : 404);
+      effectiveRes = checked.response;
     }
-    return c.json(rawRes, rawRes.ok ? 200 : 404);
+    if (!effectiveRes.ok) {
+      return c.json(effectiveRes, 404);
+    }
+
+    const isRemotePrivateUnlocked =
+      portKind === "remote" && (artIsLocal || effectiveRes.local === true) && localUnlocked;
+    const wantRaw = wantsBinaryArtifactPayload(
+      c.req.header("accept"),
+      c.req.header("x-desk-capabilities")
+    );
+
+    if (wantRaw) {
+      let bodyBytes: Uint8Array<ArrayBuffer> | null = null;
+      let contentType = "text/plain; charset=utf-8";
+      let payloadFormat: "binary" | "raw" = "raw";
+
+      if (effectiveRes.kind === "image" && typeof effectiveRes.dataUrl === "string") {
+        const match = IMAGE_DATA_URL_RE.exec(effectiveRes.dataUrl);
+        if (match) {
+          contentType = match[1]!.toLowerCase();
+          const decoded = Buffer.from(match[2]!, "base64");
+          bodyBytes = new Uint8Array(decoded);
+          payloadFormat = "binary";
+        }
+      } else if (typeof effectiveRes.content === "string") {
+        // Always serve markdown/html raw artifacts as text/plain + nosniff (never unsandboxed text/html)
+        contentType = "text/plain; charset=utf-8";
+        bodyBytes = new Uint8Array(Buffer.from(effectiveRes.content, "utf8"));
+        payloadFormat = "raw";
+      }
+
+      if (bodyBytes !== null) {
+        c.header("X-Content-Type-Options", "nosniff");
+        c.header("X-Desk-Artifact-Id", sanitizeHeaderToken(effectiveRes.id));
+        c.header("X-Desk-Artifact-Kind", effectiveRes.kind);
+        c.header("X-Desk-Artifact-Title", encodeURIComponent(effectiveRes.title));
+        c.header("X-Desk-Artifact-Local", effectiveRes.local === true ? "true" : "false");
+        c.header("X-Desk-Payload-Format", payloadFormat);
+        c.header("Vary", "Accept, X-Desk-Capabilities, Accept-Encoding");
+
+        if (isRemotePrivateUnlocked) {
+          c.header("Cache-Control", "no-store");
+        } else {
+          const metaPrefix = Buffer.from(
+            `raw:${effectiveRes.kind}:${effectiveRes.title}:${effectiveRes.local === true ? "1" : "0"}:`,
+            "utf8"
+          );
+          const etag = computeEntityTag(Buffer.concat([metaPrefix, bodyBytes]));
+          c.header("Cache-Control", "private, no-cache");
+          c.header("ETag", etag);
+          if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
+            return c.body(null, 304);
+          }
+        }
+        c.header("Content-Type", contentType);
+        return c.body(bodyBytes, 200);
+      }
+    }
+
+    const jsonBody = JSON.stringify(effectiveRes);
+    c.header("Vary", "Accept, X-Desk-Capabilities, Accept-Encoding");
+    if (isRemotePrivateUnlocked) {
+      c.header("Cache-Control", "no-store");
+    } else {
+      const etag = computeEntityTag(jsonBody);
+      c.header("Cache-Control", "private, no-cache");
+      c.header("ETag", etag);
+      if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
+        return c.body(null, 304);
+      }
+    }
+    c.header("Content-Type", "application/json; charset=UTF-8");
+    return c.body(jsonBody, 200);
   };
 
   app.get("/api/artifacts/:id/content", handleArtifactRead);
@@ -800,6 +921,10 @@ export function createDeskServer(
     maxPushClients: opts.wsMaxPushClients,
     maxPushBufferedBytes: opts.wsMaxPushBufferedBytes,
     maxPushConsecutiveDrops: opts.wsMaxPushConsecutiveDrops,
+    maxTerminalBufferedBytes: opts.wsMaxTerminalBufferedBytes,
+    maxTerminalConsecutiveDrops: opts.wsMaxTerminalConsecutiveDrops,
+    volatileTelemetryThrottleMs: opts.wsVolatileTelemetryThrottleMs,
+    clock: opts.wsClock,
   });
 
   const pollTimer = pollMs > 0 ? setInterval(() => triggerRefresh(), pollMs) : null;

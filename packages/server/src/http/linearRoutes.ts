@@ -14,6 +14,7 @@ import {
 } from "../adapters/linearWrite.js";
 import { sanitizeLinearRoadmapForRemote } from "../remotePrivacy.js";
 import type { PortKind } from "../security/guard.js";
+import { computeEntityTag, ifNoneMatchMatches } from "./httpCache.js";
 
 const UNCONFIGURED_SNAPSHOT: LinearRoadmapSnapshot = {
   ...EMPTY_LINEAR_ROADMAP_SNAPSHOT,
@@ -34,22 +35,33 @@ export function registerLinearRoutes(
   const formatResponse = (snap: LinearRoadmapSnapshot): LinearRoadmapSnapshot =>
     portKind === "remote" ? sanitizeLinearRoadmapForRemote(snap) : snap;
 
+  // Serialize directly from the shared adapter snapshot on every read so local (8765) and
+  // remote (8766) listeners can never diverge or serve stale 304s after cross-listener mutations.
+  const serializeRoadmap = (snap: LinearRoadmapSnapshot): { readonly json: string; readonly etag: string } => {
+    const json = JSON.stringify(formatResponse(snap));
+    return { json, etag: computeEntityTag(json) };
+  };
+
   app.get("/api/linear/roadmap", async (c) => {
     c.header("Cache-Control", "no-store");
-    if (!linearRoadmap) {
-      return c.json(formatResponse(UNCONFIGURED_SNAPSHOT), 200);
+    c.header("Vary", "Accept-Encoding");
+    const snap = linearRoadmap ? await linearRoadmap.ensureLoaded() : UNCONFIGURED_SNAPSHOT;
+    const { json, etag } = serializeRoadmap(snap);
+    c.header("ETag", etag);
+    if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
+      return c.body(null, 304);
     }
-    const snap = await linearRoadmap.ensureLoaded();
-    return c.json(formatResponse(snap), 200);
+    c.header("Content-Type", "application/json; charset=UTF-8");
+    return c.body(json, 200);
   });
 
   app.post("/api/linear/refresh", async (c) => {
     c.header("Cache-Control", "no-store");
-    if (!linearRoadmap) {
-      return c.json(formatResponse(UNCONFIGURED_SNAPSHOT), 200);
-    }
-    const snap = await linearRoadmap.refreshNow();
-    return c.json(formatResponse(snap), 200);
+    const snap = linearRoadmap ? await linearRoadmap.refreshNow() : UNCONFIGURED_SNAPSHOT;
+    const { json, etag } = serializeRoadmap(snap);
+    c.header("ETag", etag);
+    c.header("Content-Type", "application/json; charset=UTF-8");
+    return c.body(json, 200);
   });
 
   app.post("/api/linear/issues/:id/stage", async (c) => {

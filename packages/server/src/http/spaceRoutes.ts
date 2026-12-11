@@ -9,7 +9,12 @@ import {
 } from "@desk-v2/schema";
 import { extractDeterministicChecklist, type ChecklistServiceApi } from "../adapters/checklist.js";
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
-import { isSpacePrivateForRemote, stripLocalRecordsForRemoteSummarize } from "../remotePrivacy.js";
+import { DEFAULT_SPACE_FEED_ITEMS } from "../adapters/herdrArtifacts.js";
+import {
+  isSpacePrivateForRemote,
+  redactSpaceFeedForRemote,
+  stripLocalRecordsForRemoteSummarize,
+} from "../remotePrivacy.js";
 import type { HardwareAuthController } from "../security/cryptoAuth.js";
 import type { PortKind } from "../security/guard.js";
 import type { LocalUnlockController } from "./deviceAuthRoutes.js";
@@ -60,6 +65,78 @@ export function registerSpaceRoutes(
     const deviceTokenHash = (c.get("authDeviceTokenHash" as never) as string | null) ?? null;
     return isDeviceCredentialActive(deviceId, deviceSource, deviceTokenHash);
   };
+
+  app.get("/api/spaces/:spaceKey/feed", (c) => {
+    const key = c.req.param("spaceKey");
+    if (!checkRemoteDeviceStillActive(c)) {
+      return c.json(
+        {
+          ok: false,
+          spaceKey: key,
+          feed: [],
+          totalCount: 0,
+          hasMore: false,
+          error: "Device credential is no longer active.",
+        },
+        403
+      );
+    }
+    const snap = getSnapshot();
+    const space = snap.spaces.find((s) => s.spaceKey === key);
+    if (!space) {
+      return c.json(
+        {
+          ok: false,
+          spaceKey: key,
+          feed: [],
+          totalCount: 0,
+          hasMore: false,
+          error: "Space not found",
+        },
+        404
+      );
+    }
+
+    const rawLimit = Number(c.req.query("limit") ?? DEFAULT_SPACE_FEED_ITEMS);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(Math.trunc(rawLimit), DEFAULT_SPACE_FEED_ITEMS))
+      : DEFAULT_SPACE_FEED_ITEMS;
+
+    let visibleFeed = space.feed;
+    if (portKind === "remote") {
+      const unlocked = localUnlock.isRequestLocalUnlocked(c);
+      const checked = redactSpaceFeedForRemote(space, { allowLocalSpaces: unlocked });
+      if (checked.blocked) {
+        return c.json(
+          {
+            ok: false,
+            spaceKey: space.spaceKey,
+            feed: [],
+            totalCount: 0,
+            hasMore: false,
+            locked: true,
+            error: "Private local Space feed requires local access or unlock.",
+          },
+          403
+        );
+      }
+      if (unlocked) {
+        c.header("Cache-Control", "no-store");
+      }
+      visibleFeed = checked.feed;
+    }
+
+    const totalCount = visibleFeed.length;
+    const sliced = totalCount > limit ? visibleFeed.slice(-limit) : visibleFeed;
+    return c.json({
+      ok: true,
+      spaceKey: space.spaceKey,
+      feed: sliced,
+      totalCount,
+      hasMore: totalCount > sliced.length,
+      updatedAt: space.updatedAt,
+    });
+  });
 
   app.post("/api/spaces/create", async (c) => {
     const body = await c.req.json().catch(() => null);
