@@ -20,11 +20,13 @@ const BANNER_ART_RE = /[▄▀█]{2,}/;
 const BANNER_META_RE = /^(?:Antigravity CLI\s+\d|Gemini API key\b|~\/|\/Users\/)/;
 const LIVE_FOOTER_RE = /^(?:●|•|\*)\s*Live\s+\d{1,2}:\d{2}\b/;
 const MODEL_STATUS_RE = /^(?:Gemini|Claude|GPT|Codex)\b.*(?:·\s*ctx\s+\d+%|ctx\s+\d+%)/i;
-const THOUGHT_CHROME_RE = /^○\s+Thought\s+for\b/i;
+const THOUGHT_CHROME_RE = /^[○●▸▾]\s+Thought\s+for\b/i;
 const TOOL_CHROME_RE =
-  /^●\s+(?:Explored|Exploring|Ran|Running|Edited|Editing|Wrote|Writing|Read|Reading|Spawned|Spawning|Searched|Searching|Listed|Listing|Checked|Checking|Called|Calling|Updated|Updating|Created|Creating|Deleted|Deleting|Fixed|Fixing|Built|Building|Fetched|Fetching|Analyzed|Analyzing|Completed|Started|Waiting)\b/;
+  /^[●○]\s+(?:Explored|Exploring|Ran|Running|Edited|Editing|Wrote|Writing|Read|Reading|Spawned|Spawning|Searched|Searching|Listed|Listing|Checked|Checking|Called|Calling|Updated|Updating|Created|Creating|Deleted|Deleting|Fixed|Fixing|Built|Building|Fetched|Fetching|Analyzed|Analyzing|Completed|Started|Waiting|Killed|Killing)\b/;
 const MORE_ACTIONS_RE = /^…\s+\d+\s+more\s+actions?\b/i;
 const SUBTREE_CHROME_RE = /^\s*⎿\s*/;
+const TIP_CHROME_RE = /^\s*(?:[└╰⎿]\s*Tip:\s|Tip:\s+(?:Press|Use|Run|Type)\s)/i;
+const BG_TASK_CHROME_RE = /^\s*●\s+(?:\[\d{2}:\d{2}:\d{2}\]\s|Agent\()/;
 const CTRL_EXPAND_ONLY_RE = /^\s*\(ctrl\+o\s+to\s+expand\)\s*$/i;
 const CTRL_EXPAND_TRAIL_RE = /\s*\(ctrl\+o\s+to\s+expand\)\s*$/i;
 const CHECKLIST_ITEM_RE = /^\s{2,}[●○✓✗]\s+\S/;
@@ -129,7 +131,13 @@ function isChromeLine(trimmed: string): boolean {
   if (BANNER_ART_RE.test(trimmed) || BANNER_META_RE.test(trimmed)) return true;
   if (SHELL_PROMPT_RE.test(trimmed)) return true;
   if (LIVE_FOOTER_RE.test(trimmed) || MODEL_STATUS_RE.test(trimmed)) return true;
-  if (MORE_ACTIONS_RE.test(trimmed) || SUBTREE_CHROME_RE.test(trimmed) || CTRL_EXPAND_ONLY_RE.test(trimmed)) {
+  if (
+    MORE_ACTIONS_RE.test(trimmed) ||
+    SUBTREE_CHROME_RE.test(trimmed) ||
+    TIP_CHROME_RE.test(trimmed) ||
+    BG_TASK_CHROME_RE.test(trimmed) ||
+    CTRL_EXPAND_ONLY_RE.test(trimmed)
+  ) {
     return true;
   }
   if (STEP_STATUS_RE.test(trimmed)) return true;
@@ -214,6 +222,8 @@ function stripBottomPromptChrome(lines: ReadonlyArray<string>): string[] {
       isRuleOrBorder(t) ||
       SPINNER_LINE_RE.test(t) ||
       SUBTREE_CHROME_RE.test(raw) ||
+      TIP_CHROME_RE.test(raw) ||
+      BG_TASK_CHROME_RE.test(raw) ||
       CHECKLIST_ITEM_RE.test(raw) ||
       STEP_STATUS_RE.test(t)
     ) {

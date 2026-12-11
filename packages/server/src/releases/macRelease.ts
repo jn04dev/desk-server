@@ -5,9 +5,11 @@ import path from "node:path";
 import { Schema } from "effect";
 import type { Hono } from "hono";
 import {
+  MAC_RELEASE_BUNDLE_ID,
   MAC_RELEASE_DOWNLOAD_PATH,
   MAX_MAC_RELEASE_BYTES,
-  MacReleaseManifest,
+  createMacReleaseManifestSchema,
+  type MacReleaseManifest,
   type MacReleaseResponse,
 } from "@desk-v2/schema";
 import type { DeskConfig } from "../config.js";
@@ -51,9 +53,18 @@ export function resolveMacReleaseDir(cfg: Pick<DeskConfig, "stateDir" | "release
   return path.resolve(path.join(cfg.stateDir, "releases", "mac"));
 }
 
+export function resolveMacReleaseBundleId(cfg: Pick<DeskConfig, "releases">): string {
+  const configured = cfg.releases?.macBundleId?.trim();
+  if (configured) return configured;
+  const envId = process.env.DESK_MAC_BUNDLE_ID?.trim();
+  if (envId) return envId;
+  return MAC_RELEASE_BUNDLE_ID;
+}
+
 function readManifestFromDir(
   rootReal: string,
-  warn: (message: string) => void
+  warn: (message: string) => void,
+  manifestSchema: ReturnType<typeof createMacReleaseManifestSchema>
 ): MacReleaseManifest | null {
   const manifestPath = path.join(rootReal, "latest.json");
   const flags =
@@ -106,7 +117,7 @@ function readManifestFromDir(
     return null;
   }
 
-  const decoded = Schema.decodeUnknownEither(MacReleaseManifest)(parsed);
+  const decoded = Schema.decodeUnknownEither(manifestSchema)(parsed);
   if (decoded._tag === "Left") {
     warn("Ignoring latest.json: schema validation failed");
     return null;
@@ -206,9 +217,11 @@ function createArchiveWebStream(
 
 export function createMacReleaseService(
   releaseDir: string,
-  opts: { readonly onWarn?: (message: string) => void } = {}
+  opts: { readonly onWarn?: (message: string) => void; readonly expectedBundleId?: string } = {}
 ): MacReleaseServiceApi {
   const resolvedDir = path.resolve(releaseDir);
+  const expectedBundleId = opts.expectedBundleId?.trim() || MAC_RELEASE_BUNDLE_ID;
+  const manifestSchema = createMacReleaseManifestSchema(expectedBundleId);
   const warn = (message: string) => {
     if (opts.onWarn) {
       opts.onWarn(message);
@@ -280,7 +293,7 @@ export function createMacReleaseService(
       return null;
     }
 
-    const manifest = readManifestFromDir(rootReal, warn);
+    const manifest = readManifestFromDir(rootReal, warn, manifestSchema);
     if (!manifest) return null;
 
     const candidate = path.join(rootReal, manifest.filename);

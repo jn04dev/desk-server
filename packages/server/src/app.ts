@@ -62,6 +62,7 @@ import { isLocalRecord } from "./privacy.js";
 import {
   createMacReleaseService,
   registerMacReleaseRoutes,
+  resolveMacReleaseBundleId,
   resolveMacReleaseDir,
   type MacReleaseServiceApi,
 } from "./releases/macRelease.js";
@@ -204,7 +205,10 @@ export function createDeskServer(
       : undefined,
   };
   const macReleases: MacReleaseServiceApi =
-    deps.macReleases ?? createMacReleaseService(resolveMacReleaseDir(deps.cfg));
+    deps.macReleases ??
+    createMacReleaseService(resolveMacReleaseDir(deps.cfg), {
+      expectedBundleId: resolveMacReleaseBundleId(deps.cfg),
+    });
   const filePreview: FilePreviewServiceApi =
     deps.filePreview ??
     createFilePreviewService({
