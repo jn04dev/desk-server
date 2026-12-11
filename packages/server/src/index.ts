@@ -43,6 +43,7 @@ import { createVoiceDiagnosticsLogger } from "./voice/voiceDiagnostics.js";
 
 export * from "./privacy.js";
 export * from "./remotePrivacy.js";
+export * from "./snapshotDelta.js";
 export * from "./config.js";
 export * from "./configPersistence.js";
 export * from "./http/securitySettingsRoutes.js";

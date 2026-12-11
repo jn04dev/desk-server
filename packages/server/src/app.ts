@@ -67,6 +67,11 @@ import {
   REMOTE_REDACTED_ARTIFACT_TITLE,
 } from "./remotePrivacy.js";
 import {
+  parseActiveSpaceParam,
+  parseDeskCapabilities,
+  projectSnapshotForLazyFeeds,
+} from "./snapshotDelta.js";
+import {
   createHardwareAuthController,
   type HardwareAuthController,
 } from "./security/cryptoAuth.js";
@@ -236,12 +241,20 @@ export function createDeskServer(
   const findPaneOwner = (paneId: string) =>
     latestSnapshot.spaces.find((s) => s.panes.some((p) => p.paneId === paneId));
 
-  const clientSnapshot = (snap: DeskSnapshot, localUnlocked = false): DeskSnapshot =>
-    enforceSnapshotByteBudget(
+  const clientSnapshot = (
+    snap: DeskSnapshot,
+    localUnlocked = false,
+    clientOpts?: { readonly lazyFeeds?: boolean; readonly activeSpaceKey?: string | null }
+  ): DeskSnapshot => {
+    const base =
       portKind === "remote"
         ? redactSnapshotForRemote(snap, { allowLocalSpaces: localUnlocked })
-        : { ...snap, portKind: "local" }
-    );
+        : { ...snap, portKind: "local" as const };
+    const projected = clientOpts?.lazyFeeds
+      ? projectSnapshotForLazyFeeds(base, clientOpts.activeSpaceKey)
+      : base;
+    return enforceSnapshotByteBudget(projected);
+  };
 
   let refreshInFlight: Promise<DeskSnapshot> | null = null;
   const pendingFastFeedSpaces = new Set<string>();
@@ -431,7 +444,7 @@ export function createDeskServer(
       c.header("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, DELETE, OPTIONS");
       c.header(
         "Access-Control-Allow-Headers",
-        "Content-Type, Authorization, Range, If-Range, X-Desk-Local-Unlock, X-Desk-Biometric-Challenge, X-Desk-Biometric-Signature"
+        "Content-Type, Authorization, Range, If-Range, X-Desk-Local-Unlock, X-Desk-Biometric-Challenge, X-Desk-Biometric-Signature, X-Desk-Capabilities"
       );
       c.header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length, ETag, Last-Modified");
       if (c.req.method === "OPTIONS") {
@@ -558,7 +571,16 @@ export function createDeskServer(
     if (portKind === "remote" && unlocked) {
       c.header("Cache-Control", "no-store");
     }
-    return c.json(clientSnapshot(latestSnapshot, unlocked));
+    const reqUrl = new URL(c.req.url, "http://127.0.0.1");
+    const caps = parseDeskCapabilities(normalizeHeaders(c.req.raw.headers), reqUrl.searchParams);
+    const activeSpaceKey = parseActiveSpaceParam(reqUrl.searchParams);
+    return c.json(
+      clientSnapshot(
+        latestSnapshot,
+        unlocked,
+        caps.lazyFeeds ? { lazyFeeds: true, activeSpaceKey } : undefined
+      )
+    );
   });
 
   registerMacReleaseRoutes(app, macReleases);
