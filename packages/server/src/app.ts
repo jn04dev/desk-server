@@ -153,6 +153,7 @@ export function createDeskServer(
     wsVolatileTelemetryThrottleMs?: number;
     wsClock?: () => number;
     memoryMonitorIntervalMs?: number;
+    maxConcurrentMediaStreams?: number;
   } = {}
 ): DeskServerHandle {
   const portKind: PortKind = opts.portKind ?? "local";
@@ -427,11 +428,12 @@ export function createDeskServer(
     const reqOrigin = typeof hdrs.origin === "string" ? hdrs.origin : "";
     if (portKind === "local" && reqOrigin && deps.cfg.devOrigins.includes(reqOrigin)) {
       c.header("Access-Control-Allow-Origin", reqOrigin);
-      c.header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
+      c.header("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, DELETE, OPTIONS");
       c.header(
         "Access-Control-Allow-Headers",
-        "Content-Type, Authorization, X-Desk-Local-Unlock, X-Desk-Biometric-Challenge, X-Desk-Biometric-Signature"
+        "Content-Type, Authorization, Range, If-Range, X-Desk-Local-Unlock, X-Desk-Biometric-Challenge, X-Desk-Biometric-Signature"
       );
+      c.header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length, ETag, Last-Modified");
       if (c.req.method === "OPTIONS") {
         return c.body(null, 204);
       }
@@ -501,6 +503,7 @@ export function createDeskServer(
     store: deps.store,
     filePreview,
     localUnlock,
+    maxConcurrentMediaStreams: opts.maxConcurrentMediaStreams,
     isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
       deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
   });
