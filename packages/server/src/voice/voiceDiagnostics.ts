@@ -1,11 +1,20 @@
 import crypto from "node:crypto";
-import type { DecisionCard, DeskSnapshot, Space, VoicePendingConfirm } from "@desk-v2/schema";
+import {
+  VOICE_DTX_CAPABILITY,
+  type DecisionCard,
+  type DeskSnapshot,
+  type Space,
+  type VoicePendingConfirm,
+} from "@desk-v2/schema";
 import { hideCredentials, isLocalRecord, refuseControlChars, sanitizeForDisplay, stripAnsi } from "../privacy.js";
 import type { EventStoreApi } from "../store/sqlite.js";
 import type { VoiceEngine, VoiceEngineStats } from "./engines.js";
 
 const CONFIRM_TTL_MS = 60_000;
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const MAX_CAPABILITY_TOKENS = 16;
+const CAPABILITY_TOKEN_RE = /^[a-z0-9._-]{1,64}$/;
+export const SUPPORTED_VOICE_CAPABILITIES: ReadonlyArray<string> = [VOICE_DTX_CAPABILITY];
 
 export interface VoiceClientMetadata {
   readonly userAgent?: string;
@@ -83,6 +92,54 @@ export function mergeVoiceClientMeta(
     clientVersion: override?.clientVersion ?? base?.clientVersion,
     clientBuild: override?.clientBuild ?? base?.clientBuild,
   });
+}
+
+export function parseVoiceCapabilities(raw: string | ReadonlyArray<string> | null | undefined): string[] {
+  if (!raw) return [];
+  const pieces = Array.isArray(raw) ? raw : [raw];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const piece of pieces) {
+    if (typeof piece !== "string") continue;
+    for (const part of piece.split(",")) {
+      const token = part.trim().toLowerCase();
+      if (!token || !CAPABILITY_TOKEN_RE.test(token) || seen.has(token)) continue;
+      seen.add(token);
+      out.push(token);
+      if (out.length >= MAX_CAPABILITY_TOKENS) return out;
+    }
+  }
+  return out;
+}
+
+export function extractVoiceRequestedCapabilities(
+  headers?: Record<string, string | string[] | undefined>,
+  rawUrl?: string
+): string[] {
+  const tokens: string[] = [];
+  if (headers) {
+    const hdrVal = readHeaderValue(headers, "x-desk-capabilities");
+    if (hdrVal) tokens.push(hdrVal);
+  }
+  if (rawUrl && rawUrl.includes("?")) {
+    try {
+      const qs = new URL(rawUrl, "http://127.0.0.1").searchParams;
+      for (const val of qs.getAll("caps")) {
+        if (val) tokens.push(val);
+      }
+    } catch {
+      // ignore malformed URL query
+    }
+  }
+  return parseVoiceCapabilities(tokens);
+}
+
+export function negotiateVoiceCapabilities(
+  requested?: ReadonlyArray<string> | null
+): string[] {
+  if (!requested || requested.length === 0) return [];
+  const requestedSet = new Set(parseVoiceCapabilities(requested));
+  return SUPPORTED_VOICE_CAPABILITIES.filter((cap) => requestedSet.has(cap));
 }
 
 export interface VoiceDiagnosticEntry {

@@ -33,6 +33,8 @@ import {
 import {
   createVoiceConfirmationBook,
   createVoiceDiagnosticsLogger,
+  negotiateVoiceCapabilities,
+  parseVoiceCapabilities,
   resolveSpaceTarget,
   sanitizeVoiceClientMeta,
   type VoiceClientMetadata,
@@ -57,7 +59,8 @@ export interface VoiceServiceApi {
     body: Record<string, unknown>,
     origin: string,
     portKind: PortKind,
-    clientMeta?: VoiceClientMetadata
+    clientMeta?: VoiceClientMetadata,
+    requestedCapabilities?: ReadonlyArray<string>
   ) => Promise<Record<string, unknown>>;
   readonly consumeTicket: (
     ticket: string,
@@ -68,7 +71,8 @@ export interface VoiceServiceApi {
     ws: WebSocket,
     ticket: VoiceTicketRecord,
     liveCheck?: () => boolean,
-    wsClientMeta?: VoiceClientMetadata
+    wsClientMeta?: VoiceClientMetadata,
+    wsRequestedCapabilities?: ReadonlyArray<string>
   ) => void;
   readonly revokeOrigin: (origin: string) => void;
   readonly getActiveSessionCount?: () => number;
@@ -253,10 +257,12 @@ export function makeVoiceService(opts: {
       };
     },
 
-    async handlePost(body, origin, portKind, clientMeta) {
+    async handlePost(body, origin, portKind, clientMeta, requestedCapabilities) {
       const action = String(body.action ?? "session");
       const blockLocal = portKind === "remote" || isCloudVoiceConfigured();
       const safeClientMeta = sanitizeVoiceClientMeta(clientMeta);
+      const safeRequestedCaps = parseVoiceCapabilities(requestedCapabilities);
+      const negotiatedCaps = negotiateVoiceCapabilities(safeRequestedCaps);
       if (action === "session") {
         if (!opts.cfg.enabled || stopping) {
           logger.log({
@@ -416,6 +422,7 @@ export function makeVoiceService(opts: {
           takeover,
           sessionId,
           ...(safeClientMeta ? { clientMeta: safeClientMeta } : {}),
+          ...(safeRequestedCaps.length > 0 ? { requestedCapabilities: safeRequestedCaps } : {}),
         });
         logger.log({
           kind: "voice_session_requested",
@@ -428,6 +435,7 @@ export function makeVoiceService(opts: {
             mode,
             targetPaneId: target?.paneId ?? null,
             takeover,
+            ...(negotiatedCaps.length > 0 ? { capabilities: negotiatedCaps } : {}),
             ...(safeClientMeta ?? {}),
           },
         });
@@ -440,6 +448,7 @@ export function makeVoiceService(opts: {
           engine: await engineFactory(opts.cfg).status(true),
           target,
           idleResetS: opts.cfg.idleResetS,
+          ...(negotiatedCaps.length > 0 ? { capabilities: negotiatedCaps } : {}),
         };
       }
       if (action === "stop" || action === "restore_audio") {
@@ -617,7 +626,7 @@ export function makeVoiceService(opts: {
       return rec;
     },
 
-    attachSession(ws, ticket, liveCheck, wsClientMeta) {
+    attachSession(ws, ticket, liveCheck, wsClientMeta, wsRequestedCapabilities) {
       if (stopping || sessions.size >= MAX_SESSIONS) {
         logger.log({
           kind: "voice_session_rejected",
@@ -633,6 +642,7 @@ export function makeVoiceService(opts: {
         ws,
         ticket,
         wsClientMeta: sanitizeVoiceClientMeta(wsClientMeta),
+        wsRequestedCapabilities: parseVoiceCapabilities(wsRequestedCapabilities),
         cfg: opts.cfg,
         userName: opts.userName,
         clock,

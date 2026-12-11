@@ -21,7 +21,7 @@ import {
   type SecurityGuardApi,
 } from "../security/guard.js";
 import type { VoiceServiceApi } from "../voice/hub.js";
-import { extractVoiceClientMeta } from "../voice/voiceDiagnostics.js";
+import { extractVoiceClientMeta, extractVoiceRequestedCapabilities } from "../voice/voiceDiagnostics.js";
 import type { LocalUnlockController } from "./deviceAuthRoutes.js";
 import { checkRemoteTerminalInputPolicy, PANE_ID_RE } from "./terminalRoutes.js";
 
@@ -493,8 +493,9 @@ export function attachDeskWebSockets(
       }
       const liveCheck = makeLiveCheck(hdrs, checked.right.deviceId);
       const wsClientMeta = extractVoiceClientMeta(hdrs);
+      const wsRequestedCaps = extractVoiceRequestedCapabilities(hdrs, req.url);
       voiceWss.handleUpgrade(req, socket, head, (ws) => {
-        voice.attachSession(ws, ticketRec, liveCheck, wsClientMeta);
+        voice.attachSession(ws, ticketRec, liveCheck, wsClientMeta, wsRequestedCaps);
       });
       return;
     }
