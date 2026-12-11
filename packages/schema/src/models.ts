@@ -135,6 +135,8 @@ export const Space = Schema.Struct({
   lastLine: Schema.optional(Schema.NullOr(Schema.String)),
   gitBranch: Schema.optional(Schema.NullOr(Schema.String)),
   queuedPrompts: Schema.optional(Schema.Array(QueuedPromptItem)),
+  feedTotalCount: Schema.optional(Schema.Number),
+  feedTruncated: Schema.optional(Schema.Boolean),
 });
 export type Space = typeof Space.Type;
 

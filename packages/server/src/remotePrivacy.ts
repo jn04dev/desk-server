@@ -30,7 +30,7 @@ import {
   scrubLinearError,
   scrubLinearName,
 } from "./adapters/linearRoadmapParser.js";
-import { isLocalRecord, summarizePlainEnglish } from "./privacy.js";
+import { hideCredentials, isLocalRecord, summarizePlainEnglish } from "./privacy.js";
 
 export const REMOTE_REDACTED_PRIVATE_SPACE_LABEL = "Private Space";
 
@@ -540,12 +540,37 @@ export function redactSnapshotForRemote(
 
 export function redactTerminalForRemote(res: TerminalReadResponse, spaceIsLocal: boolean): TerminalReadResponse {
   if (!res.ok) return res;
-  if (!spaceIsLocal) return res;
+  if (!spaceIsLocal) {
+    const scrubbed = hideCredentials(res.lines);
+    return scrubbed === res.lines ? res : { ...res, lines: scrubbed };
+  }
   return {
     ok: true,
     paneId: res.paneId,
     lines: REMOTE_REDACTED_TERMINAL_TEXT,
     local: true,
+  };
+}
+
+/**
+ * Redacts a single Space's feed for `GET /api/spaces/:spaceKey/feed` on the remote listener.
+ * Fails closed: returns `blocked: true` whenever the Space is private (`isSpacePrivateForRemote`)
+ * and `allowLocalSpaces !== true`, and redacts individual `local !== false` feed items inside
+ * otherwise non-private Spaces while locked.
+ */
+export function redactSpaceFeedForRemote(
+  space: Space,
+  opts: { readonly allowLocalSpaces?: boolean } = {}
+): { readonly blocked: boolean; readonly feed: ReadonlyArray<FeedItem> } {
+  if (opts.allowLocalSpaces === true) {
+    return { blocked: false, feed: space.feed };
+  }
+  if (isSpacePrivateForRemote(space)) {
+    return { blocked: true, feed: [] };
+  }
+  return {
+    blocked: false,
+    feed: space.feed.map((item) => (isLocalRecord(item) ? buildRedactedFeedItem(item) : item)),
   };
 }
 

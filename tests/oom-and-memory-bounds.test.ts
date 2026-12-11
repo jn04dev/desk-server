@@ -193,12 +193,12 @@ describe("OOM root-cause fixes & bounded memory guarantees", () => {
         // ignore
       }
     });
+    healthyWs.on("message", (data, isBinary) => {
+      healthyMessages.push({ isBinary, text: data.toString("utf8") });
+    });
     await new Promise<void>((resolve, reject) => {
       healthyWs.once("open", () => resolve());
       healthyWs.once("error", reject);
-    });
-    healthyWs.on("message", (data, isBinary) => {
-      healthyMessages.push({ isBinary, text: data.toString("utf8") });
     });
 
     // Connect 1 stalled raw socket that pauses TCP reads so server send buffer backs up
@@ -236,7 +236,13 @@ describe("OOM root-cause fixes & bounded memory guarantees", () => {
     };
 
     for (let i = 0; i < 60 && srv.getWsClientCount() > 1; i++) {
-      srv.pushExternalSnapshot({ ...heavySnap, generatedAt: Date.now() + i });
+      srv.pushExternalSnapshot({
+        ...heavySnap,
+        generatedAt: Date.now() + i,
+        spaces: heavySnap.spaces.map((s, idx) =>
+          idx === 0 ? { ...s, summary: `Heavy stream tick #${i}` } : s
+        ),
+      });
       await new Promise((r) => setTimeout(r, 5));
     }
 

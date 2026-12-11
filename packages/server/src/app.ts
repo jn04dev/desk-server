@@ -38,6 +38,7 @@ import { registerAdminPageRoutes } from "./http/adminPage.js";
 import { registerAthenaRoutes } from "./http/athenaRoutes.js";
 import { registerAuditRoutes } from "./http/auditRoutes.js";
 import { registerAuthHandshakeRoutes } from "./http/authHandshakeRoutes.js";
+import { createCompressionMiddleware } from "./http/compressionMiddleware.js";
 import { registerDeviceAuthRoutes } from "./http/deviceAuthRoutes.js";
 import { registerFilePreviewRoutes } from "./http/filePreviewRoutes.js";
 import {
@@ -71,6 +72,11 @@ import {
   REMOTE_REDACTED_ARTIFACT_ERROR,
   REMOTE_REDACTED_ARTIFACT_TITLE,
 } from "./remotePrivacy.js";
+import {
+  parseActiveSpaceParam,
+  parseDeskCapabilities,
+  projectSnapshotForLazyFeeds,
+} from "./snapshotDelta.js";
 import {
   createHardwareAuthController,
   type HardwareAuthController,
@@ -155,7 +161,12 @@ export function createDeskServer(
     wsMaxPushClients?: number;
     wsMaxPushBufferedBytes?: number;
     wsMaxPushConsecutiveDrops?: number;
+    wsMaxTerminalBufferedBytes?: number;
+    wsMaxTerminalConsecutiveDrops?: number;
+    wsVolatileTelemetryThrottleMs?: number;
+    wsClock?: () => number;
     memoryMonitorIntervalMs?: number;
+    maxConcurrentMediaStreams?: number;
   } = {}
 ): DeskServerHandle {
   const portKind: PortKind = opts.portKind ?? "local";
@@ -238,12 +249,20 @@ export function createDeskServer(
   const findPaneOwner = (paneId: string) =>
     latestSnapshot.spaces.find((s) => s.panes.some((p) => p.paneId === paneId));
 
-  const clientSnapshot = (snap: DeskSnapshot, localUnlocked = false): DeskSnapshot =>
-    enforceSnapshotByteBudget(
+  const clientSnapshot = (
+    snap: DeskSnapshot,
+    localUnlocked = false,
+    clientOpts?: { readonly lazyFeeds?: boolean; readonly activeSpaceKey?: string | null }
+  ): DeskSnapshot => {
+    const base =
       portKind === "remote"
         ? redactSnapshotForRemote(snap, { allowLocalSpaces: localUnlocked })
-        : { ...snap, portKind: "local" }
-    );
+        : { ...snap, portKind: "local" as const };
+    const projected = clientOpts?.lazyFeeds
+      ? projectSnapshotForLazyFeeds(base, clientOpts.activeSpaceKey)
+      : base;
+    return enforceSnapshotByteBudget(projected);
+  };
 
   let refreshInFlight: Promise<DeskSnapshot> | null = null;
   const pendingFastFeedSpaces = new Set<string>();
@@ -418,6 +437,9 @@ export function createDeskServer(
 
   const app = new Hono();
 
+  // RFC 9110 HTTP gzip/deflate compression across API and HTML routes
+  app.use("*", createCompressionMiddleware());
+
   // Security guard middleware on all /api/* routes
   app.use("/api/*", async (c, next) => {
     if (stopping) {
@@ -427,14 +449,14 @@ export function createDeskServer(
     const reqOrigin = typeof hdrs.origin === "string" ? hdrs.origin : "";
     if (portKind === "local" && reqOrigin && deps.cfg.devOrigins.includes(reqOrigin)) {
       c.header("Access-Control-Allow-Origin", reqOrigin);
-      c.header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
+      c.header("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, DELETE, OPTIONS");
       c.header(
         "Access-Control-Allow-Headers",
-        "Content-Type, Authorization, X-Desk-Local-Unlock, X-Desk-Biometric-Challenge, X-Desk-Biometric-Signature, If-None-Match, X-Desk-Capabilities, X-Desk-Sample-Rate, X-Desk-Condition"
+        "Content-Type, Authorization, Range, If-Range, If-None-Match, X-Desk-Local-Unlock, X-Desk-Biometric-Challenge, X-Desk-Biometric-Signature, X-Desk-Capabilities, X-Desk-Sample-Rate, X-Desk-Condition"
       );
       c.header(
         "Access-Control-Expose-Headers",
-        "ETag, X-Desk-Artifact-Id, X-Desk-Artifact-Kind, X-Desk-Artifact-Title, X-Desk-Artifact-Local, X-Desk-Payload-Format"
+        "Content-Range, Accept-Ranges, Content-Length, ETag, Last-Modified, X-Desk-Artifact-Id, X-Desk-Artifact-Kind, X-Desk-Artifact-Title, X-Desk-Artifact-Local, X-Desk-Payload-Format"
       );
       if (c.req.method === "OPTIONS") {
         return c.body(null, 204);
@@ -505,6 +527,7 @@ export function createDeskServer(
     store: deps.store,
     filePreview,
     localUnlock,
+    maxConcurrentMediaStreams: opts.maxConcurrentMediaStreams,
     isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
       deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
   });
@@ -559,7 +582,16 @@ export function createDeskServer(
     if (portKind === "remote" && unlocked) {
       c.header("Cache-Control", "no-store");
     }
-    return c.json(clientSnapshot(latestSnapshot, unlocked));
+    const reqUrl = new URL(c.req.url, "http://127.0.0.1");
+    const caps = parseDeskCapabilities(normalizeHeaders(c.req.raw.headers), reqUrl.searchParams);
+    const activeSpaceKey = parseActiveSpaceParam(reqUrl.searchParams);
+    return c.json(
+      clientSnapshot(
+        latestSnapshot,
+        unlocked,
+        caps.lazyFeeds ? { lazyFeeds: true, activeSpaceKey } : undefined
+      )
+    );
   });
 
   registerMacReleaseRoutes(app, macReleases);
@@ -887,6 +919,10 @@ export function createDeskServer(
     maxPushClients: opts.wsMaxPushClients,
     maxPushBufferedBytes: opts.wsMaxPushBufferedBytes,
     maxPushConsecutiveDrops: opts.wsMaxPushConsecutiveDrops,
+    maxTerminalBufferedBytes: opts.wsMaxTerminalBufferedBytes,
+    maxTerminalConsecutiveDrops: opts.wsMaxTerminalConsecutiveDrops,
+    volatileTelemetryThrottleMs: opts.wsVolatileTelemetryThrottleMs,
+    clock: opts.wsClock,
   });
 
   const pollTimer = pollMs > 0 ? setInterval(() => triggerRefresh(), pollMs) : null;
