@@ -10,6 +10,7 @@ import {
   type WsSnapshotDeltaMessage,
 } from "@desk-v2/schema";
 import { DEFAULT_SPACE_FEED_ITEMS } from "./adapters/herdrArtifacts.js";
+import { isSpacePrivateForRemote } from "./remotePrivacy.js";
 
 export const SNAPSHOT_DELTA_FALLBACK_RATIO = 0.8;
 
@@ -183,8 +184,19 @@ export function projectSnapshotForLazyFeeds(
   };
 }
 
-function computeSpaceDelta(prev: Space, next: Space): SpaceFeedDelta | null {
-  if (prev === next) return null;
+function computeSpaceDelta(
+  prev: Space,
+  next: Space
+): { readonly kind: "unchanged" } | { readonly kind: "delta"; readonly delta: SpaceFeedDelta } | { readonly kind: "full_required" } {
+  if (prev === next) return { kind: "unchanged" };
+
+  // Optional non-nullable fields disappearing cannot be represented by omission in a delta.
+  if (
+    (prev.feedTotalCount !== undefined && next.feedTotalCount === undefined) ||
+    (prev.feedTruncated !== undefined && next.feedTruncated === undefined)
+  ) {
+    return { kind: "full_required" };
+  }
 
   const patch: Record<string, unknown> = { spaceKey: next.spaceKey };
   let changed = false;
@@ -328,19 +340,22 @@ function computeSpaceDelta(prev: Space, next: Space): SpaceFeedDelta | null {
     }
   }
 
-  return changed ? (patch as unknown as SpaceFeedDelta) : null;
+  return changed ? { kind: "delta", delta: patch as unknown as SpaceFeedDelta } : { kind: "unchanged" };
 }
 
 export interface ComputeSnapshotDeltaResult {
   readonly hasChanges: boolean;
-  readonly delta: WsSnapshotDeltaMessage;
+  /** `null` when `!hasChanges` OR when a removed optional field requires a full snapshot fallback. */
+  readonly delta: WsSnapshotDeltaMessage | null;
   readonly effectiveNext: DeskSnapshot;
 }
 
 /**
  * Computes a minimal `WsSnapshotDeltaMessage` transforming `prev` into `effectiveNext`.
+ * Returns `hasChanges: true, delta: null` when an optional field disappears (e.g. `security`
+ * present -> absent) and cannot be cleared via omission, signaling a clean full-snapshot fallback.
  * When `suppressLocalSpaceUpdates` is true (locked remote client), in-place changes to
- * Spaces that remain `local: true` are withheld so private activity never triggers a delta.
+ * private Spaces (`isSpacePrivateForRemote`) are withheld so private activity never triggers a delta.
  */
 export function computeSnapshotDelta(
   prev: DeskSnapshot,
@@ -358,6 +373,7 @@ export function computeSnapshotDelta(
     generatedAt: next.generatedAt,
   };
   let hasChanges = false;
+  let requiresFullSnapshot = false;
 
   if (prev.schemaVersion !== next.schemaVersion) {
     delta.schemaVersion = next.schemaVersion;
@@ -367,9 +383,13 @@ export function computeSnapshotDelta(
     delta.port = next.port;
     hasChanges = true;
   }
-  if (prev.portKind !== next.portKind && next.portKind !== undefined) {
-    delta.portKind = next.portKind;
+  if (prev.portKind !== next.portKind) {
     hasChanges = true;
+    if (next.portKind === undefined) {
+      requiresFullSnapshot = true;
+    } else {
+      delta.portKind = next.portKind;
+    }
   }
   if (prev.herdrOnline !== next.herdrOnline) {
     delta.herdrOnline = next.herdrOnline;
@@ -403,9 +423,13 @@ export function computeSnapshotDelta(
     delta.reviewQueue = next.reviewQueue ?? null;
     hasChanges = true;
   }
-  if (!jsonValueEqual(prev.security ?? null, next.security ?? null) && next.security !== undefined) {
-    delta.security = next.security;
+  if (!jsonValueEqual(prev.security ?? null, next.security ?? null)) {
     hasChanges = true;
+    if (next.security === undefined) {
+      requiresFullSnapshot = true;
+    } else {
+      delta.security = next.security;
+    }
   }
 
   const prevByKey = new Map<string, Space>();
@@ -430,13 +454,20 @@ export function computeSnapshotDelta(
       hasChanges = true;
       continue;
     }
-    if (opts.suppressLocalSpaceUpdates && prevSpace.local && nextSpace.local) {
+    if (
+      opts.suppressLocalSpaceUpdates &&
+      isSpacePrivateForRemote(prevSpace) &&
+      isSpacePrivateForRemote(nextSpace)
+    ) {
       effectiveSpaces.push(prevSpace);
       continue;
     }
-    const spaceDelta = computeSpaceDelta(prevSpace, nextSpace);
-    if (spaceDelta) {
-      updatedSpaces.push(spaceDelta);
+    const spaceDeltaRes = computeSpaceDelta(prevSpace, nextSpace);
+    if (spaceDeltaRes.kind === "full_required") {
+      requiresFullSnapshot = true;
+      hasChanges = true;
+    } else if (spaceDeltaRes.kind === "delta") {
+      updatedSpaces.push(spaceDeltaRes.delta);
       hasChanges = true;
     }
     effectiveSpaces.push(nextSpace);
@@ -466,7 +497,7 @@ export function computeSnapshotDelta(
 
   return {
     hasChanges,
-    delta: delta as unknown as WsSnapshotDeltaMessage,
+    delta: hasChanges && !requiresFullSnapshot ? (delta as unknown as WsSnapshotDeltaMessage) : null,
     effectiveNext,
   };
 }

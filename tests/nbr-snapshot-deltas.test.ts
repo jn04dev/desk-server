@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import http from "node:http";
+import net from "node:net";
 import { Effect } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
@@ -241,7 +243,13 @@ async function openWs(url: string, headers: Record<string, string>): Promise<{ w
   return { ws, collector };
 }
 
-async function startLocalAndRemoteServers(opts: { initialLockMode?: "off" | "background" } = {}) {
+async function startLocalAndRemoteServers(
+  opts: {
+    initialLockMode?: "off" | "background";
+    wsMaxPushBufferedBytes?: number;
+    wsMaxPushConsecutiveDrops?: number;
+  } = {}
+) {
   const fixture = buildDemoFixture();
   const store = createSqliteEventStore(":memory:");
   const cfg = await Effect.runPromise(
@@ -291,12 +299,24 @@ async function startLocalAndRemoteServers(opts: { initialLockMode?: "off" | "bac
 
   const localSrv = createDeskServer(
     { cfg, guard, store, securitySettings, herdr, askJake, rollover, voice },
-    { portKind: "local", pollMs: 0 }
+    {
+      portKind: "local",
+      pollMs: 0,
+      wsHeartbeatMs: 0,
+      wsMaxPushBufferedBytes: opts.wsMaxPushBufferedBytes,
+      wsMaxPushConsecutiveDrops: opts.wsMaxPushConsecutiveDrops,
+    }
   );
   localRef = localSrv;
   const remoteSrv = createDeskServer(
     { cfg, guard, store, securitySettings, herdr, askJake, rollover, voice },
-    { portKind: "remote", pollMs: 0 }
+    {
+      portKind: "remote",
+      pollMs: 0,
+      wsHeartbeatMs: 0,
+      wsMaxPushBufferedBytes: opts.wsMaxPushBufferedBytes,
+      wsMaxPushConsecutiveDrops: opts.wsMaxPushConsecutiveDrops,
+    }
   );
 
   const localPort = await listenServer(localSrv.server);
@@ -711,7 +731,7 @@ describe("NBR PR5: capability-negotiated snapshot deltas & lazy per-Space feed l
     expect(unlockedPrivBody.feed[0]!.text).toContain("Message 1 in delta");
   });
 
-  it("computeSnapshotDelta handles nullable fields transitioning to null cleanly", () => {
+  it("computeSnapshotDelta handles nullable fields transitioning to null, optional field removal fallback, and pane-level sealed suppression", () => {
     const base = makeHeavySnapshot();
     const next: DeskSnapshot = {
       ...base,
@@ -724,17 +744,246 @@ describe("NBR PR5: capability-negotiated snapshot deltas & lazy per-Space feed l
     };
     const d1 = computeSnapshotDelta(base, next, { baseSeq: 1, seq: 2 });
     expect(d1.hasChanges).toBe(true);
-    const applied1 = applySnapshotDelta(base, d1.delta);
+    expect(d1.delta).not.toBeNull();
+    const applied1 = applySnapshotDelta(base, d1.delta!);
     expect(applied1.herdrError).toBe("temporary glitch");
     expect(applied1.reviewQueue).toBeNull();
     expect(applied1.spaces[0]!.ctxPct).toBeNull();
     expect(applied1.spaces[0]!.lastLine).toBeNull();
     expect(applied1.spaces[0]!.gitBranch).toBeNull();
 
-    // And clearing herdrError back to null
+    // Clearing herdrError back to null
     const next2: DeskSnapshot = { ...next, generatedAt: next.generatedAt + 500, herdrError: null };
     const d2 = computeSnapshotDelta(next, next2, { baseSeq: 2, seq: 3 });
     expect(d2.hasChanges).toBe(true);
-    expect(applySnapshotDelta(applied1, d2.delta).herdrError).toBeNull();
+    expect(d2.delta).not.toBeNull();
+    expect(applySnapshotDelta(applied1, d2.delta!).herdrError).toBeNull();
+
+    // Astra MEDIUM #1: removing an optional top-level field (security present -> absent) must fall back cleanly to null delta (full snapshot)
+    const { security: _omittedSecurity, ...withoutSecurity } = next2;
+    const nextNoSecurity: DeskSnapshot = { ...withoutSecurity, generatedAt: next2.generatedAt + 500 };
+    const dSecurityRemoved = computeSnapshotDelta(next2, nextNoSecurity, { baseSeq: 3, seq: 4 });
+    expect(dSecurityRemoved.hasChanges).toBe(true);
+    expect(dSecurityRemoved.delta).toBeNull();
+    expect(dSecurityRemoved.effectiveNext.security).toBeUndefined();
+
+    // Opus MEDIUM #3: pane-level sealed Space (space.local=false, panes[0].local=true) is suppressed when suppressLocalSpaceUpdates=true
+    const paneSealedBase: DeskSnapshot = {
+      ...base,
+      spaces: base.spaces.map((s, idx) =>
+        idx === 4
+          ? {
+              ...s,
+              local: false,
+              panes: s.panes.map((p) => ({ ...p, local: true })),
+            }
+          : s
+      ),
+    };
+    const paneSealedNext: DeskSnapshot = {
+      ...paneSealedBase,
+      generatedAt: paneSealedBase.generatedAt + 500,
+      spaces: paneSealedBase.spaces.map((s, idx) =>
+        idx === 4
+          ? {
+              ...s,
+              summary: "Secret pane update",
+              updatedAt: paneSealedBase.generatedAt + 500,
+            }
+          : s
+      ),
+    };
+    const dPaneSealed = computeSnapshotDelta(paneSealedBase, paneSealedNext, {
+      baseSeq: 1,
+      seq: 2,
+      suppressLocalSpaceUpdates: true,
+    });
+    expect(dPaneSealed.hasChanges).toBe(false);
+    expect(dPaneSealed.delta).toBeNull();
+  });
+
+  it("Astra HIGH #1: closes/terminates a backed-up remote client immediately on relock instead of dropping the redacted snapshot", async () => {
+    const maxBuf = 128 * 1024;
+    const { remoteSrv, remotePort, securitySettings, remoteHeaders } = await startLocalAndRemoteServers({
+      initialLockMode: "off",
+      wsMaxPushBufferedBytes: maxBuf,
+      wsMaxPushConsecutiveDrops: 50,
+    });
+
+    const initialSnap = makeHeavySnapshot({ port: remotePort, portKind: "remote", includePrivate: true });
+    remoteSrv.pushExternalSnapshot(initialSnap);
+
+    // Open a paused raw WS socket on the remote port so its TCP receive buffer backs up
+    const pausedSock = await new Promise<net.Socket>((resolve, reject) => {
+      const sock = net.createConnection({ host: "127.0.0.1", port: remotePort }, () => {
+        const key = crypto.randomBytes(16).toString("base64");
+        sock.write(
+          [
+            `GET /api/ws?caps=${CAP_SNAPSHOT_DELTA_V1} HTTP/1.1`,
+            `Host: ${remoteHeaders.Host}`,
+            `Tailscale-User-Login: ${remoteHeaders["Tailscale-User-Login"]}`,
+            `Authorization: ${remoteHeaders.Authorization}`,
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            `Sec-WebSocket-Key: ${key}`,
+            "Sec-WebSocket-Version: 13",
+            "",
+            "",
+          ].join("\r\n")
+        );
+      });
+      let headerBuf = "";
+      const onData = (chunk: Buffer) => {
+        headerBuf += chunk.toString("latin1");
+        if (headerBuf.includes("\r\n\r\n")) {
+          sock.off("data", onData);
+          if (!headerBuf.startsWith("HTTP/1.1 101")) {
+            sock.destroy();
+            reject(new Error(`WS upgrade failed: ${headerBuf.split("\r\n")[0]}`));
+            return;
+          }
+          sock.pause();
+          resolve(sock);
+        }
+      };
+      sock.on("data", onData);
+      sock.once("error", reject);
+    });
+    cleanupHandles.push(() => {
+      try {
+        pausedSock.destroy();
+      } catch {
+        // ignore
+      }
+    });
+
+    // Wait for remote client registration
+    const waitUntil = async (fn: () => boolean, timeoutMs = 3000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (fn()) return true;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return fn();
+    };
+    expect(await waitUntil(() => remoteSrv.getWsClientCount() === 1)).toBe(true);
+
+    // Fill the paused socket's kernel send buffer past maxBuf (staying below 4*maxBuf so normal backpressure only drops)
+    // Use ~200 KB snapshots so each push adds ~200 KB once kernel buffer fills.
+    for (let i = 0; i < 20 && remoteSrv.getMaxWsBufferedBytes() <= maxBuf; i++) {
+      const stepSnap: DeskSnapshot = {
+        ...initialSnap,
+        generatedAt: initialSnap.generatedAt + (i + 1) * 1000,
+        spaces: initialSnap.spaces.map((s) => ({
+          ...s,
+          feed: makeFeedItems(`${s.spaceKey}-fill-${i}`, 80, { padBytes: 250, local: s.local }),
+        })),
+      };
+      remoteSrv.pushExternalSnapshot(stepSnap);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    expect(remoteSrv.getWsClientCount()).toBe(1);
+    expect(remoteSrv.getMaxWsBufferedBytes()).toBeGreaterThan(maxBuf);
+
+    // Now relock ("off" -> "background"): must immediately close/terminate the backed-up remote client (never silently drop!)
+    securitySettings.updateLocalLockMode("background");
+    expect(await waitUntil(() => remoteSrv.getWsClientCount() === 0)).toBe(true);
+  });
+
+  it("Astra HIGH #2 + Opus MEDIUM #1: rapid client-triggered resync/select_space frames obey backpressure cap and terminate stalled clients", async () => {
+    const { localSrv, localPort } = await startLocalAndRemoteServers({
+      wsMaxPushBufferedBytes: 2048,
+      wsMaxPushConsecutiveDrops: 3,
+    });
+
+    const heavySnap = makeHeavySnapshot({ port: localPort });
+    localSrv.pushExternalSnapshot(heavySnap);
+
+    const encodeMaskedClientTextFrame = (text: string): Buffer => {
+      const payload = Buffer.from(text, "utf8");
+      const mask = crypto.randomBytes(4);
+      const len = payload.length;
+      const header =
+        len < 126
+          ? Buffer.from([0x81, 0x80 | len])
+          : Buffer.from([0x81, 0x80 | 126, (len >> 8) & 0xff, len & 0xff]);
+      const masked = Buffer.alloc(len);
+      for (let i = 0; i < len; i++) {
+        masked[i] = payload[i]! ^ mask[i % 4]!;
+      }
+      return Buffer.concat([header, mask, masked]);
+    };
+
+    const pausedSock = await new Promise<net.Socket>((resolve, reject) => {
+      const sock = net.createConnection({ host: "127.0.0.1", port: localPort }, () => {
+        const key = crypto.randomBytes(16).toString("base64");
+        sock.write(
+          [
+            `GET /api/ws?caps=${CAP_SNAPSHOT_DELTA_V1},${CAP_LAZY_FEEDS_V1}&activeSpace=alpha HTTP/1.1`,
+            `Host: 127.0.0.1:${localPort}`,
+            `Origin: http://127.0.0.1:${localPort}`,
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            `Sec-WebSocket-Key: ${key}`,
+            "Sec-WebSocket-Version: 13",
+            "",
+            "",
+          ].join("\r\n")
+        );
+      });
+      let headerBuf = "";
+      const onData = (chunk: Buffer) => {
+        headerBuf += chunk.toString("latin1");
+        if (headerBuf.includes("\r\n\r\n")) {
+          sock.off("data", onData);
+          if (!headerBuf.startsWith("HTTP/1.1 101")) {
+            sock.destroy();
+            reject(new Error(`WS upgrade failed: ${headerBuf.split("\r\n")[0]}`));
+            return;
+          }
+          sock.pause();
+          resolve(sock);
+        }
+      };
+      sock.on("data", onData);
+      sock.once("error", reject);
+    });
+    cleanupHandles.push(() => {
+      try {
+        pausedSock.destroy();
+      } catch {
+        // ignore
+      }
+    });
+
+    const waitUntil = async (fn: () => boolean, timeoutMs = 4000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (fn()) return true;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return fn();
+    };
+    expect(await waitUntil(() => localSrv.getWsClientCount() === 1)).toBe(true);
+
+    // Spam rapid resync and select_space frames without draining socket reads:
+    // backpressure guard must terminate the stalled client instead of queuing unbounded frames.
+    const frames = [
+      encodeMaskedClientTextFrame(JSON.stringify({ type: "resync" })),
+      encodeMaskedClientTextFrame(JSON.stringify({ type: "select_space", spaceKey: "beta" })),
+      encodeMaskedClientTextFrame(JSON.stringify({ type: "select_space", spaceKey: "gamma" })),
+    ];
+    for (let i = 0; i < 40 && localSrv.getWsClientCount() > 0; i++) {
+      try {
+        pausedSock.write(frames[i % frames.length]!);
+      } catch {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    expect(await waitUntil(() => localSrv.getWsClientCount() === 0)).toBe(true);
+    expect(localSrv.getMaxWsBufferedBytes()).toBe(0);
   });
 });
