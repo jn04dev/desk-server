@@ -193,12 +193,12 @@ describe("OOM root-cause fixes & bounded memory guarantees", () => {
         // ignore
       }
     });
+    healthyWs.on("message", (data, isBinary) => {
+      healthyMessages.push({ isBinary, text: data.toString("utf8") });
+    });
     await new Promise<void>((resolve, reject) => {
       healthyWs.once("open", () => resolve());
       healthyWs.once("error", reject);
-    });
-    healthyWs.on("message", (data, isBinary) => {
-      healthyMessages.push({ isBinary, text: data.toString("utf8") });
     });
 
     // Connect 1 stalled raw socket that pauses TCP reads so server send buffer backs up

@@ -39,6 +39,22 @@ export const DEFAULT_MAX_PUSH_WS_CONSECUTIVE_DROPS = 20;
 export const DEFAULT_MAX_TERMINAL_WS_BUFFERED_BYTES = 1 * 1024 * 1024;
 export const DEFAULT_MAX_TERMINAL_WS_CONSECUTIVE_DROPS = 20;
 
+/**
+ * Memory-safe RFC 7692 permessage-deflate options for JSON/text WebSockets (/api/ws, /api/terminal/:paneId/ws).
+ * - clientNoContextTakeover & serverNoContextTakeover reset the deflate/inflate sliding-window state
+ *   after each message (disabling cross-message LZ77 context retention across long-lived sockets).
+ * - serverMaxWindowBits is omitted (defaults to 15 per RFC 7692) so Apple URLSessionWebSocketTask
+ *   on macOS 15+ and iOS 18+ negotiates cleanly without rejecting explicit window-bits params.
+ */
+export const TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS: WebSocket.PerMessageDeflateOptions = {
+  zlibDeflateOptions: { level: 6, memLevel: 7 },
+  zlibInflateOptions: { chunkSize: 10 * 1024 },
+  clientNoContextTakeover: true,
+  serverNoContextTakeover: true,
+  concurrencyLimit: 10,
+  threshold: 1024,
+};
+
 export interface DeskWebSocketsApi {
   readonly broadcastSnapshot: (snap: DeskSnapshot) => void;
   readonly closeUnlockedClientsForDevice: (deviceId: string) => void;
@@ -109,6 +125,7 @@ export function attachDeskWebSockets(
   const heartbeatIntervalMs = ctx.heartbeatIntervalMs ?? DEFAULT_WS_HEARTBEAT_MS;
 
   interface PushClientMeta {
+    readonly socket: Duplex;
     readonly deviceId: string | null;
     readonly authMethod: string | undefined;
     readonly liveCheck: () => boolean;
@@ -203,11 +220,21 @@ export function attachDeskWebSockets(
     heartbeatTimer.unref?.();
   }
 
-  const pushWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE_BYTES });
-  const terminalWss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE_BYTES });
+  const pushWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_MESSAGE_BYTES,
+    perMessageDeflate: TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS,
+  });
+  const terminalWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_MESSAGE_BYTES,
+    perMessageDeflate: TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS,
+  });
   const voiceWss = new WebSocketServer({
     noServer: true,
     maxPayload: MAX_WS_MESSAGE_BYTES,
+    // Raw PCM16 audio frames must remain uncompressed (no added latency or wasted CPU).
+    perMessageDeflate: false,
     handleProtocols: (protocols) => (protocols.has(VOICE_SUBPROTOCOL) ? VOICE_SUBPROTOCOL : false),
   });
 
@@ -419,18 +446,23 @@ export function attachDeskWebSockets(
           }
           continue;
         }
+        const socketBuffered = meta.socket.writableLength;
         const buffered = ws.bufferedAmount;
-        if (buffered > maxPushBufferedBytes * 4) {
-          terminatePushClient(ws, `severe backpressure (${buffered} bytes buffered)`);
+        // Use socket.writableLength (actual TCP backlog) for severe-backpressure eviction so a single
+        // in-flight async permessage-deflate compression job on a healthy client never triggers a false kill.
+        if (socketBuffered > maxPushBufferedBytes * 4) {
+          terminatePushClient(ws, `severe backpressure (${socketBuffered} socket bytes buffered)`);
           continue;
         }
         if (buffered > maxPushBufferedBytes) {
-          meta.backpressureDrops += 1;
-          if (meta.backpressureDrops >= maxPushConsecutiveDrops) {
-            terminatePushClient(
-              ws,
-              `sustained backpressure (${buffered} bytes buffered across ${meta.backpressureDrops} snapshots)`
-            );
+          if (socketBuffered > maxPushBufferedBytes) {
+            meta.backpressureDrops += 1;
+            if (meta.backpressureDrops >= maxPushConsecutiveDrops) {
+              terminatePushClient(
+                ws,
+                `sustained backpressure (${buffered} bytes buffered, ${socketBuffered} socket bytes across ${meta.backpressureDrops} snapshots)`
+              );
+            }
           }
           continue;
         }
@@ -484,6 +516,7 @@ export function attachDeskWebSockets(
         const sock = socket as Duplex & { setKeepAlive?: (enable?: boolean, initialDelay?: number) => void };
         sock.setKeepAlive?.(true, 30_000);
         const meta: PushClientMeta = {
+          socket,
           deviceId,
           authMethod,
           liveCheck,
@@ -734,15 +767,20 @@ export function attachDeskWebSockets(
               return;
             }
             if (force || res.lines !== lastSent) {
+              const socketBuffered = sock.writableLength;
               const buffered = ws.bufferedAmount;
-              if (buffered > maxTerminalBufferedBytes * 4) {
-                terminateClient(`severe backpressure (${buffered} bytes buffered)`);
+              if (socketBuffered > maxTerminalBufferedBytes * 4) {
+                terminateClient(`severe backpressure (${socketBuffered} socket bytes buffered)`);
                 return;
               }
               if (buffered > maxTerminalBufferedBytes) {
-                backpressureDrops += 1;
-                if (backpressureDrops >= maxTerminalConsecutiveDrops) {
-                  terminateClient(`sustained backpressure (${buffered} bytes buffered across ${backpressureDrops} frames)`);
+                if (socketBuffered > maxTerminalBufferedBytes) {
+                  backpressureDrops += 1;
+                  if (backpressureDrops >= maxTerminalConsecutiveDrops) {
+                    terminateClient(
+                      `sustained backpressure (${buffered} bytes buffered, ${socketBuffered} socket bytes across ${backpressureDrops} frames)`
+                    );
+                  }
                 }
                 return;
               }
