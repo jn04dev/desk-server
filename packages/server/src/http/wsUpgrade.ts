@@ -562,7 +562,8 @@ export function attachDeskWebSockets(
         let lastSent: string | null = null;
         let lastSentLines: string[] | null = null;
         let currentSeq = 0;
-        let pendingForceFull = false;
+        let forceQueuedWhileInFlight = false;
+        let forceOnNextTick = false;
         let backpressureDrops = 0;
         let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -624,11 +625,12 @@ export function attachDeskWebSockets(
         const pushFrame = async (force = false) => {
           if (closed || ws.readyState !== WebSocket.OPEN) return;
           if (inFlight) {
-            if (force) pendingForceFull = true;
+            if (force) forceQueuedWhileInFlight = true;
             return;
           }
-          const mustSendFull = force || pendingForceFull;
-          pendingForceFull = false;
+          const mustSendFull = force || forceOnNextTick || forceQueuedWhileInFlight;
+          forceQueuedWhileInFlight = false;
+          forceOnNextTick = false;
           if (ctx.isStopping()) {
             closeClient(1001, "Desk Server stopping");
             return;
@@ -675,7 +677,10 @@ export function attachDeskWebSockets(
                 }
                 if (buffered > maxTerminalBufferedBytes) {
                   backpressureDrops += 1;
-                  if (mustSendFull) pendingForceFull = true;
+                  if (mustSendFull || forceQueuedWhileInFlight) {
+                    forceOnNextTick = true;
+                    forceQueuedWhileInFlight = false;
+                  }
                   if (backpressureDrops >= maxTerminalConsecutiveDrops) {
                     terminateClient(`sustained backpressure (${buffered} bytes buffered across ${backpressureDrops} frames)`);
                   }
@@ -722,7 +727,10 @@ export function attachDeskWebSockets(
               }
               if (buffered > maxTerminalBufferedBytes) {
                 backpressureDrops += 1;
-                if (mustSendFull) pendingForceFull = true;
+                if (mustSendFull || forceQueuedWhileInFlight) {
+                  forceOnNextTick = true;
+                  forceQueuedWhileInFlight = false;
+                }
                 if (backpressureDrops >= maxTerminalConsecutiveDrops) {
                   terminateClient(`sustained backpressure (${buffered} bytes buffered across ${backpressureDrops} frames)`);
                 }
@@ -738,7 +746,8 @@ export function attachDeskWebSockets(
             // ignore transient poll errors
           } finally {
             inFlight = false;
-            if (pendingForceFull && !closed && ws.readyState === WebSocket.OPEN) {
+            if (forceQueuedWhileInFlight && !closed && ws.readyState === WebSocket.OPEN) {
+              forceQueuedWhileInFlight = false;
               void pushFrame(true);
             }
           }

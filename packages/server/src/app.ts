@@ -149,6 +149,8 @@ export function createDeskServer(
     wsMaxPushClients?: number;
     wsMaxPushBufferedBytes?: number;
     wsMaxPushConsecutiveDrops?: number;
+    wsMaxTerminalBufferedBytes?: number;
+    wsMaxTerminalConsecutiveDrops?: number;
     memoryMonitorIntervalMs?: number;
   } = {}
 ): DeskServerHandle {
@@ -798,6 +800,8 @@ export function createDeskServer(
     maxPushClients: opts.wsMaxPushClients,
     maxPushBufferedBytes: opts.wsMaxPushBufferedBytes,
     maxPushConsecutiveDrops: opts.wsMaxPushConsecutiveDrops,
+    maxTerminalBufferedBytes: opts.wsMaxTerminalBufferedBytes,
+    maxTerminalConsecutiveDrops: opts.wsMaxTerminalConsecutiveDrops,
   });
 
   const pollTimer = pollMs > 0 ? setInterval(() => triggerRefresh(), pollMs) : null;

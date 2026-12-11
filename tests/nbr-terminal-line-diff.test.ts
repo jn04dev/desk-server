@@ -516,4 +516,147 @@ describe("NBR PR6: Live WebSocket terminal-diff-v1 integration", () => {
     });
     expect(privateErr.message).toContain("403");
   });
+
+  it("defers backpressure-dropped forced resyncs to the next poll tick instead of spinning a tight retry loop", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-pr6-bp-"));
+    cleanupHandles.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const cfg = await Effect.runPromise(
+      loadConfig({
+        stateDir: tmpDir,
+        port: 0,
+        tailnet: {
+          enabled: true,
+          port: 8766,
+          host: "desk.example.ts.net",
+          https: true,
+          logins: ["owner@example.com"],
+          deviceDays: 30,
+        },
+        security: { localLockMode: "timeout_15m", requireHardwareKeys: false },
+      })
+    );
+
+    const store = createSqliteEventStore(":memory:");
+    const fixture = buildDemoFixture();
+    const screen = build120LineAnsiScreen("|");
+    let readCount = 0;
+    const baseHerdr = makeHerdrAdapter({
+      deskV1StateDir: path.join(tmpDir, "v1"),
+      seatsDir: cfg.seatsDir,
+      scratchDir: cfg.scratchDir,
+      userName: "Alice",
+      privacy: { shareableRoots: [os.homedir(), "/Users/alice/Code"], allowSyntheticPaths: true },
+      store,
+      fixture,
+    });
+    const herdr: HerdrAdapterApi = {
+      ...baseHerdr,
+      readPaneTerminal(paneId, readOpts) {
+        if (paneId === "w2D:p8S") {
+          readCount += 1;
+          return Effect.succeed({
+            ok: true,
+            paneId,
+            lines: screen,
+            local: false,
+            format: readOpts?.format ?? "ansi",
+            source: readOpts?.source ?? "visible",
+          } satisfies TerminalReadResponse);
+        }
+        return baseHerdr.readPaneTerminal(paneId, readOpts);
+      },
+    };
+
+    const guard = makeSecurityGuard({
+      localPort: 8765,
+      devOrigins: [],
+      tailnet: cfg.tailnet,
+      requireHardwareKeys: false,
+    });
+    const askJake = makeAskJakeAdapter({
+      deskV1StateDir: cfg.deskV1StateDir,
+      store,
+      herdr,
+      fixtureDecisions: fixture.decisions,
+    });
+    const rollover = makeRolloverAdapter({
+      seatsDir: cfg.seatsDir,
+      store,
+      fixtureMode: true,
+    });
+    let srvRef: ReturnType<typeof createDeskServer> | null = null;
+    const voice = makeVoiceService({
+      cfg: cfg.voice,
+      userName: cfg.userName,
+      stateDir: cfg.stateDir,
+      getSnapshot: () => srvRef!.getSnapshot(),
+      herdr,
+      askJake,
+      store,
+    });
+
+    const remoteSrv = createDeskServer(
+      { cfg, guard, store, herdr, askJake, rollover, voice },
+      {
+        portKind: "remote",
+        pollMs: 60_000,
+        wsMaxTerminalBufferedBytes: 1024,
+        wsMaxTerminalConsecutiveDrops: 3,
+      }
+    );
+    srvRef = remoteSrv;
+    cleanupHandles.push(() => remoteSrv.close());
+
+    const rPort = await listenServer(remoteSrv.server);
+    await remoteSrv.refreshSnapshot();
+
+    const rawDeviceKey = "pr6-bp-device-key-0123456789abcdef0123456789abcdef";
+    store.upsertDevice("dev-pr6-bp", "Backpressure Test", rawDeviceKey, Date.now() + 86_400_000);
+    const remoteHeaders = {
+      Host: "desk.example.ts.net",
+      "Tailscale-User-Login": "owner@example.com",
+      Authorization: `Bearer ${rawDeviceKey}`,
+      "X-Forwarded-Proto": "https",
+    };
+
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${rPort}/api/terminal/w2D:p8S/ws?format=ansi&caps=${TERMINAL_DIFF_CAPABILITY}`,
+      { headers: remoteHeaders }
+    );
+    cleanupHandles.push(() => ws.close());
+
+    const init = await waitForMessage(ws, (m) => m.type === "terminal" && m.seq === 1);
+    expect(init.msg.seq).toBe(1);
+
+    // Simulate transient server-side send backpressure (>1024B, <4*1024B)
+    const origDesc = Object.getOwnPropertyDescriptor(WebSocket.prototype, "bufferedAmount");
+    let simulatedBuffered = 0;
+    Object.defineProperty(WebSocket.prototype, "bufferedAmount", {
+      configurable: true,
+      get() {
+        if (simulatedBuffered > 0) return simulatedBuffered;
+        return origDesc?.get ? origDesc.get.call(this) : 0;
+      },
+    });
+    cleanupHandles.push(() => {
+      if (origDesc) Object.defineProperty(WebSocket.prototype, "bufferedAmount", origDesc);
+    });
+
+    // Trigger forced resync while backed up; must NOT spin in a tight loop or evict client
+    simulatedBuffered = 2048;
+    readCount = 0;
+    ws.send(JSON.stringify({ type: "resync" }));
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+    // At most 1 resync read + 1 scheduled 250ms poll read (never >= 3 tight-loop spins)
+    expect(readCount).toBeLessThanOrEqual(2);
+
+    // Drain backpressure -> next 250ms poll tick delivers the deferred forced full frame (seq=2)
+    const recoveredPromise = waitForMessage(ws, (m) => m.type === "terminal" && m.seq === 2);
+    simulatedBuffered = 0;
+    const recovered = await recoveredPromise;
+    expect(recovered.msg.lines).toBe(normalizeTerminalAnsi(screen));
+  });
 });
