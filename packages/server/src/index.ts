@@ -85,6 +85,7 @@ export * from "./http/athenaRoutes.js";
 export * from "./http/compressionMiddleware.js";
 export * from "./http/linearRoutes.js";
 export * from "./http/qr.js";
+export * from "./http/snapshotBroadcastDiff.js";
 export * from "./http/voiceSpeakerGateRoutes.js";
 export { TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS } from "./http/wsUpgrade.js";
 export * from "./voice/engines.js";
@@ -104,7 +105,11 @@ export * from "./app.js";
 export * from "./fixtures.js";
 
 export async function startDeskV2(
-  overrides: Partial<DeskConfig> & { demoFixture?: boolean; pollMs?: number } = {}
+  overrides: Partial<DeskConfig> & {
+    demoFixture?: boolean;
+    pollMs?: number;
+    wsVolatileTelemetryThrottleMs?: number;
+  } = {}
 ): Promise<DeskServerHandle & { port: number; url: string; remotePort: number | null; remoteUrl: string | null }> {
   const cfg = await Effect.runPromise(loadConfig(overrides));
   const useDemo = overrides.demoFixture === true || process.env.DESK_V2_DEMO === "1";
@@ -376,7 +381,11 @@ export async function startDeskV2(
         remoteHandle?.sweepRevokedSessions(deviceId);
       },
     },
-    { portKind: "local", pollMs: overrides.pollMs ?? (useDemo ? 0 : 2500) }
+    {
+      portKind: "local",
+      pollMs: overrides.pollMs ?? (useDemo ? 0 : 2500),
+      wsVolatileTelemetryThrottleMs: overrides.wsVolatileTelemetryThrottleMs,
+    }
   );
   handleRef = handle;
 
@@ -448,7 +457,11 @@ export async function startDeskV2(
           handle.pushExternalSnapshot(snap);
         },
       },
-      { portKind: "remote", pollMs: 0 }
+      {
+        portKind: "remote",
+        pollMs: 0,
+        wsVolatileTelemetryThrottleMs: overrides.wsVolatileTelemetryThrottleMs,
+      }
     );
     remoteHandle.pushExternalSnapshot(handle.getSnapshot());
     try {
