@@ -767,6 +767,28 @@ describe("NBR PR5: capability-negotiated snapshot deltas & lazy per-Space feed l
     expect(dSecurityRemoved.delta).toBeNull();
     expect(dSecurityRemoved.effectiveNext.security).toBeUndefined();
 
+    // Astra R2 HIGH #2: optional fields transitioning null -> undefined or [] -> undefined also require full-snapshot fallback
+    const { reviewQueue: _omittedRq, ...withoutReviewQueue } = next2;
+    const nextNoReviewQueue: DeskSnapshot = { ...withoutReviewQueue, generatedAt: next2.generatedAt + 600 };
+    const dReviewQueueRemoved = computeSnapshotDelta(next2, nextNoReviewQueue, { baseSeq: 3, seq: 4 });
+    expect(dReviewQueueRemoved.hasChanges).toBe(true);
+    expect(dReviewQueueRemoved.delta).toBeNull();
+    expect(dReviewQueueRemoved.effectiveNext.reviewQueue).toBeUndefined();
+
+    const nextNoQueuedPrompts: DeskSnapshot = {
+      ...next2,
+      generatedAt: next2.generatedAt + 700,
+      spaces: next2.spaces.map((s, idx) => {
+        if (idx !== 0) return s;
+        const { queuedPrompts: _omittedQp, ...rest } = s;
+        return rest;
+      }),
+    };
+    const dQueuedPromptsRemoved = computeSnapshotDelta(next2, nextNoQueuedPrompts, { baseSeq: 3, seq: 4 });
+    expect(dQueuedPromptsRemoved.hasChanges).toBe(true);
+    expect(dQueuedPromptsRemoved.delta).toBeNull();
+    expect(dQueuedPromptsRemoved.effectiveNext.spaces[0]!.queuedPrompts).toBeUndefined();
+
     // Opus MEDIUM #3: pane-level sealed Space (space.local=false, panes[0].local=true) is suppressed when suppressLocalSpaceUpdates=true
     const paneSealedBase: DeskSnapshot = {
       ...base,
@@ -886,9 +908,22 @@ describe("NBR PR5: capability-negotiated snapshot deltas & lazy per-Space feed l
     expect(remoteSrv.getWsClientCount()).toBe(1);
     expect(remoteSrv.getMaxWsBufferedBytes()).toBeGreaterThan(maxBuf);
 
-    // Now relock ("off" -> "background"): must immediately close/terminate the backed-up remote client (never silently drop!)
+    let sockAbortedOrClosed = false;
+    pausedSock.on("close", () => {
+      sockAbortedOrClosed = true;
+    });
+    pausedSock.on("error", () => {
+      sockAbortedOrClosed = true;
+    });
+
+    // Now relock ("off" -> "background"): must immediately terminate the backed-up remote client (never flush queued unlocked frames!)
     securitySettings.updateLocalLockMode("background");
     expect(await waitUntil(() => remoteSrv.getWsClientCount() === 0)).toBe(true);
+    expect(remoteSrv.getMaxWsBufferedBytes()).toBe(0);
+
+    // Resume client socket and confirm the underlying transport actually aborted/closed
+    pausedSock.resume();
+    expect(await waitUntil(() => sockAbortedOrClosed)).toBe(true);
   });
 
   it("Astra HIGH #2 + Opus MEDIUM #1: rapid client-triggered resync/select_space frames obey backpressure cap and terminate stalled clients", async () => {

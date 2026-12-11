@@ -454,13 +454,8 @@ export function attachDeskWebSockets(
     }
     if (buffered > maxPushBufferedBytes) {
       if (lostUnlockAccess) {
-        // Never leave stale unlocked local:true state on a slow remote client when unlock access is revoked.
-        pushClients.delete(ws);
-        try {
-          ws.close(4403, "local unlock expired");
-        } catch {
-          terminatePushClient(ws, "local unlock expired under backpressure");
-        }
+        // Never flush queued unlocked frames over a backed-up socket when unlock access is revoked.
+        terminatePushClient(ws, `local unlock expired under backpressure (${buffered} bytes buffered)`);
         return { ok: false };
       }
       meta.backpressureDrops += 1;

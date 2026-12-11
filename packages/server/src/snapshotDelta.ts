@@ -184,17 +184,25 @@ export function projectSnapshotForLazyFeeds(
   };
 }
 
+function hasDisappearedOptionalKey(prev: object, next: object): boolean {
+  const prevObj = prev as Record<string, unknown>;
+  const nextObj = next as Record<string, unknown>;
+  for (const k of Object.keys(prevObj)) {
+    if (prevObj[k] !== undefined && nextObj[k] === undefined) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function computeSpaceDelta(
   prev: Space,
   next: Space
 ): { readonly kind: "unchanged" } | { readonly kind: "delta"; readonly delta: SpaceFeedDelta } | { readonly kind: "full_required" } {
   if (prev === next) return { kind: "unchanged" };
 
-  // Optional non-nullable fields disappearing cannot be represented by omission in a delta.
-  if (
-    (prev.feedTotalCount !== undefined && next.feedTotalCount === undefined) ||
-    (prev.feedTruncated !== undefined && next.feedTruncated === undefined)
-  ) {
+  // Any optional field transitioning from present (including null/[]) to undefined cannot be cleared by omission.
+  if (hasDisappearedOptionalKey(prev, next)) {
     return { kind: "full_required" };
   }
 
@@ -374,6 +382,11 @@ export function computeSnapshotDelta(
   };
   let hasChanges = false;
   let requiresFullSnapshot = false;
+
+  if (hasDisappearedOptionalKey(prev, next)) {
+    hasChanges = true;
+    requiresFullSnapshot = true;
+  }
 
   if (prev.schemaVersion !== next.schemaVersion) {
     delta.schemaVersion = next.schemaVersion;
