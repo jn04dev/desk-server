@@ -10,6 +10,67 @@ import { isVoiceprintCondition } from "../voice/voiceprintStore.js";
 
 const MAX_ENROLL_BODY_BYTES = 1_500_000; // ~1.28 MB base64 + JSON envelope for 960 KB PCM16
 const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const STRICT_SAMPLE_RATE_RE = /^\d{1,7}$/;
+
+function isBinaryEnrollContentType(rawHeader: string | undefined): boolean {
+  if (!rawHeader) return false;
+  const mediaType = rawHeader.split(";")[0]?.trim().toLowerCase() ?? "";
+  return mediaType === "application/octet-stream";
+}
+
+function parseBinarySampleRate(raw: string | undefined): { ok: true; sampleRate: number } | { ok: false; error: string } {
+  if (raw === undefined) {
+    return { ok: true, sampleRate: ENROLL_SAMPLE_RATE };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, sampleRate: ENROLL_SAMPLE_RATE };
+  }
+  if (!STRICT_SAMPLE_RATE_RE.test(trimmed)) {
+    return { ok: false, error: `sampleRate must be ${ENROLL_SAMPLE_RATE}` };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) {
+    return { ok: false, error: `sampleRate must be ${ENROLL_SAMPLE_RATE}` };
+  }
+  return { ok: true, sampleRate: parsed };
+}
+
+async function readBoundedBytes(
+  req: Request,
+  maxBytes: number,
+  tooLargeError = "Enrollment payload too large"
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; status: 400 | 413; error: string }> {
+  const stream = req.body;
+  if (!stream) return { ok: true, bytes: new Uint8Array(0) };
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, status: 413, error: tooLargeError };
+      }
+      chunks.push(value);
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const ch of chunks) {
+      out.set(ch, offset);
+      offset += ch.byteLength;
+    }
+    return { ok: true, bytes: out };
+  } catch {
+    return { ok: false, status: 400, error: "Failed to read enrollment body" };
+  } finally {
+    for (const ch of chunks) ch.fill(0);
+  }
+}
 
 function decodeStrictBase64Pcm(raw: unknown): { ok: true; bytes: Uint8Array } | { ok: false; status: 400 | 413; error: string } {
   if (typeof raw !== "string") {
@@ -155,43 +216,86 @@ export function registerVoiceSpeakerGateRoutes(
     if (!checkRemoteDeviceStillActive(c)) {
       return c.json({ ok: false, error: "Device credential is no longer active." }, 403);
     }
-    const contentLenHeader = c.req.header("content-length");
-    if (contentLenHeader) {
-      const parsedLen = Number(contentLenHeader);
-      if (Number.isFinite(parsedLen) && parsedLen > MAX_ENROLL_BODY_BYTES) {
-        return c.json({ ok: false, error: "Enrollment payload too large" }, 413);
+
+    const rawContentType = c.req.header("content-type");
+    const isBinary = isBinaryEnrollContentType(rawContentType);
+
+    let condition: unknown;
+    let sampleRate: unknown;
+    let pcmBytes: Uint8Array;
+
+    if (isBinary) {
+      const contentLenHeader = c.req.header("content-length");
+      if (contentLenHeader) {
+        const parsedLen = Number(contentLenHeader);
+        if (Number.isFinite(parsedLen) && parsedLen > MAX_ENROLL_PCM_BYTES) {
+          return c.json(
+            {
+              ok: false,
+              error: `Enrollment audio exceeds maximum size (${MAX_ENROLL_PCM_BYTES} bytes / 30s)`,
+            },
+            413
+          );
+        }
       }
-    }
-    const bodyRead = await readBoundedText(c.req.raw, MAX_ENROLL_BODY_BYTES);
-    if (!bodyRead.ok) {
-      return c.json({ ok: false, error: bodyRead.error }, bodyRead.status);
-    }
-    let body: Record<string, unknown>;
-    try {
-      const parsed: unknown = JSON.parse(bodyRead.text);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      const parsedRate = parseBinarySampleRate(
+        c.req.header("x-desk-sample-rate") ?? c.req.query("sampleRate")
+      );
+      if (!parsedRate.ok) {
+        return c.json({ ok: false, error: parsedRate.error }, 400);
+      }
+      const bytesRead = await readBoundedBytes(
+        c.req.raw,
+        MAX_ENROLL_PCM_BYTES,
+        `Enrollment audio exceeds maximum size (${MAX_ENROLL_PCM_BYTES} bytes / 30s)`
+      );
+      if (!bytesRead.ok) {
+        return c.json({ ok: false, error: bytesRead.error }, bytesRead.status);
+      }
+      condition = c.req.header("x-desk-condition") ?? c.req.query("condition");
+      sampleRate = parsedRate.sampleRate;
+      pcmBytes = bytesRead.bytes;
+    } else {
+      const contentLenHeader = c.req.header("content-length");
+      if (contentLenHeader) {
+        const parsedLen = Number(contentLenHeader);
+        if (Number.isFinite(parsedLen) && parsedLen > MAX_ENROLL_BODY_BYTES) {
+          return c.json({ ok: false, error: "Enrollment payload too large" }, 413);
+        }
+      }
+      const bodyRead = await readBoundedText(c.req.raw, MAX_ENROLL_BODY_BYTES);
+      if (!bodyRead.ok) {
+        return c.json({ ok: false, error: bodyRead.error }, bodyRead.status);
+      }
+      let body: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(bodyRead.text);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return c.json({ ok: false, error: "Invalid JSON payload" }, 400);
+        }
+        body = parsed as Record<string, unknown>;
+      } catch {
         return c.json({ ok: false, error: "Invalid JSON payload" }, 400);
       }
-      body = parsed as Record<string, unknown>;
-    } catch {
-      return c.json({ ok: false, error: "Invalid JSON payload" }, 400);
-    }
 
-    const decoded = decodeStrictBase64Pcm(body.pcm16Base64);
-    if (!decoded.ok) {
-      return c.json({ ok: false, error: decoded.error }, decoded.status);
+      const decoded = decodeStrictBase64Pcm(body.pcm16Base64);
+      if (!decoded.ok) {
+        return c.json({ ok: false, error: decoded.error }, decoded.status);
+      }
+      condition = body.condition;
+      sampleRate = body.sampleRate === undefined ? ENROLL_SAMPLE_RATE : body.sampleRate;
+      pcmBytes = decoded.bytes;
     }
 
     if (!checkRemoteDeviceStillActive(c)) {
-      decoded.bytes.fill(0);
+      pcmBytes.fill(0);
       return c.json({ ok: false, error: "Device credential is no longer active." }, 403);
     }
 
-    const sampleRate = body.sampleRate === undefined ? ENROLL_SAMPLE_RATE : body.sampleRate;
     const res = await speakerGate.enrollClip({
-      condition: body.condition,
+      condition,
       sampleRate,
-      pcm16: decoded.bytes,
+      pcm16: pcmBytes,
       beforeCommit: () => checkRemoteDeviceStillActive(c),
     });
     if (!res.ok) {
@@ -206,6 +310,7 @@ export function registerVoiceSpeakerGateRoutes(
         condition: res.condition,
         clipCount: res.clipCount,
         voicedSeconds: res.voicedSeconds,
+        encoding: isBinary ? "pcm16_binary" : "json_base64",
         deviceId,
         portKind,
       },

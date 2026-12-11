@@ -621,13 +621,14 @@ describe("Linear Roadmap adapter, parser, scrubbing, and HTTP routes", () => {
     expect(upstreamRefreshCount).toBe(1);
     expect(r1.headers["cache-control"]).toBe("no-store");
 
-    // Paired cookie GET /api/linear/roadmap succeeds with Cache-Control: no-store
+    // Paired cookie GET /api/linear/roadmap succeeds with Cache-Control: no-store and ETag
     const pairedGet = await httpRequest(port, "GET", "/api/linear/roadmap", {
       ...baseRemoteHeaders,
       Cookie: `desk_v2=${deviceKey}`,
     });
     expect(pairedGet.status).toBe(200);
     expect(pairedGet.headers["cache-control"]).toBe("no-store");
+    expect(pairedGet.headers["etag"]).toMatch(/^"[0-9a-f]{32}"$/);
     const roadmap = Schema.decodeUnknownSync(LinearRoadmapSnapshot)(pairedGet.body);
     expect(roadmap.available).toBe(true);
 
