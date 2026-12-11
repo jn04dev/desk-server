@@ -1,7 +1,14 @@
 import dns from "node:dns/promises";
 import net from "node:net";
 import WebSocket from "ws";
-import type { VoiceEngineStatus, VoiceMode, VoiceStatus } from "@desk-v2/schema";
+import {
+  MAX_SAMPLE_RATE,
+  MIN_SAMPLE_RATE,
+  type VoiceDtxReason,
+  type VoiceEngineStatus,
+  type VoiceMode,
+  type VoiceStatus,
+} from "@desk-v2/schema";
 import {
   DEFAULT_GEMINI_WS_URL,
   hasKeychainSecret,
@@ -68,6 +75,11 @@ export interface VoiceEngine {
   endTurn(): void;
   setEchoGuard?(enabled: boolean): void;
   notifyPlayoutDrained?(): void;
+  onDtxStateChanged?(
+    paused: boolean,
+    reason?: VoiceDtxReason,
+    sampleRate?: number
+  ): { readonly synthesizedTailFrames: number; readonly synthesizedTailMs: number } | void;
   getStats?(): VoiceEngineStats;
   switchTarget?(next: {
     spaceKey: string;
@@ -260,6 +272,7 @@ export class GeminiLiveEngine implements VoiceEngine {
   private ctx: VoiceEngineContext | null = null;
   private ws: WebSocket | null = null;
   private closed = false;
+  private dtxPaused = false;
 
   constructor(
     private readonly cfg: VoiceConfig,
@@ -283,6 +296,7 @@ export class GeminiLiveEngine implements VoiceEngine {
     this.ctx = ctx;
     this.emit = emit;
     this.closed = false;
+    this.dtxPaused = false;
 
     const wsUrl = this.cfg.gemini.wsUrl || DEFAULT_GEMINI_WS_URL;
     if (!isSafeGeminiWsUrl(wsUrl)) {
@@ -486,6 +500,7 @@ export class GeminiLiveEngine implements VoiceEngine {
   }
 
   sendAudio(pcm16: Uint8Array, sampleRate = 16000): void {
+    this.dtxPaused = false;
     if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN || pcm16.byteLength === 0) {
       return;
     }
@@ -501,6 +516,43 @@ export class GeminiLiveEngine implements VoiceEngine {
         },
       })
     );
+  }
+
+  onDtxStateChanged(
+    paused: boolean,
+    reason: VoiceDtxReason = "silence",
+    sampleRate?: number
+  ): { readonly synthesizedTailFrames: number; readonly synthesizedTailMs: number } {
+    if (!paused) {
+      this.dtxPaused = false;
+      return { synthesizedTailFrames: 0, synthesizedTailMs: 0 };
+    }
+    if (this.dtxPaused) {
+      return { synthesizedTailFrames: 0, synthesizedTailMs: 0 };
+    }
+    this.dtxPaused = true;
+    if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return { synthesizedTailFrames: 0, synthesizedTailMs: 0 };
+    }
+    const rawRate = typeof sampleRate === "number" && Number.isFinite(sampleRate)
+      ? Math.round(sampleRate)
+      : this.cfg.sampleRateIn;
+    const safeRate = Math.max(MIN_SAMPLE_RATE, Math.min(MAX_SAMPLE_RATE, rawRate));
+    const tailMs = reason === "echo_guard" ? 200 : 300;
+    const sampleCount = Math.round((safeRate * tailMs) / 1000);
+    const zeros = new Uint8Array(sampleCount * 2);
+    const encoded = Buffer.from(zeros.buffer, zeros.byteOffset, zeros.byteLength).toString("base64");
+    this.ws.send(
+      JSON.stringify({
+        realtimeInput: {
+          audio: {
+            mimeType: `audio/pcm;rate=${safeRate}`,
+            data: encoded,
+          },
+        },
+      })
+    );
+    return { synthesizedTailFrames: Math.round(tailMs / 20), synthesizedTailMs: tailMs };
   }
 
   sendText(text: string): void {

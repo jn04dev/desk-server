@@ -1,3 +1,5 @@
+import type { VoiceDtxReason } from "@desk-v2/schema";
+
 export type MicVerdict = "pass" | "echo_guard" | "rejected";
 
 export type SpeakerCheckVerdict = "owner" | "other" | "undecided";
@@ -37,6 +39,7 @@ export interface MicGate {
   isEnabled(): boolean;
   onSpeakingChanged(speaking: boolean): void;
   onPlayoutDrained(nowMs?: number): void;
+  onDtxStateChanged(paused: boolean, reason?: VoiceDtxReason): void;
   bargeIn(): void;
   resetForSwitch(): void;
   stats(): MicGateStats;
@@ -83,6 +86,7 @@ export function createMicGate(opts: MicGateOptions): MicGate {
   let speakingEndedAt: number | null = null;
   let bargeInBypassUntil: number | null = null;
   let lastFrameAt: number | null = null;
+  let dtxPaused = false;
 
   let echoGuardedFrames = 0;
   let rejectedFrames = 0;
@@ -145,10 +149,25 @@ export function createMicGate(opts: MicGateOptions): MicGate {
       }
     },
 
+    onDtxStateChanged(paused: boolean, _reason?: VoiceDtxReason): void {
+      const next = Boolean(paused);
+      if (next) {
+        dtxPaused = true;
+        lastFrameAt = null;
+      } else if (dtxPaused) {
+        dtxPaused = false;
+        lastFrameAt = null;
+      }
+    },
+
     bargeIn(): void {
       const now = clock();
       bargeInBypassUntil = now + bargeInBypassMs;
       speakingEndedAt = null;
+      if (dtxPaused) {
+        dtxPaused = false;
+        lastFrameAt = null;
+      }
     },
 
     resetForSwitch(): void {
@@ -157,6 +176,7 @@ export function createMicGate(opts: MicGateOptions): MicGate {
       speakingEndedAt = null;
       bargeInBypassUntil = null;
       lastFrameAt = null;
+      dtxPaused = false;
       verifier?.reset();
     },
 
@@ -173,6 +193,10 @@ export function createMicGate(opts: MicGateOptions): MicGate {
 
     process(pcm16: Uint8Array, rate: number): { readonly out: Uint8Array; readonly verdict: MicVerdict } {
       const now = clock();
+      if (dtxPaused) {
+        dtxPaused = false;
+        lastFrameAt = null;
+      }
       if (enabled) {
         if (lastFrameAt !== null && now - lastFrameAt > MIC_GAP_THRESHOLD_MS) {
           micGapsOver120Ms++;

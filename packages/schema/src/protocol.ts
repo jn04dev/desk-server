@@ -28,8 +28,8 @@ import {
 } from "./models.js";
 
 export const VOICE_SUBPROTOCOL = "desk-voice-v1" as const;
+export const VOICE_DTX_CAPABILITY = "voice-dtx-v1" as const;
 export const TERMINAL_DIFF_CAPABILITY = "terminal-diff-v1" as const;
-export const DESK_CAPABILITIES_HEADER = "x-desk-capabilities" as const;
 export const TICKET_PREFIX = "desk-ticket-" as const;
 export const AUDIO_MAGIC = 0x01;
 export const MIN_SAMPLE_RATE = 8000;
@@ -484,11 +484,26 @@ export const VoicePostRequest = Schema.Union(
 );
 export type VoicePostRequest = typeof VoicePostRequest.Type;
 
+export const VoiceDtxReason = Schema.Literal("echo_guard", "silence");
+export type VoiceDtxReason = typeof VoiceDtxReason.Type;
+
 export const VoiceCommand = Schema.Union(
   Schema.Struct({ type: Schema.Literal("ping") }),
   Schema.Struct({ type: Schema.Literal("resume") }),
   Schema.Struct({ type: Schema.Literal("barge_in") }),
   Schema.Struct({ type: Schema.Literal("end_turn") }),
+  Schema.Struct({
+    type: Schema.Literal("dtx_pause"),
+    reason: VoiceDtxReason,
+    sampleRate: Schema.optional(Schema.Number),
+  }),
+  Schema.Struct({ type: Schema.Literal("dtx_resume") }),
+  Schema.Struct({
+    type: Schema.Literal("dtx_state"),
+    active: Schema.Boolean,
+    reason: Schema.optional(VoiceDtxReason),
+    sampleRate: Schema.optional(Schema.Number),
+  }),
   Schema.Struct({ type: Schema.Literal("set_mode"), mode: VoiceMode }),
   Schema.Struct({ type: Schema.Literal("set_mute"), muted: Schema.Boolean }),
   Schema.Struct({ type: Schema.Literal("set_speak_replies"), enabled: Schema.Boolean }),
@@ -541,6 +556,7 @@ export const VoiceServerEvent = Schema.Union(
     targetPaneId: Schema.NullOr(Schema.String),
     engine: VoiceEngineStatus,
     idleResetS: Schema.Number,
+    capabilities: Schema.optional(Schema.Array(Schema.String)),
   }),
   Schema.Struct({
     type: Schema.Literal("state"),

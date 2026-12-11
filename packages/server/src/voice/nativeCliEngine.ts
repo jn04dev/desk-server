@@ -1,6 +1,12 @@
 import crypto from "node:crypto";
 import { performance } from "node:perf_hooks";
-import type { DeskSnapshot, VoiceEngineStatus } from "@desk-v2/schema";
+import {
+  MAX_SAMPLE_RATE,
+  MIN_SAMPLE_RATE,
+  type DeskSnapshot,
+  type VoiceDtxReason,
+  type VoiceEngineStatus,
+} from "@desk-v2/schema";
 import {
   DEFAULT_NATIVE_SPEAK_END_DEBOUNCE_MS,
   defaultNativeCliConfig,
@@ -114,6 +120,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
   private savedSticky: AudioStickyState | null = null;
   private closed = false;
   private switching = false;
+  private dtxPaused = false;
   private lastOutboundAudioAt = 0;
   private micGate: MicGate;
   private postF6Timer: ReturnType<typeof setTimeout> | null = null;
@@ -237,6 +244,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
     this.ctx = ctx;
     this.emit = emit;
     this.closed = false;
+    this.dtxPaused = false;
     this.teardownPromise = null;
     const prevEnabled = this.micGate.isEnabled();
     this.micGate = this.buildMicGate(ctx.sessionId);
@@ -564,6 +572,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       }
       const prevPane = this.activePaneId;
       this.switching = true;
+      this.dtxPaused = false;
       this.micGate.resetForSwitch();
       try {
         if (prevPane && this.f6Sent && PANE_ID_RE.test(prevPane)) {
@@ -634,6 +643,34 @@ export class NativeCliVoiceEngine implements VoiceEngine {
     this.micGate.onPlayoutDrained();
   }
 
+  onDtxStateChanged(
+    paused: boolean,
+    reason: VoiceDtxReason = "silence",
+    sampleRate?: number
+  ): { readonly synthesizedTailFrames: number; readonly synthesizedTailMs: number } {
+    this.micGate.onDtxStateChanged(paused, reason);
+    if (!paused) {
+      this.dtxPaused = false;
+      return { synthesizedTailFrames: 0, synthesizedTailMs: 0 };
+    }
+    if (this.dtxPaused) {
+      return { synthesizedTailFrames: 0, synthesizedTailMs: 0 };
+    }
+    this.dtxPaused = true;
+    if (this.closed || this.switching || !this.bridge) {
+      return { synthesizedTailFrames: 0, synthesizedTailMs: 0 };
+    }
+    const rawRate = typeof sampleRate === "number" && Number.isFinite(sampleRate)
+      ? Math.round(sampleRate)
+      : this.cfg.sampleRateIn;
+    const safeRate = Math.max(MIN_SAMPLE_RATE, Math.min(MAX_SAMPLE_RATE, rawRate));
+    const tailMs = reason === "echo_guard" ? 200 : 300;
+    const sampleCount = Math.round((safeRate * tailMs) / 1000);
+    const zeroTail = new Uint8Array(sampleCount * 2);
+    this.bridge.writePcm16(zeroTail, safeRate);
+    return { synthesizedTailFrames: Math.round(tailMs / 20), synthesizedTailMs: tailMs };
+  }
+
   getStats(): VoiceEngineStats {
     return {
       ...this.micGate.stats(),
@@ -644,6 +681,10 @@ export class NativeCliVoiceEngine implements VoiceEngine {
 
   sendAudio(pcm16: Uint8Array, sampleRate = 16000): void {
     if (this.closed || this.switching || !this.bridge || pcm16.byteLength < 2) return;
+    if (this.dtxPaused) {
+      this.dtxPaused = false;
+      this.micGate.onDtxStateChanged(false);
+    }
     const { out } = this.micGate.process(pcm16, sampleRate);
     this.bridge.writePcm16(out, sampleRate);
   }
@@ -659,6 +700,8 @@ export class NativeCliVoiceEngine implements VoiceEngine {
   sendToolResult(): void {}
 
   bargeIn(): void {
+    this.dtxPaused = false;
+    this.micGate.onDtxStateChanged(false);
     this.micGate.bargeIn();
     this.emit({ type: "barge_in_ack" });
     this.emit({ type: "state", state: "listening" });
@@ -672,6 +715,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
 
   closeAsync(): Promise<void> {
     this.closed = true;
+    this.dtxPaused = false;
     if (this.postF6Timer) {
       clearTimeout(this.postF6Timer);
       this.postF6Timer = null;

@@ -86,7 +86,7 @@ import type { EventStoreApi } from "./store/sqlite.js";
 import type { VoiceServiceApi } from "./voice/hub.js";
 import { createSpeakerGateController, type SpeakerGateController } from "./voice/speakerVerifier.js";
 import type { StaleAgyGuardApi } from "./voice/staleAgyGuard.js";
-import { extractVoiceClientMeta } from "./voice/voiceDiagnostics.js";
+import { extractVoiceClientMeta, extractVoiceRequestedCapabilities } from "./voice/voiceDiagnostics.js";
 
 export interface DeskServerDeps {
   readonly cfg: DeskConfig;
@@ -883,8 +883,10 @@ export function createDeskServer(
     if (!body || typeof body !== "object") {
       return c.json({ ok: false, error: "bad request" }, 400);
     }
-    const clientMeta = extractVoiceClientMeta(normalizeHeaders(c.req.raw.headers));
-    const res = await deps.voice.handlePost(body, authOrigin, portKind, clientMeta);
+    const rawHdrs = normalizeHeaders(c.req.raw.headers);
+    const clientMeta = extractVoiceClientMeta(rawHdrs);
+    const requestedCaps = extractVoiceRequestedCapabilities(rawHdrs, c.req.url);
+    const res = await deps.voice.handlePost(body, authOrigin, portKind, clientMeta, requestedCaps);
     return c.json(res);
   });
 

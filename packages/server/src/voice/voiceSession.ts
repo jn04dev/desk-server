@@ -2,9 +2,13 @@ import crypto from "node:crypto";
 import { Effect } from "effect";
 import WebSocket from "ws";
 import {
+  MAX_SAMPLE_RATE,
+  MIN_SAMPLE_RATE,
   packAudioFrame,
   unpackAudioFrame,
+  VOICE_DTX_CAPABILITY,
   type DeskSnapshot,
+  type VoiceDtxReason,
   type VoiceMode,
   type VoiceServerEvent,
 } from "@desk-v2/schema";
@@ -18,6 +22,7 @@ import { validateNativeCliTarget } from "./nativeCliAudio.js";
 import {
   createVoiceStatsAccumulator,
   mergeVoiceClientMeta,
+  negotiateVoiceCapabilities,
   openDecisionsForVoiceModel,
   resolveSpaceTarget,
   type VoiceClientMetadata,
@@ -44,6 +49,7 @@ export interface VoiceTicketRecord {
   readonly takeover: boolean;
   readonly sessionId: string;
   readonly clientMeta?: VoiceClientMetadata;
+  readonly requestedCapabilities?: ReadonlyArray<string>;
 }
 
 export interface AttachedVoiceSessionHandle {
@@ -56,6 +62,7 @@ export function attachVoiceWebSocketSession(opts: {
   readonly ws: WebSocket;
   readonly ticket: VoiceTicketRecord;
   readonly wsClientMeta?: VoiceClientMetadata;
+  readonly wsRequestedCapabilities?: ReadonlyArray<string>;
   readonly cfg: VoiceConfig;
   readonly userName: string;
   readonly clock: () => number;
@@ -75,6 +82,11 @@ export function attachVoiceWebSocketSession(opts: {
   const isCloudVoiceConfigured = () => cfg.engine === "gemini_live" || cfg.engine === "native_cli";
   const isNativeCliConfigured = () => cfg.engine === "native_cli";
   const clientMeta = mergeVoiceClientMeta(ticket.clientMeta, opts.wsClientMeta);
+  const negotiatedCapabilities = negotiateVoiceCapabilities([
+    ...(ticket.requestedCapabilities ?? []),
+    ...(opts.wsRequestedCapabilities ?? []),
+  ]);
+  const dtxNegotiated = negotiatedCapabilities.includes(VOICE_DTX_CAPABILITY);
 
   let mode: VoiceMode = ticket.mode;
   let targetSpaceKey = ticket.targetSpaceKey;
@@ -88,6 +100,13 @@ export function attachVoiceWebSocketSession(opts: {
   let rxAudioFrames = 0;
   let txAudioFrames = 0;
   let zeroTxWarned = false;
+  let dtxPaused = false;
+  let dtxReason: VoiceDtxReason | null = null;
+  let dtxPausedSince: number | null = null;
+  let dtxPausedTotalMs = 0;
+  let dtxPauseCount = 0;
+  let dtxElidedFrames = 0;
+  let dtxTailFramesSynthesized = 0;
   const statsAcc = createVoiceStatsAccumulator();
   let engine: VoiceEngine | null = null;
   let openingEngInstance: VoiceEngine | null = null;
@@ -144,10 +163,70 @@ export function attachVoiceWebSocketSession(opts: {
     }
   };
 
+  const getCurrentDtxPausedMs = (): number => {
+    const ongoing = dtxPaused && dtxPausedSince !== null ? Math.max(0, clock() - dtxPausedSince) : 0;
+    return dtxPausedTotalMs + ongoing;
+  };
+
+  const getCurrentDtxElidedFrames = (): number => {
+    const ongoing = dtxPaused && dtxPausedSince !== null ? Math.max(0, clock() - dtxPausedSince) : 0;
+    return dtxElidedFrames + Math.round(ongoing / 20);
+  };
+
+  const getDtxDiagnostics = () => ({
+    dtxNegotiated,
+    dtxPaused,
+    dtxPauseCount,
+    dtxElidedFrames: getCurrentDtxElidedFrames(),
+    dtxPausedMs: Math.round(getCurrentDtxPausedMs()),
+    dtxTailFramesSynthesized,
+  });
+
+  const parseDtxReason = (raw: unknown): VoiceDtxReason =>
+    raw === "echo_guard" ? "echo_guard" : "silence";
+
+  const parseDtxSampleRate = (raw: unknown): number => {
+    if (typeof raw !== "number" || !Number.isFinite(raw)) return cfg.sampleRateIn;
+    return Math.max(MIN_SAMPLE_RATE, Math.min(MAX_SAMPLE_RATE, Math.round(raw)));
+  };
+
+  const enterDtxPause = (reason: VoiceDtxReason, sampleRate?: unknown) => {
+    const now = clock();
+    if (!dtxPaused) {
+      dtxPaused = true;
+      dtxReason = reason;
+      dtxPausedSince = now;
+      dtxPauseCount++;
+      const res = engine?.onDtxStateChanged?.(true, reason, parseDtxSampleRate(sampleRate));
+      if (res && typeof res.synthesizedTailFrames === "number") {
+        dtxTailFramesSynthesized += res.synthesizedTailFrames;
+      }
+      return;
+    }
+    if (dtxReason !== reason) {
+      dtxReason = reason;
+      engine?.onDtxStateChanged?.(true, reason, parseDtxSampleRate(sampleRate));
+    }
+  };
+
+  const exitDtxPause = () => {
+    if (!dtxPaused) return;
+    if (dtxPausedSince !== null) {
+      const durMs = Math.max(0, clock() - dtxPausedSince);
+      dtxPausedTotalMs += durMs;
+      dtxElidedFrames += Math.round(durMs / 20);
+    }
+    dtxPaused = false;
+    dtxReason = null;
+    dtxPausedSince = null;
+    engine?.onDtxStateChanged?.(false);
+  };
+
   const maybeWarnZeroTx = () => {
-    if (zeroTxWarned || closed || idleResetSent || engine?.name !== "native_cli") return;
+    if (zeroTxWarned || closed || idleResetSent || dtxPaused || engine?.name !== "native_cli") return;
     const elapsedMs = Math.max(0, clock() - openedAt);
-    if (rxAudioFrames >= ZERO_TX_WARN_MIN_RX_FRAMES && txAudioFrames === 0 && elapsedMs >= ZERO_TX_WARN_ELAPSED_MS) {
+    const activeElapsedMs = Math.max(0, elapsedMs - getCurrentDtxPausedMs());
+    if (rxAudioFrames >= ZERO_TX_WARN_MIN_RX_FRAMES && txAudioFrames === 0 && activeElapsedMs >= ZERO_TX_WARN_ELAPSED_MS) {
       zeroTxWarned = true;
       logger.log({
         kind: "voice_zero_tx_warning",
@@ -409,6 +488,7 @@ export function attachVoiceWebSocketSession(opts: {
           sessionId: ticket.sessionId,
           rxAudioFrames,
           txAudioFrames,
+          ...getDtxDiagnostics(),
           ...statsAcc.snapshot(null),
         },
       });
@@ -533,6 +613,7 @@ export function attachVoiceWebSocketSession(opts: {
           durationMs: Math.max(0, clock() - openedAt),
           rxAudioFrames,
           txAudioFrames,
+          ...getDtxDiagnostics(),
           ...statsAcc.snapshot(finalEng),
         },
       });
@@ -555,6 +636,7 @@ export function attachVoiceWebSocketSession(opts: {
           portKind: ticket.portKind,
           paneId: target?.paneId ?? null,
           mode,
+          ...(negotiatedCapabilities.length > 0 ? { capabilities: negotiatedCapabilities } : {}),
           ...(clientMeta ?? {}),
         },
       });
@@ -569,6 +651,7 @@ export function attachVoiceWebSocketSession(opts: {
         targetPaneId: target?.paneId ?? null,
         engine: await eng.status(),
         idleResetS: cfg.idleResetS,
+        ...(negotiatedCapabilities.length > 0 ? { capabilities: negotiatedCapabilities } : {}),
       });
     })
     .catch((err) => {
@@ -610,6 +693,9 @@ export function attachVoiceWebSocketSession(opts: {
       }
       lastActivity = clock();
       if (idleResetSent || !engine) return;
+      if (dtxPaused) {
+        exitDtxPause();
+      }
       rxAudioFrames++;
       maybeWarnZeroTx();
       engine.sendAudio(unpacked.pcm16, unpacked.sampleRate);
@@ -630,6 +716,7 @@ export function attachVoiceWebSocketSession(opts: {
     }
     lastActivity = clock();
     if (mtype === "resume") {
+      exitDtxPause();
       if (idleResetSent || !engine) {
         emitJson({ type: "state", state: "connecting", detail: "Reconnecting voice..." });
         try {
@@ -645,6 +732,7 @@ export function attachVoiceWebSocketSession(opts: {
             targetPaneId: target?.paneId ?? null,
             engine: await eng.status(),
             idleResetS: cfg.idleResetS,
+            ...(negotiatedCapabilities.length > 0 ? { capabilities: negotiatedCapabilities } : {}),
           });
         } catch (err) {
           const message = err instanceof Error ? err.message : "Voice engine unavailable";
@@ -669,8 +757,31 @@ export function attachVoiceWebSocketSession(opts: {
       emitJson({ type: "mode", mode });
       return;
     }
+    if (mtype === "dtx_pause") {
+      if (!idleResetSent && engine) {
+        enterDtxPause(parseDtxReason(msg.reason), msg.sampleRate);
+      }
+      return;
+    }
+    if (mtype === "dtx_resume") {
+      exitDtxPause();
+      return;
+    }
+    if (mtype === "dtx_state") {
+      if (msg.active === true) {
+        if (!idleResetSent && engine) {
+          enterDtxPause(parseDtxReason(msg.reason), msg.sampleRate);
+        }
+      } else if (msg.active === false) {
+        exitDtxPause();
+      }
+      return;
+    }
     if (mtype === "set_mute") {
       muted = Boolean(msg.muted);
+      if (muted) {
+        exitDtxPause();
+      }
       emitJson({ type: "mute", muted });
       return;
     }
@@ -695,6 +806,7 @@ export function attachVoiceWebSocketSession(opts: {
       return;
     }
     if (mtype === "set_target") {
+      exitDtxPause();
       const excludeLocal =
         ticket.portKind === "remote" || Boolean(engine?.isCloud) || isCloudVoiceConfigured();
       const reqSpaceKey = typeof msg.spaceKey === "string" ? msg.spaceKey : null;
@@ -768,6 +880,7 @@ export function attachVoiceWebSocketSession(opts: {
       return;
     }
     if (mtype === "barge_in") {
+      exitDtxPause();
       if (engine) engine.bargeIn();
       else emitJson({ type: "barge_in_ack" });
       return;
