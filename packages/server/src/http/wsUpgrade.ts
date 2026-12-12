@@ -391,12 +391,14 @@ export function attachDeskWebSockets(
     ws: WebSocket,
     meta: PushClientMeta,
     rawSnap: DeskSnapshot,
-    unlocked: boolean
+    unlocked: boolean,
+    getClientSnap: (meta: PushClientMeta, unlocked: boolean) => DeskSnapshot = (clientMeta, isUnlocked) =>
+      ctx.clientSnapshot(rawSnap, isUnlocked, {
+        lazyFeeds: clientMeta.caps.lazyFeeds,
+        activeSpaceKey: clientMeta.activeSpaceKey,
+      })
   ): void => {
-    const clientSnap = ctx.clientSnapshot(rawSnap, unlocked, {
-      lazyFeeds: meta.caps.lazyFeeds,
-      activeSpaceKey: meta.activeSpaceKey,
-    });
+    const clientSnap = getClientSnap(meta, unlocked);
     if (meta.caps.snapshotDelta) {
       meta.seq += 1;
       meta.forceFullNext = false;
@@ -418,18 +420,19 @@ export function attachDeskWebSockets(
     ws: WebSocket,
     meta: PushClientMeta,
     rawSnap: DeskSnapshot,
-    unlocked: boolean
+    unlocked: boolean,
+    getClientSnap?: (meta: PushClientMeta, unlocked: boolean) => DeskSnapshot
   ): void => {
     if (!meta.caps.snapshotDelta) {
-      sendFullSnapshotToClient(ws, meta, rawSnap, unlocked);
+      sendFullSnapshotToClient(ws, meta, rawSnap, unlocked, getClientSnap);
       return;
     }
     const lockFlipped = meta.lastUnlocked !== unlocked;
     if (meta.forceFullNext || lockFlipped || !meta.lastSentSnapshot) {
-      sendFullSnapshotToClient(ws, meta, rawSnap, unlocked);
+      sendFullSnapshotToClient(ws, meta, rawSnap, unlocked, getClientSnap);
       return;
     }
-    const nextClientSnap = ctx.clientSnapshot(rawSnap, unlocked, {
+    const nextClientSnap = getClientSnap?.(meta, unlocked) ?? ctx.clientSnapshot(rawSnap, unlocked, {
       lazyFeeds: meta.caps.lazyFeeds,
       activeSpaceKey: meta.activeSpaceKey,
     });
@@ -609,6 +612,24 @@ export function attachDeskWebSockets(
     const nowMs = clock();
 
     for (const [scope, { isUnlocked, clients: scopeClients }] of clientsByScope.entries()) {
+      const snapshotCache = new Map<string, DeskSnapshot>();
+      const getCachedClientSnapshot = (meta: PushClientMeta, unlocked: boolean): DeskSnapshot => {
+        const lazyFeeds = meta.caps.lazyFeeds;
+        const activeSpaceKey = meta.activeSpaceKey;
+        const cacheKey = JSON.stringify([
+          unlocked,
+          lazyFeeds === undefined ? ["undefined"] : ["value", lazyFeeds],
+          activeSpaceKey === undefined ? ["undefined"] : ["value", activeSpaceKey],
+        ]);
+        const cached = snapshotCache.get(cacheKey);
+        if (cached) return cached;
+        const clientSnap = ctx.clientSnapshot(snap, unlocked, {
+          lazyFeeds,
+          activeSpaceKey,
+        });
+        snapshotCache.set(cacheKey, clientSnap);
+        return clientSnap;
+      };
       const scopedSnap = ctx.clientSnapshot(snap, isUnlocked);
       const decision = broadcastTracker.evaluateBroadcast(scope, scopedSnap, nowMs);
       const targets = decision.shouldBroadcast
@@ -631,7 +652,7 @@ export function attachDeskWebSockets(
         try {
           const unlocked = ready.unlocked;
           if (meta.caps.snapshotDelta || meta.caps.lazyFeeds) {
-            sendUpdateToCapableClient(ws, meta, snap, unlocked);
+            sendUpdateToCapableClient(ws, meta, snap, unlocked, getCachedClientSnapshot);
           } else {
             if (!legacyPayloadBuf) {
               legacyPayloadBuf = Buffer.from(
