@@ -11,6 +11,7 @@ import type {
 } from "@desk-v2/schema";
 import { setBoundedMapEntry } from "../memoryGuard.js";
 import { isSpacePrivateForRemote } from "../remotePrivacy.js";
+import { findClaudeTranscriptPathAsync, findCodexTranscriptPathAsync } from "./claudeTranscriptLookup.js";
 
 export const QUOTA_BURN_WINDOW_HOURS = 5;
 export const QUOTA_BURN_PACE_MINUTES = 30;
@@ -316,8 +317,6 @@ export function projectQuotaBurnWindow(input: {
   };
 }
 
-const MAX_ASYNC_WALK_ENTRIES = 600;
-
 async function pathExistsAsync(target: string): Promise<boolean> {
   try {
     await fs.promises.access(target, fs.constants.R_OK);
@@ -358,48 +357,6 @@ async function readAgyRegistryMapAsync(
     }
   }
   return out;
-}
-
-async function findNewestMatchingFileAsync(
-  rootDir: string,
-  depth: number,
-  predicate: (name: string) => boolean
-): Promise<string | null> {
-  let bestPath: string | null = null;
-  let bestMtime = -1;
-  let visited = 0;
-
-  const walk = async (dir: string, remaining: number): Promise<void> => {
-    if (visited >= MAX_ASYNC_WALK_ENTRIES) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (visited >= MAX_ASYNC_WALK_ENTRIES) return;
-      if (entry.isSymbolicLink()) continue;
-      visited++;
-      const full = path.join(dir, entry.name);
-      if (remaining > 0 && entry.isDirectory()) {
-        await walk(full, remaining - 1);
-      } else if (remaining === 0 && entry.isFile() && predicate(entry.name)) {
-        try {
-          const st = await fs.promises.lstat(full);
-          if (st.isFile() && st.mtimeMs > bestMtime) {
-            bestMtime = st.mtimeMs;
-            bestPath = full;
-          }
-        } catch {
-          // ignore
-        }
-      }
-    }
-  };
-
-  await walk(rootDir, depth);
-  return bestPath;
 }
 
 async function readSessionQuotaOverrideAsync(
@@ -498,6 +455,7 @@ export function createQuotaBurnService(opts: {
     agent: AgentKind,
     sessionId: string,
     registryPath: string | null,
+    cwd: string | null | undefined,
     nowMs: number
   ): Promise<string | null> => {
     if (!SESSION_ID_RE.test(sessionId)) return null;
@@ -535,17 +493,9 @@ export function createQuotaBurnService(opts: {
         if (await pathExistsAsync(fullCandidate)) found = fullCandidate;
       }
     } else if (agent === "claude") {
-      found = await findNewestMatchingFileAsync(
-        path.join(homeDir, ".claude", "projects"),
-        1,
-        (name) => name === `${sessionId}.jsonl`
-      );
+      found = await findClaudeTranscriptPathAsync(homeDir, sessionId, cwd);
     } else if (agent === "codex") {
-      found = await findNewestMatchingFileAsync(
-        path.join(homeDir, ".codex", "sessions"),
-        3,
-        (name) => name.startsWith("rollout-") && name.endsWith(`-${sessionId}.jsonl`)
-      );
+      found = await findCodexTranscriptPathAsync(homeDir, sessionId);
     }
 
     setBoundedMapEntry(pathCache, cacheKey, { path: found, checkedAt: nowMs }, MAX_PATH_CACHE_ENTRIES);
@@ -598,6 +548,7 @@ export function createQuotaBurnService(opts: {
           pane.agent,
           sid,
           agyEntry?.transcriptPath ?? null,
+          pane.cwd,
           nowMs
         );
         if (!tPath) {

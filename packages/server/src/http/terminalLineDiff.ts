@@ -8,6 +8,7 @@ import {
 } from "@desk-v2/schema";
 
 export const TERMINAL_DIFF_MAX_RATIO = 0.7;
+export const TERMINAL_DIFF_MAX_CHANGED_LINE_RATIO = 0.65;
 export const TERMINAL_DIFF_DRAMATIC_LINE_DELTA_MIN = 20;
 export const TERMINAL_DIFF_DRAMATIC_LINE_DELTA_RATIO = 0.5;
 
@@ -528,17 +529,14 @@ export function buildTerminalWsPayload(args: {
     return makeFull();
   }
 
-  const fullPayload: WsTerminalFullFrameMessage = {
-    type: "terminal",
-    paneId,
-    format,
-    source,
-    lines: nextText,
-    at: capturedAt,
-    seq,
-  };
-  const fullJson = JSON.stringify(fullPayload);
-  const fullBytes = Buffer.byteLength(fullJson, "utf8");
+  // Fast short-circuit on scroll / full-screen redraw: skip diff serialization completely
+  // when >65% of lines changed (avoids triple JSON.stringify on heavy terminal frames).
+  if (
+    nextLines.length > 0 &&
+    diff.changedLines.length > nextLines.length * TERMINAL_DIFF_MAX_CHANGED_LINE_RATIO
+  ) {
+    return makeFull();
+  }
 
   const diffPayload: WsTerminalDiffMessage = {
     type: "frame_diff",
@@ -553,14 +551,28 @@ export function buildTerminalWsPayload(args: {
   };
   const diffJson = JSON.stringify(diffPayload);
   const diffBytes = Buffer.byteLength(diffJson, "utf8");
-
-  const changedTextBytes = Buffer.byteLength(JSON.stringify(diff.changedLines), "utf8");
   const fullTextBytes = Buffer.byteLength(nextText, "utf8");
 
-  if (
-    diffBytes > fullBytes * TERMINAL_DIFF_MAX_RATIO ||
-    (fullTextBytes > 0 && changedTextBytes > fullTextBytes * TERMINAL_DIFF_MAX_RATIO)
-  ) {
+  // Because fullPayload wraps nextText (so fullBytes > fullTextBytes) and diffPayload wraps
+  // changedLines (so diffBytes > changedTextBytes), diffBytes <= fullTextBytes * 0.7 guarantees
+  // the diff is strictly within both byte-ratio budgets without serializing fullPayload at all.
+  if (fullTextBytes > 0 && diffBytes <= fullTextBytes * TERMINAL_DIFF_MAX_RATIO) {
+    return { kind: "diff", payload: diffPayload, json: diffJson, bytes: diffBytes };
+  }
+
+  const fullPayload: WsTerminalFullFrameMessage = {
+    type: "terminal",
+    paneId,
+    format,
+    source,
+    lines: nextText,
+    at: capturedAt,
+    seq,
+  };
+  const fullJson = JSON.stringify(fullPayload);
+  const fullBytes = Buffer.byteLength(fullJson, "utf8");
+
+  if (diffBytes > fullBytes * TERMINAL_DIFF_MAX_RATIO) {
     return { kind: "full", payload: fullPayload, json: fullJson, bytes: fullBytes };
   }
 

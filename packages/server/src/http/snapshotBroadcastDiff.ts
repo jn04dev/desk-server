@@ -209,52 +209,89 @@ export function projectSnapshotForSemanticHash(snap: DeskSnapshot): unknown {
   };
 }
 
-function updateCanonicalJsonHash(hash: crypto.Hash, value: unknown): void {
+const HASH_BATCH_FLUSH_CHARS = 16_384;
+const semanticHashCache = new WeakMap<DeskSnapshot, string>();
+
+interface HashChunkBuffer {
+  readonly hash: crypto.Hash;
+  readonly parts: string[];
+  chars: number;
+}
+
+function pushHashChunk(buf: HashChunkBuffer, chunk: string): void {
+  buf.parts.push(chunk);
+  buf.chars += chunk.length;
+  if (buf.chars >= HASH_BATCH_FLUSH_CHARS) {
+    buf.hash.update(buf.parts.join(""));
+    buf.parts.length = 0;
+    buf.chars = 0;
+  }
+}
+
+function flushHashBuffer(buf: HashChunkBuffer): void {
+  if (buf.parts.length > 0) {
+    buf.hash.update(buf.parts.join(""));
+    buf.parts.length = 0;
+    buf.chars = 0;
+  }
+}
+
+function updateCanonicalJsonHash(buf: HashChunkBuffer, value: unknown): void {
   if (value === null || value === undefined) {
-    hash.update("null");
+    pushHashChunk(buf, "null");
     return;
   }
   const t = typeof value;
   if (t === "boolean" || t === "number" || t === "string") {
-    hash.update(JSON.stringify(value));
+    pushHashChunk(buf, JSON.stringify(value));
     return;
   }
   if (Array.isArray(value)) {
-    hash.update("[");
+    pushHashChunk(buf, "[");
     for (let i = 0; i < value.length; i++) {
-      if (i > 0) hash.update(",");
-      updateCanonicalJsonHash(hash, value[i]);
+      if (i > 0) pushHashChunk(buf, ",");
+      updateCanonicalJsonHash(buf, value[i]);
     }
-    hash.update("]");
+    pushHashChunk(buf, "]");
     return;
   }
   if (t === "object") {
     const rec = value as Record<string, unknown>;
     const keys = Object.keys(rec).sort();
-    hash.update("{");
+    pushHashChunk(buf, "{");
     let first = true;
     for (const k of keys) {
       const v = rec[k];
       if (v === undefined) continue;
-      if (!first) hash.update(",");
+      if (!first) pushHashChunk(buf, ",");
       first = false;
-      hash.update(JSON.stringify(k));
-      hash.update(":");
-      updateCanonicalJsonHash(hash, v);
+      pushHashChunk(buf, JSON.stringify(k));
+      pushHashChunk(buf, ":");
+      updateCanonicalJsonHash(buf, v);
     }
-    hash.update("}");
+    pushHashChunk(buf, "}");
   }
 }
 
 /**
  * Compute a deterministic SHA-256 semantic digest of a scope-sanitized `DeskSnapshot`,
  * excluding per-tick volatile timestamps and runtime telemetry counters.
- * Streams canonical JSON fragments directly into the hash to avoid giant intermediate strings.
+ * Batches canonical JSON fragments into 16 KB chunks to minimize OpenSSL binding overhead
+ * and memoizes per immutable snapshot instance.
  */
 export function computeSnapshotSemanticHash(snap: DeskSnapshot): string {
-  const hash = crypto.createHash("sha256");
-  updateCanonicalJsonHash(hash, projectSnapshotForSemanticHash(snap));
-  return hash.digest("hex");
+  const cached = semanticHashCache.get(snap);
+  if (cached !== undefined) return cached;
+  const buf: HashChunkBuffer = {
+    hash: crypto.createHash("sha256"),
+    parts: [],
+    chars: 0,
+  };
+  updateCanonicalJsonHash(buf, projectSnapshotForSemanticHash(snap));
+  flushHashBuffer(buf);
+  const digest = buf.hash.digest("hex");
+  semanticHashCache.set(snap, digest);
+  return digest;
 }
 
 interface ScopeBroadcastState {

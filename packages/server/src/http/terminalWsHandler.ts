@@ -1,0 +1,523 @@
+import type http from "node:http";
+import type { Duplex } from "node:stream";
+import { Effect, Schema } from "effect";
+import WebSocket, { type WebSocketServer } from "ws";
+import {
+  TerminalInputRequest,
+  type Space,
+  type TerminalFormat,
+  type TerminalSource,
+} from "@desk-v2/schema";
+import type { HerdrAdapterApi } from "../adapters/herdr.js";
+import { isSpacePrivateForRemote, redactTerminalForRemote } from "../remotePrivacy.js";
+import type { DeviceLookup, PortKind, SecurityGuardApi } from "../security/guard.js";
+import type { LocalUnlockController } from "./deviceAuthRoutes.js";
+import {
+  buildTerminalWsPayload,
+  hasTerminalDiffCapability,
+  normalizeTerminalOutput,
+  splitTerminalLines,
+} from "./terminalLineDiff.js";
+import { checkRemoteTerminalInputPolicy, PANE_ID_RE } from "./terminalRoutes.js";
+
+export const MAX_TERMINAL_WS = 8;
+export const TERMINAL_WS_ACTIVE_POLL_MS = 80;
+export const TERMINAL_WS_IDLE_POLL_MS = 300;
+export const TERMINAL_WS_ACTIVE_WINDOW_MS = 1_500;
+export const TERMINAL_WS_POST_INPUT_ECHO_MS = 40;
+
+export interface TerminalClientMeta {
+  readonly deviceId: string | null;
+  readonly liveCheck: () => boolean;
+  readonly localUnlocked: boolean;
+  readonly localUnlockCheck: (() => boolean) | null;
+  readonly close: (code: number, reason: string) => void;
+  readonly terminate: (reason: string) => void;
+  alive: boolean;
+}
+
+/**
+ * Pure adaptive polling delay policy for live terminal WebSockets:
+ * - 80 ms (~12.5 FPS) while output is actively changing or within 1.5s of user input
+ * - 300 ms when idle or backed up under send backpressure
+ */
+export function computeNextTerminalPollDelayMs(args: {
+  readonly nowMs: number;
+  readonly lastActivityAtMs: number;
+  readonly outputChanged: boolean;
+  readonly backpressured: boolean;
+}): number {
+  if (args.backpressured) return TERMINAL_WS_IDLE_POLL_MS;
+  if (
+    args.outputChanged ||
+    (args.lastActivityAtMs > 0 && args.nowMs - args.lastActivityAtMs < TERMINAL_WS_ACTIVE_WINDOW_MS)
+  ) {
+    return TERMINAL_WS_ACTIVE_POLL_MS;
+  }
+  return TERMINAL_WS_IDLE_POLL_MS;
+}
+
+export async function handleTerminalWsUpgrade(args: {
+  readonly req: http.IncomingMessage;
+  readonly socket: Duplex;
+  readonly head: Buffer;
+  readonly rawPaneParam: string;
+  readonly urlPath: string;
+  readonly portKind: PortKind;
+  readonly guard: SecurityGuardApi;
+  readonly deviceLookup: DeviceLookup;
+  readonly herdr: HerdrAdapterApi;
+  readonly localUnlock: LocalUnlockController;
+  readonly terminalWss: WebSocketServer;
+  readonly terminalClients: Map<WebSocket, TerminalClientMeta>;
+  readonly maxTerminalBufferedBytes: number;
+  readonly maxTerminalConsecutiveDrops: number;
+  readonly isStopping: () => boolean;
+  readonly findPaneOwner: (paneId: string) => Space | undefined;
+  readonly triggerRefresh: () => void;
+  readonly makeLiveCheck: (
+    hdrs: Record<string, string | string[] | undefined>,
+    deviceId: string | null
+  ) => () => boolean;
+  readonly rejectUpgrade: (socket: Duplex, status: number, reason: string) => void;
+  readonly clock: () => number;
+}): Promise<void> {
+  const {
+    req,
+    socket,
+    head,
+    rawPaneParam,
+    urlPath,
+    portKind,
+    guard,
+    deviceLookup,
+    herdr,
+    localUnlock,
+    terminalWss,
+    terminalClients,
+    maxTerminalBufferedBytes,
+    maxTerminalConsecutiveDrops,
+    isStopping,
+    findPaneOwner,
+    triggerRefresh,
+    makeLiveCheck,
+    rejectUpgrade,
+    clock,
+  } = args;
+
+  let paneId = "";
+  try {
+    paneId = decodeURIComponent(rawPaneParam);
+  } catch {
+    rejectUpgrade(socket, 400, "invalid pane id");
+    return;
+  }
+  if (!PANE_ID_RE.test(paneId)) {
+    rejectUpgrade(socket, 400, "invalid pane id");
+    return;
+  }
+
+  const hdrs = req.headers;
+  const checked = await Effect.runPromise(
+    guard.checkWsUpgrade(portKind, urlPath, hdrs, false, deviceLookup).pipe(Effect.either)
+  );
+  if (checked._tag === "Left") {
+    rejectUpgrade(socket, checked.left.status, checked.left.reason);
+    return;
+  }
+
+  const ownerSpace = findPaneOwner(paneId);
+  const unlockHeader =
+    typeof hdrs["x-desk-local-unlock"] === "string" ? hdrs["x-desk-local-unlock"] : undefined;
+  const termUnlockCheck = localUnlock.createLocalUnlockCheck(
+    unlockHeader,
+    checked.right.deviceId,
+    checked.right.authMethod
+  );
+  if (
+    portKind === "remote" &&
+    (!ownerSpace || (isSpacePrivateForRemote(ownerSpace) && !termUnlockCheck))
+  ) {
+    rejectUpgrade(socket, 403, "Private or unknown pane terminal is unavailable remotely");
+    return;
+  }
+  if (!ownerSpace) {
+    rejectUpgrade(socket, 404, "pane not found");
+    return;
+  }
+  if (terminalClients.size >= MAX_TERMINAL_WS) {
+    rejectUpgrade(socket, 503, "too many live terminal streams");
+    return;
+  }
+
+  const qs = new URL(req.url ?? urlPath, "http://127.0.0.1").searchParams;
+  const format: TerminalFormat = qs.get("format") === "text" ? "text" : "ansi";
+  const source: TerminalSource = qs.get("source") === "recent" ? "recent" : "visible";
+  const rawWsLines = Number(qs.get("lines") ?? 80);
+  const lines = Number.isFinite(rawWsLines) ? rawWsLines : 80;
+  const supportsLineDiff = hasTerminalDiffCapability(qs, hdrs);
+  const deviceId = checked.right.deviceId;
+  const liveCheck = makeLiveCheck(hdrs, deviceId);
+
+  terminalWss.handleUpgrade(req, socket, head, (ws) => {
+    const sock = socket as Duplex & { setKeepAlive?: (enable?: boolean, initialDelay?: number) => void };
+    sock.setKeepAlive?.(true, 30_000);
+    let closed = false;
+    let inFlight = false;
+    let hasSentInitialFrame = false;
+    let lastRawLines: string | null = null;
+    let lastSent: string | null = null;
+    let lastSentLines: string[] | null = null;
+    let currentSeq = 0;
+    let forceQueuedWhileInFlight = false;
+    let forceOnNextTick = false;
+    let backpressureDrops = 0;
+    let lastActivityAtMs = 0;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let postInputEchoTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearTimers = () => {
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (postInputEchoTimer) {
+        clearTimeout(postInputEchoTimer);
+        postInputEchoTimer = null;
+      }
+    };
+
+    const closeClient = (code = 1000, reason = "closed") => {
+      if (closed) return;
+      closed = true;
+      clearTimers();
+      terminalClients.delete(ws);
+      if (ws.readyState <= WebSocket.OPEN) {
+        try {
+          ws.close(code, reason);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const terminateClient = (reason: string) => {
+      if (closed) return;
+      closed = true;
+      clearTimers();
+      terminalClients.delete(ws);
+      console.warn(`[desk-server ws] terminating stalled ${portKind} terminal client ${paneId} (${reason})`);
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    };
+
+    const termMeta: TerminalClientMeta = {
+      deviceId,
+      liveCheck,
+      localUnlocked: Boolean(termUnlockCheck),
+      localUnlockCheck: termUnlockCheck,
+      close: closeClient,
+      terminate: terminateClient,
+      alive: true,
+    };
+    terminalClients.set(ws, termMeta);
+    ws.on("pong", () => {
+      termMeta.alive = true;
+    });
+
+    const checkPrivacyStillAllowed = (): boolean => {
+      if (portKind !== "remote") return true;
+      const curOwner = findPaneOwner(paneId);
+      if (!curOwner) return false;
+      if (!isSpacePrivateForRemote(curOwner)) return true;
+      return Boolean(termUnlockCheck && termUnlockCheck());
+    };
+
+    const scheduleNextPoll = (delayMs: number) => {
+      if (closed || ws.readyState !== WebSocket.OPEN) return;
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        void pushFrame(false, true);
+      }, delayMs);
+      pollTimer.unref?.();
+    };
+
+    const checkBackpressure = (mustSendFull: boolean): "ok" | "dropped" | "terminated" => {
+      const socketBuffered = sock.writableLength;
+      const buffered = ws.bufferedAmount;
+      if (socketBuffered > maxTerminalBufferedBytes * 4) {
+        terminateClient(`severe backpressure (${socketBuffered} socket bytes buffered)`);
+        return "terminated";
+      }
+      if (buffered > maxTerminalBufferedBytes) {
+        if (mustSendFull || forceQueuedWhileInFlight) {
+          forceOnNextTick = true;
+          forceQueuedWhileInFlight = false;
+        }
+        if (socketBuffered > maxTerminalBufferedBytes) {
+          backpressureDrops += 1;
+          if (backpressureDrops >= maxTerminalConsecutiveDrops) {
+            terminateClient(
+              `sustained backpressure (${buffered} bytes buffered, ${socketBuffered} socket bytes across ${backpressureDrops} frames)`
+            );
+            return "terminated";
+          }
+        }
+        return "dropped";
+      }
+      backpressureDrops = 0;
+      return "ok";
+    };
+
+    const pushFrame = async (force = false, fromPoll = false) => {
+      if (closed || ws.readyState !== WebSocket.OPEN) return;
+      if (inFlight) {
+        if (force) forceQueuedWhileInFlight = true;
+        return;
+      }
+      const mustSendFull = force || forceOnNextTick || forceQueuedWhileInFlight;
+      forceQueuedWhileInFlight = false;
+      forceOnNextTick = false;
+      if (isStopping()) {
+        closeClient(1001, "Desk Server stopping");
+        return;
+      }
+      if (!liveCheck()) {
+        closeClient(4401, "device revoked or expired");
+        return;
+      }
+      if (!checkPrivacyStillAllowed()) {
+        closeClient(4403, "Space requires local unlock");
+        return;
+      }
+
+      inFlight = true;
+      let outputChanged = false;
+      let backpressured = false;
+      const wasInitial = !hasSentInitialFrame;
+
+      try {
+        const rawRes = await Effect.runPromise(herdr.readPaneTerminal(paneId, { format, source, lines }));
+        if (closed || ws.readyState !== WebSocket.OPEN) return;
+        if (!liveCheck()) {
+          closeClient(4401, "device revoked or expired");
+          return;
+        }
+        if (!checkPrivacyStillAllowed()) {
+          closeClient(4403, "Space requires local unlock");
+          return;
+        }
+        const curOwner = findPaneOwner(paneId);
+        const stillUnlocked = Boolean(termUnlockCheck && termUnlockCheck());
+        const spaceIsPrivate = isSpacePrivateForRemote(curOwner);
+        const res =
+          portKind === "remote"
+            ? { ...redactTerminalForRemote(rawRes, spaceIsPrivate && !stillUnlocked), format, source }
+            : rawRes;
+        if (!res.ok) {
+          if (mustSendFull) {
+            ws.send(JSON.stringify({ type: "error", message: res.error ?? "terminal read failed" }));
+          }
+          return;
+        }
+
+        // Fast idle short-circuit before ANSI normalization or line-diff computation
+        if (!mustSendFull && lastRawLines !== null && res.lines === lastRawLines) {
+          return;
+        }
+
+        if (!supportsLineDiff) {
+          if (mustSendFull || res.lines !== lastSent) {
+            const bp = checkBackpressure(mustSendFull);
+            if (bp !== "ok") {
+              backpressured = bp === "dropped";
+              return;
+            }
+            const changedFromPrior = lastSent !== null && res.lines !== lastSent;
+            lastRawLines = res.lines;
+            lastSent = res.lines;
+            hasSentInitialFrame = true;
+            if (changedFromPrior) {
+              outputChanged = true;
+              lastActivityAtMs = clock();
+            }
+            const frameBuf = Buffer.from(
+              JSON.stringify({
+                type: "terminal",
+                paneId,
+                format,
+                source,
+                lines: res.lines,
+                at: Date.now(),
+              }),
+              "utf8"
+            );
+            ws.send(frameBuf, { binary: false });
+          }
+        } else {
+          const normalized = normalizeTerminalOutput(res.lines, format);
+          const nextLines = splitTerminalLines(normalized);
+          const nextSeq = currentSeq + 1;
+          const built = buildTerminalWsPayload({
+            paneId,
+            format,
+            source,
+            capturedAt: Date.now(),
+            prevLines: mustSendFull ? null : lastSentLines,
+            nextLines,
+            nextText: normalized,
+            baseSeq: currentSeq,
+            seq: nextSeq,
+            forceFull: mustSendFull,
+          });
+          if (built.kind === "unchanged") {
+            lastRawLines = res.lines;
+            return;
+          }
+          const bp = checkBackpressure(mustSendFull);
+          if (bp !== "ok") {
+            backpressured = bp === "dropped";
+            return;
+          }
+          const changedFromPrior = lastSent !== null && normalized !== lastSent;
+          currentSeq = nextSeq;
+          lastRawLines = res.lines;
+          lastSentLines = nextLines;
+          lastSent = normalized;
+          hasSentInitialFrame = true;
+          if (changedFromPrior) {
+            outputChanged = true;
+            lastActivityAtMs = clock();
+          }
+          ws.send(Buffer.from(built.json, "utf8"), { binary: false });
+        }
+      } catch {
+        // ignore transient poll errors
+      } finally {
+        inFlight = false;
+        if (forceQueuedWhileInFlight && !closed && ws.readyState === WebSocket.OPEN) {
+          forceQueuedWhileInFlight = false;
+          void pushFrame(true, fromPoll);
+        } else if ((fromPoll || !pollTimer) && !closed && ws.readyState === WebSocket.OPEN) {
+          const delayMs = computeNextTerminalPollDelayMs({
+            nowMs: clock(),
+            lastActivityAtMs,
+            outputChanged: outputChanged && !wasInitial,
+            backpressured,
+          });
+          scheduleNextPoll(delayMs);
+        }
+      }
+    };
+
+    void pushFrame(true, true);
+
+    ws.on("message", (raw) => {
+      termMeta.alive = true;
+      if (closed) return;
+      if (isStopping()) {
+        closeClient(1001, "Desk Server stopping");
+        return;
+      }
+      if (!liveCheck()) {
+        closeClient(4401, "device revoked or expired");
+        return;
+      }
+      if (!checkPrivacyStillAllowed()) {
+        closeClient(4403, "Space requires local unlock");
+        return;
+      }
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+      } catch {
+        ws.send(JSON.stringify({ type: "error", message: "invalid JSON message" }));
+        return;
+      }
+      if (msg.type === "ping") {
+        ws.send(JSON.stringify({ type: "pong", at: Date.now() }));
+        return;
+      }
+      if (msg.type === "refresh" || msg.type === "resync") {
+        void pushFrame(true, false);
+        return;
+      }
+      if (msg.type === "input") {
+        const decoded = Schema.decodeUnknownEither(TerminalInputRequest)(msg);
+        if (decoded._tag === "Left") {
+          ws.send(
+            JSON.stringify({
+              type: "input_result",
+              ok: false,
+              paneId,
+              error: "invalid terminal input or disallowed key",
+            })
+          );
+          return;
+        }
+        if (portKind === "remote") {
+          const policyError = checkRemoteTerminalInputPolicy(
+            findPaneOwner(paneId),
+            paneId,
+            decoded.right.text,
+            decoded.right.keys
+          );
+          if (policyError) {
+            ws.send(JSON.stringify({ type: "input_result", ok: false, paneId, error: policyError }));
+            return;
+          }
+        }
+        const curSpace = findPaneOwner(paneId);
+        void Effect.runPromise(
+          herdr.sendTerminalInput(paneId, {
+            text: decoded.right.text,
+            keys: decoded.right.keys,
+            requestId: decoded.right.requestId,
+            dedupeScope: deviceId ?? "local",
+            verifyLiveAgent: portKind === "remote",
+            deviceId,
+            portKind,
+            spaceKey: curSpace?.spaceKey ?? null,
+            isPrivate: isSpacePrivateForRemote(curSpace),
+          })
+        )
+          .then((res) => {
+            if (closed || ws.readyState !== WebSocket.OPEN) return;
+            ws.send(JSON.stringify({ type: "input_result", ok: res.ok, paneId, error: res.error }));
+            if (res.ok) {
+              lastActivityAtMs = clock();
+              triggerRefresh();
+              void pushFrame(!supportsLineDiff, false);
+              if (postInputEchoTimer) {
+                clearTimeout(postInputEchoTimer);
+                postInputEchoTimer = null;
+              }
+              postInputEchoTimer = setTimeout(() => {
+                postInputEchoTimer = null;
+                if (!closed && ws.readyState === WebSocket.OPEN) {
+                  void pushFrame(false, false);
+                }
+              }, TERMINAL_WS_POST_INPUT_ECHO_MS);
+              postInputEchoTimer.unref?.();
+              scheduleNextPoll(TERMINAL_WS_ACTIVE_POLL_MS);
+            }
+          })
+          .catch(() => {
+            if (!closed && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: "input_result", ok: false, paneId, error: "terminal input failed" }));
+            }
+          });
+      }
+    });
+
+    ws.on("close", () => closeClient(1000, "client closed"));
+    ws.on("error", () => closeClient(1011, "socket error"));
+  });
+}

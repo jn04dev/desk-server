@@ -48,16 +48,13 @@ import {
   selectWorkspacePanes,
   spaceSlug,
 } from "./herdrPanes.js";
+import { readFixtureHerdrSnapshot } from "./herdrFixtureSnapshot.js";
 import { createHerdrPermissionProber } from "./herdrPermissionProbe.js";
 import { makeHerdrSpaceLifecycle, type SpaceLifecycleResult } from "./herdrSpaceLifecycle.js";
+import { resolveStablePaneUpdatedAt, resolveStableSpaceUpdatedAt } from "./herdrStability.js";
 import { makeHerdrTerminalActions, type HerdrRuntimeState } from "./herdrTerminal.js";
-import {
-  hashPermissionPromptFingerprint,
-  normalizePermissionPromptFingerprint,
-  parseAgentListEntries,
-} from "./permissionKeys.js";
+import { parseAgentListEntries } from "./permissionKeys.js";
 import type { PermissionAuthCheckResult } from "./permissionResponder.js";
-import { extractStructuredPromptOptions } from "./permissionOptions.js";
 import {
   createPaneMetadataResolver,
   detectOffloadBadge,
@@ -236,6 +233,8 @@ export function makeHerdrAdapter(opts: {
     clock: opts.clock,
   });
   const artifactIndex = new Map<string, IndexedArtifact>();
+  let prevPanesById = new Map<string, Pane>();
+  let prevSpacesByKey = new Map<string, Space>();
   const runtimeState: HerdrRuntimeState = {
     livePaneIds: new Set<string>(),
     blockedPermissionPaneIds: new Set<string>(),
@@ -306,86 +305,12 @@ export function makeHerdrAdapter(opts: {
     readSnapshot(openDecisionCounts) {
       return Effect.gen(function* () {
         if (opts.fixture) {
-          const retiredPaneIds = new Set<string>();
-          const orderedFixtureSpaces = fixtureWorkspaceOrder
-            ? [...opts.fixture.spaces]
-                .sort((a, b) => {
-                  const ia = fixtureWorkspaceOrder!.indexOf(a.workspaceId);
-                  const ib = fixtureWorkspaceOrder!.indexOf(b.workspaceId);
-                  return (ia >= 0 ? ia : 999) - (ib >= 0 ? ib : 999);
-                })
-                .map((s, idx) => ({ ...s, number: idx + 1 }))
-            : opts.fixture.spaces;
-          const spaces = orderedFixtureSpaces.map((s) => {
-            for (const p of s.panes) {
-              if (isRetiredPane(p)) retiredPaneIds.add(p.paneId);
-            }
-            const isSpaceLocal = s.local || s.panes.some((p) => p.local);
-            const { activePanes, primaryPane, ctxPct } = selectWorkspacePanes(s.panes);
-            const hasRetired = activePanes.length !== s.panes.length;
-            const activeTabIds = new Set(activePanes.map((p) => p.tabId).filter(Boolean));
-            const blockedCount = activePanes.filter(
-              (p) => p.status === "blocked" || p.status === "waiting"
-            ).length;
-            const aggStatus = computeAggregateStatus(activePanes, s.panes.length, s.status);
-            return {
-              ...s,
-              local: isSpaceLocal,
-              status: s.panes.length > 0 ? aggStatus : s.status,
-              panes: activePanes,
-              paneCount: s.panes.length > 0 ? activePanes.length : s.paneCount,
-              tabCount:
-                s.panes.length > 0
-                  ? activePanes.length === 0
-                    ? 0
-                    : activeTabIds.size > 0
-                    ? activeTabIds.size
-                    : s.tabCount
-                  : s.tabCount,
-              blockedCount: s.panes.length > 0 ? blockedCount : s.blockedCount,
-              primaryPaneId: primaryPane?.paneId ?? null,
-              ctxPct: ctxPct ?? (hasRetired ? null : s.ctxPct),
-              openDecisionCount: openDecisionCounts.get(s.spaceKey) ?? s.openDecisionCount,
-            };
+          return readFixtureHerdrSnapshot({
+            fixture: opts.fixture,
+            fixtureWorkspaceOrder,
+            openDecisionCounts,
+            runtimeState,
           });
-          const permissions = opts.fixture.permissions
-            .filter((perm) => !retiredPaneIds.has(perm.paneId))
-            .map((perm) => {
-              const termText = opts.fixture?.terminals?.[perm.paneId];
-              const computedFp =
-                perm.promptFingerprint ??
-                (termText
-                  ? hashPermissionPromptFingerprint(normalizePermissionPromptFingerprint(termText)) || undefined
-                  : undefined);
-              if (perm.options !== undefined) {
-                return computedFp && !perm.promptFingerprint ? { ...perm, promptFingerprint: computedFp } : perm;
-              }
-              if (!termText) {
-                return computedFp && !perm.promptFingerprint ? { ...perm, promptFingerprint: computedFp } : perm;
-              }
-              const parsed = extractStructuredPromptOptions(termText, perm.agent);
-              return {
-                ...perm,
-                options: parsed.options,
-                allowOther: perm.allowOther ?? parsed.allowOther,
-                ...(computedFp ? { promptFingerprint: computedFp } : {}),
-              };
-            });
-          const blockedIds = new Set<string>(permissions.map((perm) => perm.paneId));
-          for (const sp of spaces) {
-            for (const p of sp.panes) {
-              if (p.status === "blocked" || p.status === "waiting") blockedIds.add(p.paneId);
-            }
-          }
-          runtimeState.livePaneIds = new Set(spaces.flatMap((s) => s.panes.map((p) => p.paneId)));
-          runtimeState.blockedPermissionPaneIds = blockedIds;
-          runtimeState.lastSnapshotAt = Date.now();
-          return {
-            online: true,
-            error: null,
-            spaces,
-            permissions,
-          };
         }
 
         const raw = yield* Effect.tryPromise({
@@ -427,7 +352,16 @@ export function makeHerdrAdapter(opts: {
         const pendingHookHints = permissionProber.readPendingHints(snapshotNowMs);
         const seenHookHintPaneIds = new Set<string>();
         let needsQuickHookRetry = false;
-        const paneStatusMap = readPaneStatusMap(opts.deskV1StateDir);
+        const activeRawPaneIds = new Set<string>();
+        for (const rawPane of snap.panes ?? []) {
+          if (typeof rawPane.pane_id === "string" && rawPane.pane_id) {
+            activeRawPaneIds.add(rawPane.pane_id);
+          }
+        }
+        const paneStatusMap = readPaneStatusMap(
+          opts.deskV1StateDir,
+          activeRawPaneIds.size > 0 ? activeRawPaneIds : undefined
+        );
         const agentByPane = new Map<string, Record<string, unknown>>();
         for (const a of snap.agents ?? []) {
           if (typeof a.pane_id === "string") agentByPane.set(a.pane_id, a);
@@ -545,9 +479,10 @@ export function makeHerdrAdapter(opts: {
           catch: () => new Map<string, ReturnType<typeof paneStatusMap.get>>(),
         }).pipe(Effect.merge);
 
+        const nextPanesById = new Map<string, Pane>();
         for (const p of preparedPanes) {
           const meta = resolvedMeta.get(p.paneId) ?? p.statusFile;
-          const pane: Pane = {
+          const draftPane: Pane = {
             paneId: p.paneId,
             workspaceId: p.workspaceId,
             tabId: p.tabId,
@@ -563,14 +498,25 @@ export function makeHerdrAdapter(opts: {
             quotaWk: meta?.quotaWk ?? null,
             local: p.isPriv,
             focused: p.focused,
-            updatedAt: meta?.updatedAt ?? Date.now(),
+            updatedAt: snapshotNowMs,
           };
+          const stableUpdatedAt = resolveStablePaneUpdatedAt(
+            prevPanesById.get(p.paneId),
+            draftPane,
+            meta?.updatedAt,
+            snapshotNowMs
+          );
+          const pane: Pane =
+            stableUpdatedAt === draftPane.updatedAt ? draftPane : { ...draftPane, updatedAt: stableUpdatedAt };
+          nextPanesById.set(p.paneId, pane);
           const list = panesByWs.get(p.workspaceId) ?? [];
           list.push(pane);
           panesByWs.set(p.workspaceId, list);
         }
+        prevPanesById = nextPanesById;
 
         const spaces: Space[] = [];
+        const nextSpacesByKey = new Map<string, Space>();
         const workspaces = [...(snap.workspaces ?? [])].sort(
           (a, b) => Number(a.number ?? 999) - Number(b.number ?? 999)
         );
@@ -718,7 +664,7 @@ export function makeHerdrAdapter(opts: {
 
           const activeTabIds = new Set(effectiveActivePanes.map((p) => p.tabId).filter(Boolean));
 
-          spaces.push({
+          const draftSpace: Space = {
             spaceKey: sKey,
             workspaceId,
             number: Number(ws.number ?? spaces.length + 1),
@@ -747,9 +693,21 @@ export function makeHerdrAdapter(opts: {
             panes: effectiveActivePanes,
             feed,
             artifacts: dedupedArtifacts.slice(0, 8),
-            updatedAt: Date.now(),
-          });
+            updatedAt: snapshotNowMs,
+          };
+          const stableSpaceUpdatedAt = resolveStableSpaceUpdatedAt(
+            prevSpacesByKey.get(sKey),
+            draftSpace,
+            snapshotNowMs
+          );
+          const space: Space =
+            stableSpaceUpdatedAt === draftSpace.updatedAt
+              ? draftSpace
+              : { ...draftSpace, updatedAt: stableSpaceUpdatedAt };
+          nextSpacesByKey.set(sKey, space);
+          spaces.push(space);
         }
+        prevSpacesByKey = nextSpacesByKey;
 
         if (
           permissionProber.reconcileMissingPaneHints({

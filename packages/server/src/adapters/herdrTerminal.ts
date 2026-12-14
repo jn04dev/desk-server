@@ -22,6 +22,7 @@ import {
   sanitizeForDisplay,
   stripAnsi,
 } from "../privacy.js";
+import { markTerminalCredentialsScrubbed } from "../remotePrivacy.js";
 import type { EventStoreApi } from "../store/sqlite.js";
 import { extractExecErrorDetail } from "./permissionKeys.js";
 import {
@@ -317,14 +318,14 @@ export function makeHerdrTerminalActions(ctx: {
         const safeLines = Math.max(10, Math.min(200, Math.floor(Number.isFinite(lines) ? lines : 80)));
         if (fixture) {
           const text = fixture.terminals?.[paneId] ?? `[fixture terminal output for ${paneId}]`;
-          return {
+          return markTerminalCredentialsScrubbed({
             ok: true,
             paneId,
             lines: sanitizeForDisplay(stripAnsi(text)),
             local: true,
             format: "text" as const,
             source: "recent" as const,
-          } satisfies TerminalReadResponse;
+          } satisfies TerminalReadResponse);
         }
         return yield* Effect.tryPromise({
           try: async () => {
@@ -347,14 +348,14 @@ export function makeHerdrTerminalActions(ctx: {
                 usedSource = "visible";
               }
             }
-            return {
+            return markTerminalCredentialsScrubbed({
               ok: true,
               paneId,
               lines: sanitizeForDisplay(stripAnsi(finalOut)),
               local: true,
               format: "text" as const,
               source: usedSource,
-            } satisfies TerminalReadResponse;
+            } satisfies TerminalReadResponse);
           },
           catch: (err) => ({
             ok: false,
@@ -386,14 +387,14 @@ export function makeHerdrTerminalActions(ctx: {
 
         if (fixture) {
           const text = fixture.terminals?.[paneId] ?? `[fixture terminal output for ${paneId}]`;
-          return {
+          return markTerminalCredentialsScrubbed({
             ok: true,
             paneId,
             lines: cleanOutput(text),
             local: true,
             format,
             source,
-          } satisfies TerminalReadResponse;
+          } satisfies TerminalReadResponse);
         }
         const args = ["pane", "read", paneId, "--source", source, "--format", format];
         if (source === "recent") {
@@ -405,14 +406,14 @@ export function makeHerdrTerminalActions(ctx: {
               timeout: 6000,
               maxBuffer: 1024 * 1024,
             });
-            return {
+            return markTerminalCredentialsScrubbed({
               ok: true,
               paneId,
               lines: cleanOutput(stdout),
               local: true,
               format,
               source,
-            } satisfies TerminalReadResponse;
+            } satisfies TerminalReadResponse);
           },
           catch: (err) => ({
             ok: false,

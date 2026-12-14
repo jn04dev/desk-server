@@ -538,9 +538,26 @@ export function redactSnapshotForRemote(
   };
 }
 
+const scrubbedTerminalResponses = new WeakSet<TerminalReadResponse>();
+
+/**
+ * Mark a `TerminalReadResponse` as already passed through `hideCredentials`
+ * (e.g. via `sanitizeForDisplay` / `sanitizeAnsiForDisplay` in `herdrTerminal.ts`)
+ * so `redactTerminalForRemote` avoids a duplicate regex scan on every frame.
+ */
+export function markTerminalCredentialsScrubbed<T extends TerminalReadResponse>(res: T): T {
+  scrubbedTerminalResponses.add(res);
+  return res;
+}
+
+export function isTerminalCredentialsScrubbed(res: TerminalReadResponse): boolean {
+  return scrubbedTerminalResponses.has(res);
+}
+
 export function redactTerminalForRemote(res: TerminalReadResponse, spaceIsLocal: boolean): TerminalReadResponse {
   if (!res.ok) return res;
   if (!spaceIsLocal) {
+    if (scrubbedTerminalResponses.has(res)) return res;
     const scrubbed = hideCredentials(res.lines);
     return scrubbed === res.lines ? res : { ...res, lines: scrubbed };
   }

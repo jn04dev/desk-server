@@ -1,11 +1,9 @@
 import http from "node:http";
 import { getRequestListener } from "@hono/node-server";
-import { Effect, Schema } from "effect";
-import { Hono, type Context } from "hono";
+import { Effect } from "effect";
+import { Hono } from "hono";
 import {
-  DecideRequest,
   EMPTY_FLEET_TELEMETRY,
-  SendPromptRequest,
   type DeskSnapshot,
 } from "@desk-v2/schema";
 import type { AskJakeAdapterApi } from "./adapters/askJake.js";
@@ -34,19 +32,15 @@ import {
   type DeskConfig,
   type SecuritySettingsController,
 } from "./config.js";
+import { registerActionRoutes } from "./http/actionRoutes.js";
 import { registerAdminPageRoutes } from "./http/adminPage.js";
+import { registerArtifactRoutes } from "./http/artifactRoutes.js";
 import { registerAthenaRoutes } from "./http/athenaRoutes.js";
 import { registerAuditRoutes } from "./http/auditRoutes.js";
 import { registerAuthHandshakeRoutes } from "./http/authHandshakeRoutes.js";
 import { createCompressionMiddleware } from "./http/compressionMiddleware.js";
 import { registerDeviceAuthRoutes } from "./http/deviceAuthRoutes.js";
 import { registerFilePreviewRoutes } from "./http/filePreviewRoutes.js";
-import {
-  computeEntityTag,
-  ifNoneMatchMatches,
-  sanitizeHeaderToken,
-  wantsBinaryArtifactPayload,
-} from "./http/httpCache.js";
 import { registerLinearRoutes } from "./http/linearRoutes.js";
 import { registerPermissionRoutes } from "./http/permissionRoutes.js";
 import { registerQueueRoutes } from "./http/queueRoutes.js";
@@ -58,7 +52,6 @@ import { registerTerminalRoutes } from "./http/terminalRoutes.js";
 import { registerVoiceSpeakerGateRoutes } from "./http/voiceSpeakerGateRoutes.js";
 import { attachDeskWebSockets, type DeskWebSocketsApi } from "./http/wsUpgrade.js";
 import { createMemoryMonitor, readProcessMemoryStats } from "./memoryGuard.js";
-import { isLocalRecord } from "./privacy.js";
 import {
   createMacReleaseService,
   registerMacReleaseRoutes,
@@ -66,17 +59,12 @@ import {
   resolveMacReleaseDir,
   type MacReleaseServiceApi,
 } from "./releases/macRelease.js";
-import {
-  isSpacePrivateForRemote,
-  redactArtifactForRemote,
-  redactSnapshotForRemote,
-  REMOTE_REDACTED_ARTIFACT_ERROR,
-  REMOTE_REDACTED_ARTIFACT_TITLE,
-} from "./remotePrivacy.js";
+import { redactSnapshotForRemote } from "./remotePrivacy.js";
 import {
   parseActiveSpaceParam,
   parseDeskCapabilities,
   projectSnapshotForLazyFeeds,
+  resolveLazyActiveSpaceKey,
 } from "./snapshotDelta.js";
 import {
   createHardwareAuthController,
@@ -139,6 +127,15 @@ export interface DeskServerHandle {
 }
 
 const DEVICE_SWEEP_MS = 30_000;
+const canonicalBudgetedSnapshotCache = new WeakMap<DeskSnapshot, DeskSnapshot>();
+
+function getCanonicalBudgetedSnapshot(snap: DeskSnapshot): DeskSnapshot {
+  const cached = canonicalBudgetedSnapshotCache.get(snap);
+  if (cached) return cached;
+  const budgeted = enforceSnapshotByteBudget(snap);
+  canonicalBudgetedSnapshotCache.set(snap, budgeted);
+  return budgeted;
+}
 
 function normalizeHeaders(
   reqHeaders: Headers | http.IncomingHttpHeaders
@@ -253,19 +250,46 @@ export function createDeskServer(
   const findPaneOwner = (paneId: string) =>
     latestSnapshot.spaces.find((s) => s.panes.some((p) => p.paneId === paneId));
 
+  const snapshotProjectionCache = new WeakMap<DeskSnapshot, Map<string, DeskSnapshot>>();
+
   const clientSnapshot = (
     snap: DeskSnapshot,
     localUnlocked = false,
     clientOpts?: { readonly lazyFeeds?: boolean; readonly activeSpaceKey?: string | null }
   ): DeskSnapshot => {
-    const base =
-      portKind === "remote"
-        ? redactSnapshotForRemote(snap, { allowLocalSpaces: localUnlocked })
-        : { ...snap, portKind: "local" as const };
-    const projected = clientOpts?.lazyFeeds
-      ? projectSnapshotForLazyFeeds(base, clientOpts.activeSpaceKey)
-      : base;
-    return enforceSnapshotByteBudget(projected);
+    const lazyFeeds = clientOpts?.lazyFeeds === true;
+    const resolvedActiveKey = lazyFeeds
+      ? resolveLazyActiveSpaceKey(snap.spaces, clientOpts?.activeSpaceKey)
+      : null;
+    const cacheKey = lazyFeeds
+      ? `${localUnlocked ? 1 : 0}:1:${resolvedActiveKey ?? ""}`
+      : `${localUnlocked ? 1 : 0}:0`;
+
+    let perSnap = snapshotProjectionCache.get(snap);
+    const cached = perSnap?.get(cacheKey);
+    if (cached) return cached;
+
+    let result: DeskSnapshot;
+    if (lazyFeeds) {
+      const base =
+        portKind === "remote"
+          ? redactSnapshotForRemote(snap, { allowLocalSpaces: localUnlocked })
+          : { ...snap, portKind: "local" as const };
+      result = enforceSnapshotByteBudget(projectSnapshotForLazyFeeds(base, resolvedActiveKey));
+    } else if (portKind === "remote") {
+      const redacted = redactSnapshotForRemote(snap, { allowLocalSpaces: localUnlocked });
+      result = enforceSnapshotByteBudget(redacted);
+    } else {
+      const canonical = getCanonicalBudgetedSnapshot(snap);
+      result = { ...canonical, portKind: "local" as const };
+    }
+
+    if (!perSnap) {
+      perSnap = new Map<string, DeskSnapshot>();
+      snapshotProjectionCache.set(snap, perSnap);
+    }
+    perSnap.set(cacheKey, result);
+    return result;
   };
 
   let refreshInFlight: Promise<DeskSnapshot> | null = null;
@@ -435,7 +459,13 @@ export function createDeskServer(
   };
 
   const pushExternalSnapshot = (snap: DeskSnapshot) => {
-    latestSnapshot = { ...snap, security: currentSecurityState() };
+    const sec = currentSecurityState();
+    const sameSecurity =
+      snap.security !== undefined &&
+      snap.security.localLockMode === sec.localLockMode &&
+      snap.security.requireBiometricStepUp === sec.requireBiometricStepUp &&
+      snap.security.revision === sec.revision;
+    latestSnapshot = sameSecurity ? snap : { ...snap, security: sec };
     wsRef?.broadcastSnapshot(latestSnapshot);
   };
 
@@ -611,130 +641,12 @@ export function createDeskServer(
     triggerRefresh,
   });
 
-  const IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
-
-  const handleArtifactRead = async (c: Context) => {
-    const id = c.req.param("id") ?? "";
-    let artOwner: {
-      space: DeskSnapshot["spaces"][number];
-      artifact: DeskSnapshot["spaces"][number]["artifacts"][number];
-    } | null = null;
-    for (const s of latestSnapshot.spaces) {
-      const match = s.artifacts.find((a) => a.id === id);
-      if (match) {
-        artOwner = { space: s, artifact: match };
-        break;
-      }
-    }
-    const artIsLocal =
-      !artOwner || artOwner.space.local || artOwner.space.panes.some((p) => p.local) || artOwner.artifact.local;
-    const localUnlocked = localUnlock.isRequestLocalUnlocked(c);
-    if (portKind === "remote" && artIsLocal) {
-      c.header("Cache-Control", "no-store");
-    }
-    if (portKind === "remote" && artIsLocal && !localUnlocked) {
-      return c.json(
-        {
-          ok: false,
-          id,
-          kind: artOwner?.artifact.kind ?? "markdown",
-          title: REMOTE_REDACTED_ARTIFACT_TITLE,
-          local: true,
-          error: REMOTE_REDACTED_ARTIFACT_ERROR,
-        },
-        403
-      );
-    }
-    const rawRes = await Effect.runPromise(deps.herdr.readArtifactContent(id));
-    if (portKind === "remote" && rawRes.local === true) {
-      c.header("Cache-Control", "no-store");
-    }
-    let effectiveRes = rawRes;
-    if (portKind === "remote" && !localUnlocked) {
-      const checked = redactArtifactForRemote(rawRes, artIsLocal);
-      if (checked.blocked) {
-        c.header("Cache-Control", "no-store");
-        return c.json(checked.response, 403);
-      }
-      effectiveRes = checked.response;
-    }
-    if (!effectiveRes.ok) {
-      return c.json(effectiveRes, 404);
-    }
-
-    const isRemotePrivateUnlocked =
-      portKind === "remote" && (artIsLocal || effectiveRes.local === true) && localUnlocked;
-    const wantRaw = wantsBinaryArtifactPayload(
-      c.req.header("accept"),
-      c.req.header("x-desk-capabilities")
-    );
-
-    if (wantRaw) {
-      let bodyBytes: Uint8Array<ArrayBuffer> | null = null;
-      let contentType = "text/plain; charset=utf-8";
-      let payloadFormat: "binary" | "raw" = "raw";
-
-      if (effectiveRes.kind === "image" && typeof effectiveRes.dataUrl === "string") {
-        const match = IMAGE_DATA_URL_RE.exec(effectiveRes.dataUrl);
-        if (match) {
-          contentType = match[1]!.toLowerCase();
-          const decoded = Buffer.from(match[2]!, "base64");
-          bodyBytes = new Uint8Array(decoded);
-          payloadFormat = "binary";
-        }
-      } else if (typeof effectiveRes.content === "string") {
-        // Always serve markdown/html raw artifacts as text/plain + nosniff (never unsandboxed text/html)
-        contentType = "text/plain; charset=utf-8";
-        bodyBytes = new Uint8Array(Buffer.from(effectiveRes.content, "utf8"));
-        payloadFormat = "raw";
-      }
-
-      if (bodyBytes !== null) {
-        c.header("X-Content-Type-Options", "nosniff");
-        c.header("X-Desk-Artifact-Id", sanitizeHeaderToken(effectiveRes.id));
-        c.header("X-Desk-Artifact-Kind", effectiveRes.kind);
-        c.header("X-Desk-Artifact-Title", encodeURIComponent(effectiveRes.title));
-        c.header("X-Desk-Artifact-Local", effectiveRes.local === true ? "true" : "false");
-        c.header("X-Desk-Payload-Format", payloadFormat);
-        c.header("Vary", "Accept, X-Desk-Capabilities, Accept-Encoding");
-
-        if (isRemotePrivateUnlocked) {
-          c.header("Cache-Control", "no-store");
-        } else {
-          const metaPrefix = Buffer.from(
-            `raw:${effectiveRes.kind}:${effectiveRes.title}:${effectiveRes.local === true ? "1" : "0"}:`,
-            "utf8"
-          );
-          const etag = computeEntityTag(Buffer.concat([metaPrefix, bodyBytes]));
-          c.header("Cache-Control", "private, no-cache");
-          c.header("ETag", etag);
-          if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
-            return c.body(null, 304);
-          }
-        }
-        c.header("Content-Type", contentType);
-        return c.body(bodyBytes, 200);
-      }
-    }
-
-    const jsonBody = JSON.stringify(effectiveRes);
-    c.header("Vary", "Accept, X-Desk-Capabilities, Accept-Encoding");
-    if (isRemotePrivateUnlocked) {
-      c.header("Cache-Control", "no-store");
-    } else {
-      const etag = computeEntityTag(jsonBody);
-      c.header("Cache-Control", "private, no-cache");
-      c.header("ETag", etag);
-      if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
-        return c.body(null, 304);
-      }
-    }
-    c.header("Content-Type", "application/json; charset=UTF-8");
-    return c.body(jsonBody, 200);
-  };
-
-  app.get("/api/artifacts/:id/content", handleArtifactRead);
-  app.get("/api/artifacts/:id", handleArtifactRead);
+  registerArtifactRoutes(app, {
+    portKind,
+    herdr: deps.herdr,
+    localUnlock,
+    getSnapshot: () => latestSnapshot,
+  });
 
   registerSpaceRoutes(app, {
     portKind,
@@ -750,93 +662,13 @@ export function createDeskServer(
     triggerRefresh,
   });
 
-  const handleSendPrompt = async (c: Context) => {
-    const body = await c.req.json().catch(() => null);
-    const decoded = Schema.decodeUnknownEither(SendPromptRequest)(body);
-    if (decoded._tag === "Left") {
-      return c.json({ delivered: false, paneId: "", refused: true, error: "invalid send payload" }, 400);
-    }
-    const ownerSpace = latestSnapshot.spaces.find((s) =>
-      s.panes.some((p) => p.paneId === decoded.right.paneId)
-    );
-    if (portKind === "remote") {
-      const localUnlocked = localUnlock.isRequestLocalUnlocked(c);
-      if (!ownerSpace || (isSpacePrivateForRemote(ownerSpace) && !localUnlocked)) {
-        return c.json(
-          {
-            delivered: false,
-            paneId: decoded.right.paneId,
-            refused: true,
-            error: "Private local Spaces can only be messaged from the local Mac.",
-          },
-          403
-        );
-      }
-    }
-    const deviceId = (c.get("authDeviceId" as never) as string | null) ?? null;
-    const res = await Effect.runPromise(
-      deps.herdr.sendPrompt(decoded.right.paneId, decoded.right.text, decoded.right.requestId, {
-        deviceId,
-        portKind,
-        spaceKey: ownerSpace?.spaceKey ?? null,
-        isPrivate: ownerSpace ? isSpacePrivateForRemote(ownerSpace) : true,
-      })
-    );
-    triggerRefresh();
-    const status = res.delivered
-      ? 200
-      : res.blockedByPermission || res.reason === "blocked_by_permission"
-      ? 409
-      : res.refused
-      ? 400
-      : res.uncertain || res.reason === "timeout"
-      ? 504
-      : 500;
-    return c.json(res, status);
-  };
-
-  app.post("/api/send", handleSendPrompt);
-  app.post("/api/prompt", handleSendPrompt);
-
-  app.post("/api/decide", async (c) => {
-    const body = await c.req.json().catch(() => null);
-    const decoded = Schema.decodeUnknownEither(DecideRequest)(body);
-    if (decoded._tag === "Left") {
-      return c.json({ recorded: false, decisionId: "", refused: true, error: "invalid decide payload" }, 400);
-    }
-    if (portKind === "remote") {
-      const dec = latestSnapshot.decisions.find((d) => d.id === decoded.right.decisionId);
-      const ownerSpace = dec ? latestSnapshot.spaces.find((s) => s.spaceKey === dec.spaceKey) : null;
-      const isPrivDecision =
-        !dec ||
-        isLocalRecord(dec) ||
-        Boolean(ownerSpace && (ownerSpace.local || ownerSpace.panes.some((p) => p.local)));
-      const localUnlocked = localUnlock.isRequestLocalUnlocked(c);
-      if (!dec || (isPrivDecision && !localUnlocked)) {
-        return c.json(
-          {
-            recorded: false,
-            decisionId: decoded.right.decisionId,
-            refused: true,
-            error: "Private local decisions require local access or Face ID unlock.",
-          },
-          403
-        );
-      }
-      if (isPrivDecision && localUnlocked) {
-        c.header("Cache-Control", "no-store");
-      }
-    }
-    const res = await Effect.runPromise(
-      deps.askJake.answerDecision(
-        decoded.right.decisionId,
-        decoded.right.answer,
-        decoded.right.yes === true,
-        decoded.right.requestId
-      )
-    );
-    triggerRefresh();
-    return c.json(res, res.recorded ? 200 : res.refused ? 400 : 500);
+  registerActionRoutes(app, {
+    portKind,
+    herdr: deps.herdr,
+    askJake: deps.askJake,
+    localUnlock,
+    getSnapshot: () => latestSnapshot,
+    triggerRefresh,
   });
 
   registerPermissionRoutes(app, {

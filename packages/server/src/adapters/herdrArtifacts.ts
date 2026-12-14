@@ -44,12 +44,30 @@ const MAX_TEXT_ARTIFACT_BYTES = 256 * 1024;
 const MAX_FEED_TAIL_READ_BYTES = 1024 * 1024;
 const MAX_FEED_CACHE_ENTRIES = 64;
 export const DEFAULT_SPACE_FEED_ITEMS = DEFAULT_FEED_WINDOW_ITEMS;
+export const DEFAULT_FEED_READ_MAX_LINES = 300;
 export const SNAPSHOT_MAX_BYTES = 380 * 1024;
 const SNAPSHOT_MIN_ITEM_BYTES = 256;
 const SNAPSHOT_BUDGET_SUFFIX = "\n\n... [Truncated to fit snapshot budget; open Terminal for full output]";
 const MIN_RECENT_ACTIVITY_KEEP = 2;
 
-const feedFileCache = new Map<string, { readonly sig: string; readonly items: ReadonlyArray<FeedItem> }>();
+interface FeedFileCacheEntry {
+  readonly dev: number;
+  readonly ino: number;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
+  readonly maxLines: number;
+  readonly trustedNative: boolean;
+  readonly parsedOffset: number;
+  readonly committedItems: ReadonlyArray<FeedItem>;
+  readonly returnedItems: ReadonlyArray<FeedItem>;
+}
+
+const feedFileCache = new Map<string, FeedFileCacheEntry>();
+
+export function clearFeedFileCache(): void {
+  feedFileCache.clear();
+}
 
 export interface IndexedArtifact {
   readonly preview: ArtifactPreview;
@@ -57,62 +75,236 @@ export interface IndexedArtifact {
   readonly rootDir: string;
 }
 
-function readFeedFileItems(feedPath: string, maxLines: number): ReadonlyArray<FeedItem> {
-  if (!fs.existsSync(feedPath)) {
+function readFileSliceSync(fd: number, offset: number, length: number): Buffer {
+  if (length <= 0) return Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(length);
+  let totalRead = 0;
+  while (totalRead < length) {
+    const n = fs.readSync(fd, buf, totalRead, length - totalRead, offset + totalRead);
+    if (n <= 0) break;
+    totalRead += n;
+  }
+  return buf.subarray(0, totalRead);
+}
+
+function parseFeedJsonLine(line: string, mtimeMs: number, trustedNative: boolean): FeedItem | null {
+  if (!line.trimStart().startsWith("{")) return null;
+  try {
+    const rec = JSON.parse(line) as Record<string, unknown>;
+    const rawText = typeof rec.text === "string" ? rec.text.trim() : "";
+    if (!rawText) return null;
+    const rawRole = String(rec.role ?? "assistant").toLowerCase();
+    const role: FeedItem["role"] =
+      rawRole === "you" || rawRole === "user"
+        ? "user"
+        : rawRole === "activity"
+        ? "activity"
+        : rawRole === "system"
+        ? "system"
+        : "assistant";
+    const turnReceipt = parseTurnReceipt(rec.turnReceipt);
+    // Skip redundant hideCredentials/stripAnsi regex passes only for native ~/.desk-v2/feeds/*.jsonl
+    // records explicitly marked `_s: 1` by transcriptParser/spaceStateTracker on write.
+    const alreadySanitized = trustedNative && rec._s === 1;
+    const text = alreadySanitized
+      ? rawText.length > MAX_EVENT_TEXT
+        ? truncateEventText(rawText, MAX_EVENT_TEXT)
+        : rawText
+      : truncateEventText(sanitizeForDisplay(stripAnsi(rawText)), MAX_EVENT_TEXT);
+    if (!text) return null;
+    return {
+      id: typeof rec.id === "string" ? rec.id : crypto.createHash("sha1").update(line).digest("hex").slice(0, 12),
+      paneId: typeof rec.paneId === "string" ? rec.paneId : typeof rec.pane_id === "string" ? rec.pane_id : null,
+      role,
+      text,
+      at: typeof rec.at === "string" ? rec.at : typeof rec.ts === "string" ? rec.ts : new Date(mtimeMs).toISOString(),
+      local: isLocalRecord(rec),
+      ...(turnReceipt ? { turnReceipt } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function storeFeedFileCache(feedPath: string, entry: FeedFileCacheEntry): void {
+  if (feedFileCache.size >= MAX_FEED_CACHE_ENTRIES && !feedFileCache.has(feedPath)) {
+    const oldestKey = feedFileCache.keys().next().value;
+    if (oldestKey !== undefined) feedFileCache.delete(oldestKey);
+  }
+  feedFileCache.set(feedPath, entry);
+}
+
+export function readFeedFileItems(
+  feedPath: string,
+  maxLines: number,
+  opts?: { readonly trustedNative?: boolean }
+): ReadonlyArray<FeedItem> {
+  const safeMaxLines = Math.max(1, Math.floor(maxLines));
+  const trustedNative = opts?.trustedNative === true;
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(feedPath);
+  } catch {
     feedFileCache.delete(feedPath);
     return [];
   }
   try {
-    const stat = fs.statSync(feedPath);
-    const sig = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${maxLines}`;
     const cached = feedFileCache.get(feedPath);
-    if (cached && cached.sig === sig) {
-      return cached.items;
+    if (
+      cached &&
+      cached.dev === stat.dev &&
+      cached.ino === stat.ino &&
+      cached.size === stat.size &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.ctimeMs === stat.ctimeMs &&
+      cached.maxLines === safeMaxLines &&
+      cached.trustedNative === trustedNative
+    ) {
+      return cached.returnedItems;
     }
+
+    const canIncremental = Boolean(
+      cached &&
+        cached.dev === stat.dev &&
+        cached.ino === stat.ino &&
+        stat.size > cached.size &&
+        cached.maxLines === safeMaxLines &&
+        cached.trustedNative === trustedNative &&
+        cached.parsedOffset >= 0 &&
+        cached.parsedOffset <= stat.size &&
+        stat.size - cached.parsedOffset <= MAX_FEED_TAIL_READ_BYTES
+    );
+
+    if (canIncremental && cached) {
+      const unreadBytes = stat.size - cached.parsedOffset;
+      const fd = fs.openSync(feedPath, "r");
+      let slice: Buffer;
+      let boundaryValid = true;
+      try {
+        if (cached.parsedOffset > 0) {
+          const prevByte = readFileSliceSync(fd, cached.parsedOffset - 1, 1);
+          boundaryValid = prevByte.length === 1 && prevByte[0] === 0x0a;
+        }
+        slice = boundaryValid ? readFileSliceSync(fd, cached.parsedOffset, unreadBytes) : Buffer.alloc(0);
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      if (boundaryValid) {
+        const lastNl = slice.lastIndexOf(0x0a);
+        const newCommitted: FeedItem[] = [];
+        let nextParsedOffset = cached.parsedOffset;
+        if (lastNl >= 0) {
+          const completeLines = slice.subarray(0, lastNl).toString("utf8").split("\n");
+          for (const line of completeLines) {
+            const item = parseFeedJsonLine(line, stat.mtimeMs, trustedNative);
+            if (item) newCommitted.push(item);
+          }
+          nextParsedOffset = cached.parsedOffset + lastNl + 1;
+        }
+
+        let trailingItem: FeedItem | null = null;
+        if (lastNl + 1 < slice.length) {
+          trailingItem = parseFeedJsonLine(
+            slice.subarray(lastNl + 1).toString("utf8"),
+            stat.mtimeMs,
+            trustedNative
+          );
+        }
+
+        const mergedCommitted =
+          newCommitted.length > 0 ? [...cached.committedItems, ...newCommitted] : cached.committedItems;
+        const committedItems =
+          mergedCommitted.length > safeMaxLines
+            ? mergedCommitted.slice(mergedCommitted.length - safeMaxLines)
+            : mergedCommitted;
+        const returnedItems = trailingItem
+          ? committedItems.length >= safeMaxLines
+            ? [...committedItems.slice(committedItems.length - safeMaxLines + 1), trailingItem]
+            : [...committedItems, trailingItem]
+          : committedItems;
+
+        storeFeedFileCache(feedPath, {
+          dev: stat.dev,
+          ino: stat.ino,
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          ctimeMs: stat.ctimeMs,
+          maxLines: safeMaxLines,
+          trustedNative,
+          parsedOffset: nextParsedOffset,
+          committedItems,
+          returnedItems,
+        });
+        return returnedItems;
+      }
+    }
+
     const readSize = Math.min(stat.size, MAX_FEED_TAIL_READ_BYTES);
+    const readStart = Math.max(0, stat.size - readSize);
     const fd = fs.openSync(feedPath, "r");
-    const buf = Buffer.alloc(readSize);
+    let slice: Buffer;
     try {
-      fs.readSync(fd, buf, 0, readSize, Math.max(0, stat.size - readSize));
+      slice = readFileSliceSync(fd, readStart, readSize);
     } finally {
       fs.closeSync(fd);
     }
-    const lines = buf.toString("utf8").split("\n").filter((l) => l.trim().startsWith("{"));
-    const items: FeedItem[] = [];
-    for (const line of lines.slice(-maxLines)) {
-      try {
-        const rec = JSON.parse(line) as Record<string, unknown>;
-        const text = typeof rec.text === "string" ? rec.text.trim() : "";
-        if (!text) continue;
-        const rawRole = String(rec.role ?? "assistant").toLowerCase();
-        const role: FeedItem["role"] =
-          rawRole === "you" || rawRole === "user"
-            ? "user"
-            : rawRole === "activity"
-            ? "activity"
-            : rawRole === "system"
-            ? "system"
-            : "assistant";
-        const turnReceipt = parseTurnReceipt(rec.turnReceipt);
-        items.push({
-          id: typeof rec.id === "string" ? rec.id : crypto.createHash("sha1").update(line).digest("hex").slice(0, 12),
-          paneId: typeof rec.paneId === "string" ? rec.paneId : typeof rec.pane_id === "string" ? rec.pane_id : null,
-          role,
-          text: truncateEventText(sanitizeForDisplay(stripAnsi(text)), MAX_EVENT_TEXT),
-          at: typeof rec.at === "string" ? rec.at : typeof rec.ts === "string" ? rec.ts : new Date(stat.mtimeMs).toISOString(),
-          local: isLocalRecord(rec),
-          ...(turnReceipt ? { turnReceipt } : {}),
-        });
-      } catch {
-        // skip partial first line when seeking from tail
+
+    let effectiveStart = 0;
+    if (readStart > 0) {
+      const firstNl = slice.indexOf(0x0a);
+      effectiveStart = firstNl >= 0 ? firstNl + 1 : slice.length;
+    }
+
+    const lastNl = slice.lastIndexOf(0x0a);
+    const committedItems: FeedItem[] = [];
+    let parsedOffset = readStart + effectiveStart;
+    if (lastNl >= effectiveStart) {
+      const rawLines = slice.subarray(effectiveStart, lastNl).toString("utf8").split("\n");
+      const candidateLines: string[] = [];
+      for (let i = rawLines.length - 1; i >= 0 && candidateLines.length < safeMaxLines; i--) {
+        const line = rawLines[i]!;
+        if (line.trimStart().startsWith("{")) {
+          candidateLines.push(line);
+        }
       }
+      candidateLines.reverse();
+      for (const line of candidateLines) {
+        const item = parseFeedJsonLine(line, stat.mtimeMs, trustedNative);
+        if (item) committedItems.push(item);
+      }
+      parsedOffset = readStart + lastNl + 1;
     }
-    if (feedFileCache.size >= MAX_FEED_CACHE_ENTRIES && !feedFileCache.has(feedPath)) {
-      const oldestKey = feedFileCache.keys().next().value;
-      if (oldestKey !== undefined) feedFileCache.delete(oldestKey);
+
+    const trailingStart = lastNl >= 0 ? Math.max(effectiveStart, lastNl + 1) : effectiveStart;
+    let trailingItem: FeedItem | null = null;
+    if (trailingStart < slice.length) {
+      trailingItem = parseFeedJsonLine(
+        slice.subarray(trailingStart).toString("utf8"),
+        stat.mtimeMs,
+        trustedNative
+      );
     }
-    feedFileCache.set(feedPath, { sig, items });
-    return items;
+
+    const returnedItems = trailingItem
+      ? committedItems.length >= safeMaxLines
+        ? [...committedItems.slice(committedItems.length - safeMaxLines + 1), trailingItem]
+        : [...committedItems, trailingItem]
+      : committedItems;
+
+    storeFeedFileCache(feedPath, {
+      dev: stat.dev,
+      ino: stat.ino,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
+      maxLines: safeMaxLines,
+      trustedNative,
+      parsedOffset,
+      committedItems,
+      returnedItems,
+    });
+    return returnedItems;
   } catch {
     return [];
   }
@@ -125,9 +317,13 @@ export function readSpaceFeed(
   maxItems = DEFAULT_SPACE_FEED_ITEMS,
   extraItems?: ReadonlyArray<FeedItem>
 ): ReadonlyArray<FeedItem> {
-  const maxLines = Math.max(maxItems * 6, 1200);
-  const legacyItems = readFeedFileItems(path.join(deskV1StateDir, "spaces", key, "feed.jsonl"), maxLines);
-  const nativeItems = stateDir ? readFeedFileItems(path.join(stateDir, "feeds", `${key}.jsonl`), maxLines) : [];
+  const maxLines = Math.max(maxItems * 2, DEFAULT_FEED_READ_MAX_LINES);
+  const legacyItems = readFeedFileItems(path.join(deskV1StateDir, "spaces", key, "feed.jsonl"), maxLines, {
+    trustedNative: false,
+  });
+  const nativeItems = stateDir
+    ? readFeedFileItems(path.join(stateDir, "feeds", `${key}.jsonl`), maxLines, { trustedNative: true })
+    : [];
   const merged = extraItems && extraItems.length > 0 ? [...legacyItems, ...nativeItems, ...extraItems] : [...legacyItems, ...nativeItems];
   return orderAndCoalesceFeed(merged, maxItems);
 }

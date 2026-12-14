@@ -2,7 +2,7 @@ import fs from "node:fs";
 import type { LivePaneSessionRef } from "./feedReader.js";
 
 const DEFAULT_MAX_WATCHERS = 8;
-const DEFAULT_DEBOUNCE_MS = 80;
+export const DEFAULT_TRANSCRIPT_WATCH_DEBOUNCE_MS = 180;
 
 export interface WatchedTranscriptTarget {
   readonly pane: LivePaneSessionRef;
@@ -33,7 +33,7 @@ export function createTranscriptWatcher(opts: {
   readonly watchFn?: typeof fs.watch;
 }): TranscriptWatcherApi {
   const maxWatchers = Math.max(1, opts.maxWatchers ?? DEFAULT_MAX_WATCHERS);
-  const debounceMs = Math.max(10, opts.debounceMs ?? DEFAULT_DEBOUNCE_MS);
+  const debounceMs = Math.max(10, opts.debounceMs ?? DEFAULT_TRANSCRIPT_WATCH_DEBOUNCE_MS);
   const watchFn = opts.watchFn ?? fs.watch;
 
   const active = new Map<string, ActiveWatcherEntry>();

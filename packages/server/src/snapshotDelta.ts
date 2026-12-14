@@ -1,4 +1,5 @@
 import {
+  CAP_FEED_PATCH_TAIL_V1,
   CAP_LAZY_FEEDS_V1,
   CAP_SNAPSHOT_DELTA_V1,
   DESK_CAPABILITIES_HEADER,
@@ -21,11 +22,13 @@ const MAX_ACTIVE_SPACE_KEY_LEN = 256;
 export interface DeskClientCapabilities {
   readonly snapshotDelta: boolean;
   readonly lazyFeeds: boolean;
+  readonly feedPatchTail: boolean;
 }
 
 export const NO_DESK_CAPABILITIES: DeskClientCapabilities = {
   snapshotDelta: false,
   lazyFeeds: false,
+  feedPatchTail: false,
 };
 
 function readHeaderValue(
@@ -55,6 +58,7 @@ export function parseDeskCapabilities(
 
   let snapshotDelta = false;
   let lazyFeeds = false;
+  let feedPatchTail = false;
   const tokens = parts.join(",").split(",");
   let seen = 0;
   for (const raw of tokens) {
@@ -64,8 +68,9 @@ export function parseDeskCapabilities(
     seen += 1;
     if (tok === CAP_SNAPSHOT_DELTA_V1) snapshotDelta = true;
     else if (tok === CAP_LAZY_FEEDS_V1) lazyFeeds = true;
+    else if (tok === CAP_FEED_PATCH_TAIL_V1) feedPatchTail = true;
   }
-  return { snapshotDelta, lazyFeeds };
+  return { snapshotDelta, lazyFeeds, feedPatchTail };
 }
 
 export function parseActiveSpaceParam(searchParams?: URLSearchParams | null): string | null {
@@ -197,7 +202,8 @@ function hasDisappearedOptionalKey(prev: object, next: object): boolean {
 
 function computeSpaceDelta(
   prev: Space,
-  next: Space
+  next: Space,
+  opts: { readonly feedPatchTail?: boolean } = {}
 ): { readonly kind: "unchanged" } | { readonly kind: "delta"; readonly delta: SpaceFeedDelta } | { readonly kind: "full_required" } {
   if (prev === next) return { kind: "unchanged" };
 
@@ -320,30 +326,39 @@ function computeSpaceDelta(
 
   if (!feedArrayEqual(prev.feed, next.feed)) {
     changed = true;
-    let encodedAppend = false;
+    let encodedFeed = false;
     if (prev.feed.length > 0 && next.feed.length > 0) {
       const firstNextId = next.feed[0]!.id;
-      const drop = prev.feed.findIndex((item) => item.id === firstNextId);
-      if (drop >= 0) {
-        const prefixLen = prev.feed.length - drop;
-        if (prefixLen > 0 && prefixLen < next.feed.length) {
-          let allMatch = true;
-          for (let i = 0; i < prefixLen; i++) {
-            if (!feedItemEqual(prev.feed[drop + i]!, next.feed[i]!)) {
-              allMatch = false;
-              break;
-            }
-          }
-          if (allMatch) {
-            patch.feedAppend = next.feed.slice(prefixLen);
-            patch.feedWindowCap =
-              drop > 0 ? next.feed.length : Math.max(DEFAULT_SPACE_FEED_ITEMS, next.feed.length);
-            encodedAppend = true;
+      const dropHead = prev.feed.findIndex((item) => item.id === firstNextId);
+      if (dropHead >= 0) {
+        const maxCommon = Math.min(prev.feed.length - dropHead, next.feed.length);
+        let commonLen = 0;
+        while (
+          commonLen < maxCommon &&
+          feedItemEqual(prev.feed[dropHead + commonLen]!, next.feed[commonLen]!)
+        ) {
+          commonLen += 1;
+        }
+        const prevRemaining = prev.feed.length - dropHead;
+        if (commonLen === prevRemaining && commonLen > 0 && commonLen < next.feed.length) {
+          patch.feedAppend = next.feed.slice(commonLen);
+          patch.feedWindowCap =
+            dropHead > 0 ? next.feed.length : Math.max(DEFAULT_SPACE_FEED_ITEMS, next.feed.length);
+          encodedFeed = true;
+        } else if (opts.feedPatchTail && commonLen > 0) {
+          const dropCount = prev.feed.length - (dropHead + commonLen);
+          const tailItems = next.feed.slice(commonLen);
+          if (tailItems.length < next.feed.length) {
+            patch.feedPatchTail =
+              dropHead > 0
+                ? { dropCount, items: tailItems, windowCap: next.feed.length }
+                : { dropCount, items: tailItems };
+            encodedFeed = true;
           }
         }
       }
     }
-    if (!encodedAppend) {
+    if (!encodedFeed) {
       patch.feedReplace = next.feed;
     }
   }
@@ -372,6 +387,7 @@ export function computeSnapshotDelta(
     readonly baseSeq: number;
     readonly seq: number;
     readonly suppressLocalSpaceUpdates?: boolean;
+    readonly feedPatchTail?: boolean;
   }
 ): ComputeSnapshotDeltaResult {
   const delta: Record<string, unknown> = {
@@ -475,7 +491,9 @@ export function computeSnapshotDelta(
       effectiveSpaces.push(prevSpace);
       continue;
     }
-    const spaceDeltaRes = computeSpaceDelta(prevSpace, nextSpace);
+    const spaceDeltaRes = computeSpaceDelta(prevSpace, nextSpace, {
+      feedPatchTail: opts.feedPatchTail === true,
+    });
     if (spaceDeltaRes.kind === "full_required") {
       requiresFullSnapshot = true;
       hasChanges = true;
@@ -541,6 +559,11 @@ export function applySnapshotDelta(base: DeskSnapshot, delta: WsSnapshotDeltaMes
     let nextFeed: ReadonlyArray<FeedItem> = cur.feed;
     if (sd.feedReplace !== undefined) {
       nextFeed = sd.feedReplace;
+    } else if (sd.feedPatchTail !== undefined) {
+      const keepCount = Math.max(0, cur.feed.length - Math.max(0, sd.feedPatchTail.dropCount));
+      const merged = [...cur.feed.slice(0, keepCount), ...sd.feedPatchTail.items];
+      const cap = sd.feedPatchTail.windowCap ?? sd.feedWindowCap;
+      nextFeed = cap !== undefined && cap >= 0 && merged.length > cap ? merged.slice(merged.length - cap) : merged;
     } else if (sd.feedAppend !== undefined) {
       const merged = [...cur.feed, ...sd.feedAppend];
       if (sd.feedWindowCap !== undefined && sd.feedWindowCap >= 0 && merged.length > sd.feedWindowCap) {

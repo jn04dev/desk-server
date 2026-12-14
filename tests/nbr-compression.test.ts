@@ -169,10 +169,11 @@ async function startByteCountingProxy(targetPort: number): Promise<{
   };
 }
 
-async function makeCompressionTestServer(): Promise<{
+async function makeCompressionTestServer(portKind: "local" | "remote" = "local"): Promise<{
   srv: DeskServerHandle;
   port: number;
   base: string;
+  remoteHeaders: Record<string, string>;
   previewDir: string;
   releaseDir: string;
   paneId: string;
@@ -245,9 +246,23 @@ async function makeCompressionTestServer(): Promise<{
       seatsDir,
       scratchDir: rootDir,
       privacy: { previewRoots: [previewDir] },
+      tailnet: {
+        enabled: true,
+        port: 8766,
+        host: "desk.example.ts.net",
+        https: true,
+        logins: ["owner@example.com"],
+        deviceDays: 30,
+      },
+      security: { localLockMode: "off", requireHardwareKeys: false },
     })
   );
-  const guard = makeSecurityGuard({ localPort: 0, devOrigins: [], tailnet: cfg.tailnet });
+  const guard = makeSecurityGuard({
+    localPort: 0,
+    devOrigins: [],
+    tailnet: cfg.tailnet,
+    requireHardwareKeys: false,
+  });
   const herdr = makeHerdrAdapter({
     deskV1StateDir: cfg.deskV1StateDir,
     stateDir: cfg.stateDir,
@@ -290,10 +305,19 @@ async function makeCompressionTestServer(): Promise<{
       filePreview,
       macReleases,
     },
-    { portKind: "local", pollMs: 0, wsHeartbeatMs: 0 }
+    { portKind, pollMs: 0, wsHeartbeatMs: 0 }
   );
   srvRef = srv;
   await srv.refreshSnapshot();
+
+  const rawDeviceKey = "nbr-comp-device-key-0123456789abcdef0123456789abcdef";
+  store.upsertDevice("dev-nbr-comp", "Compression Test", rawDeviceKey, Date.now() + 86_400_000);
+  const remoteHeaders: Record<string, string> = {
+    Host: "desk.example.ts.net",
+    "Tailscale-User-Login": "owner@example.com",
+    Authorization: `Bearer ${rawDeviceKey}`,
+    "X-Forwarded-Proto": "https",
+  };
 
   const port = await listenServer(srv.server);
   cleanups.push(async () => {
@@ -307,6 +331,7 @@ async function makeCompressionTestServer(): Promise<{
     srv,
     port,
     base: `http://127.0.0.1:${port}`,
+    remoteHeaders,
     previewDir,
     releaseDir,
     paneId: firstPaneId,
@@ -387,7 +412,8 @@ describe("NBR PR 3: HTTP gzip/deflate and WebSocket permessage-deflate compressi
     weakenStrongEtag(h4);
     expect(h4.get("etag")).toBe('W/"snap-v1"');
 
-    // Confirm Apple Network.framework compatibility on WS deflate config
+    // Confirm Apple Network.framework compatibility and low-CPU level=1 on WS deflate config
+    expect(TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS.zlibDeflateOptions?.level).toBe(1);
     expect(TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS.clientNoContextTakeover).toBe(true);
     expect(TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS.serverNoContextTakeover).toBe(true);
     expect(TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS.serverMaxWindowBits).toBeUndefined();
@@ -844,18 +870,38 @@ describe("NBR PR 3: HTTP gzip/deflate and WebSocket permessage-deflate compressi
     expect(result.decodedBuf.equals(expectedBuf)).toBe(true);
   });
 
-  it("enables permessage-deflate on /api/ws with >=55% raw TCP byte reduction and supports uncompressed clients", async () => {
-    const { port, base } = await makeCompressionTestServer();
+  it("enables permessage-deflate (level 1) on remote /api/ws with >=55% reduction, disables it on local loopback, and supports uncompressed clients", async () => {
+    // 0. Local loopback (portKind === "local") disables permessage-deflate even when client advertises it
+    const localSrv = await makeCompressionTestServer("local");
+    let localExtHeader: string | undefined;
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${localSrv.port}/api/ws`, {
+        perMessageDeflate: true,
+        headers: { Origin: localSrv.base },
+      });
+      cleanups.push(() => ws.terminate());
+      ws.once("upgrade", (res) => {
+        localExtHeader = res.headers["sec-websocket-extensions"];
+      });
+      ws.once("message", () => {
+        ws.close();
+        resolve();
+      });
+      ws.once("error", reject);
+    });
+    expect(localExtHeader).toBeUndefined();
+
+    const { port, remoteHeaders } = await makeCompressionTestServer("remote");
     const proxy = await startByteCountingProxy(port);
 
-    // 1. Uncompressed WS client (perMessageDeflate: false) -> connects cleanly & gives baseline wire bytes
+    // 1. Uncompressed remote WS client (perMessageDeflate: false) -> connects cleanly & gives baseline wire bytes
     proxy.resetCounts();
     let plainExtHeader: string | undefined;
     let plainWireBytes = 0;
     const plainMsg = await new Promise<{ text: string; isBinary: boolean }>((resolve, reject) => {
       const ws = new WebSocket(`ws://127.0.0.1:${proxy.port}/api/ws`, {
         perMessageDeflate: false,
-        headers: { Origin: base, Host: `127.0.0.1:${port}` },
+        headers: remoteHeaders,
       });
       cleanups.push(() => ws.terminate());
       ws.once("upgrade", (res) => {
@@ -872,14 +918,14 @@ describe("NBR PR 3: HTTP gzip/deflate and WebSocket permessage-deflate compressi
     expect(plainMsg.isBinary).toBe(false);
     expect((JSON.parse(plainMsg.text) as { type: string }).type).toBe("snapshot");
 
-    // 2. Compressed WS client (perMessageDeflate: true) -> negotiates RFC 7692 & drops wire bytes >= 55%
+    // 2. Compressed remote WS client (perMessageDeflate: true) -> negotiates RFC 7692 & drops wire bytes >= 55%
     proxy.resetCounts();
     let deflatedExtHeader: string | undefined;
     let deflatedWireBytes = 0;
     const deflatedMsg = await new Promise<{ text: string; isBinary: boolean }>((resolve, reject) => {
       const ws = new WebSocket(`ws://127.0.0.1:${proxy.port}/api/ws`, {
         perMessageDeflate: true,
-        headers: { Origin: base, Host: `127.0.0.1:${port}` },
+        headers: remoteHeaders,
       });
       cleanups.push(() => ws.terminate());
       ws.once("upgrade", (res) => {
@@ -905,24 +951,46 @@ describe("NBR PR 3: HTTP gzip/deflate and WebSocket permessage-deflate compressi
     expect(wsReduction).toBeGreaterThanOrEqual(0.55);
 
     console.log(
-      `[nbr-compression WS /api/ws] plainWire=${plainWireBytes}B deflatedWire=${deflatedWireBytes}B (-${(
+      `[nbr-compression WS remote /api/ws] plainWire=${plainWireBytes}B deflatedWire=${deflatedWireBytes}B (-${(
         wsReduction * 100
       ).toFixed(1)}%) ext="${deflatedExtHeader}"`
     );
   });
 
-  it("enables permessage-deflate on /api/terminal/:paneId/ws while keeping /api/voicews strictly uncompressed", async () => {
-    const { port, base, paneId } = await makeCompressionTestServer();
+  it("enables permessage-deflate on remote /api/terminal/:paneId/ws, disables it on local loopback, and keeps /api/voicews strictly uncompressed", async () => {
+    const localSrv = await makeCompressionTestServer("local");
+    let localTermExt: string | undefined;
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${localSrv.port}/api/terminal/${encodeURIComponent(localSrv.paneId)}/ws`,
+        {
+          perMessageDeflate: true,
+          headers: { Origin: localSrv.base },
+        }
+      );
+      cleanups.push(() => ws.terminate());
+      ws.once("upgrade", (res) => {
+        localTermExt = res.headers["sec-websocket-extensions"];
+      });
+      ws.once("message", () => {
+        ws.close();
+        resolve();
+      });
+      ws.once("error", reject);
+    });
+    expect(localTermExt).toBeUndefined();
+
+    const { port, remoteHeaders, paneId } = await makeCompressionTestServer("remote");
     const proxy = await startByteCountingProxy(port);
 
-    // 1. /api/terminal/:paneId/ws negotiates permessage-deflate cleanly and cuts wire bytes >= 55%
+    // 1. Remote /api/terminal/:paneId/ws negotiates permessage-deflate cleanly and cuts wire bytes >= 55%
     proxy.resetCounts();
     let termPlainExt: string | undefined;
     let termPlainWireBytes = 0;
     const termPlainFrame = await new Promise<{ type: string; lines: string }>((resolve, reject) => {
       const ws = new WebSocket(`ws://127.0.0.1:${proxy.port}/api/terminal/${encodeURIComponent(paneId)}/ws`, {
         perMessageDeflate: false,
-        headers: { Origin: base, Host: `127.0.0.1:${port}` },
+        headers: remoteHeaders,
       });
       cleanups.push(() => ws.terminate());
       ws.once("upgrade", (res) => {
@@ -944,7 +1012,7 @@ describe("NBR PR 3: HTTP gzip/deflate and WebSocket permessage-deflate compressi
     const termFrame = await new Promise<{ type: string; paneId: string; lines: string }>((resolve, reject) => {
       const ws = new WebSocket(`ws://127.0.0.1:${proxy.port}/api/terminal/${encodeURIComponent(paneId)}/ws`, {
         perMessageDeflate: true,
-        headers: { Origin: base, Host: `127.0.0.1:${port}` },
+        headers: remoteHeaders,
       });
       cleanups.push(() => ws.terminate());
       ws.once("upgrade", (res) => {
@@ -967,7 +1035,7 @@ describe("NBR PR 3: HTTP gzip/deflate and WebSocket permessage-deflate compressi
     const termWsReduction = 1 - termDeflatedWireBytes / termPlainWireBytes;
     expect(termWsReduction).toBeGreaterThanOrEqual(0.55);
     console.log(
-      `[nbr-compression WS /api/terminal/:paneId/ws] plainWire=${termPlainWireBytes}B deflatedWire=${termDeflatedWireBytes}B (-${(
+      `[nbr-compression WS remote /api/terminal/:paneId/ws] plainWire=${termPlainWireBytes}B deflatedWire=${termDeflatedWireBytes}B (-${(
         termWsReduction * 100
       ).toFixed(1)}%)`
     );

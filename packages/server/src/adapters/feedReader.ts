@@ -6,6 +6,7 @@ import { setBoundedMapEntry } from "../memoryGuard.js";
 import { isLocalRecord, isPrivatePath } from "../privacy.js";
 import type { EventStoreApi } from "../store/sqlite.js";
 import { createAgySubagentGuard } from "./agySubagentGuard.js";
+import { findClaudeTranscriptPathAsync, findCodexTranscriptPathAsync } from "./claudeTranscriptLookup.js";
 import { parseAgyFeedId } from "./feedOrdering.js";
 import { extractTranscriptToolStats, type ExtractedTurnToolStats } from "./spaceStateTracker.js";
 import {
@@ -38,6 +39,7 @@ export const MAX_FEED_FILE_READ_BYTES = 4 * 1024 * 1024;
 const MAX_PATH_CACHE_ENTRIES = 512;
 const MAX_SEEN_SPACES = 128;
 const REPATH_MS = 60_000;
+const AGY_REGISTRY_WATCH_TTL_MS = 2_000;
 
 function readBoundedTailSync(filePath: string, maxBytes: number): string | null {
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
@@ -129,73 +131,114 @@ interface AgySessionRegistryEntry {
   readonly cwd: string | null;
 }
 
-function readAgySessionsRegistry(deskV1StateDir: string): Map<string, AgySessionRegistryEntry> {
-  const out = new Map<string, AgySessionRegistryEntry>();
-  const dir = path.join(deskV1StateDir, "agy-sessions");
-  if (!fs.existsSync(dir)) return out;
-  let files: string[];
-  try {
-    files = fs.readdirSync(dir);
-  } catch {
-    return out;
-  }
-  for (const name of files) {
-    if (!name.endsWith(".json")) continue;
-    try {
-      const full = path.join(dir, name);
-      const st = fs.lstatSync(full);
-      if (!st.isFile() || st.size > 64 * 1024) continue;
-      const rec = JSON.parse(fs.readFileSync(full, "utf8")) as Record<string, unknown>;
-      const paneId = typeof rec.pane_id === "string" ? rec.pane_id : "";
-      const sessionId = typeof rec.session_id === "string" ? rec.session_id : "";
-      if (!paneId || !SESSION_ID_RE.test(sessionId)) continue;
-      const tp = typeof rec.transcript_path === "string" && path.isAbsolute(rec.transcript_path) ? rec.transcript_path : null;
-      out.set(paneId, {
-        paneId,
-        sessionId,
-        transcriptPath: tp,
-        cwd: typeof rec.cwd === "string" ? rec.cwd : null,
-      });
-    } catch {
-      continue;
-    }
-  }
-  return out;
+interface CachedAgyRegistryFile {
+  readonly dev: number;
+  readonly ino: number;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
+  readonly entry: AgySessionRegistryEntry | null;
 }
 
-function findNewestMatchingFile(rootDir: string, depth: number, predicate: (name: string) => boolean): string | null {
-  if (!fs.existsSync(rootDir)) return null;
-  let bestPath: string | null = null;
-  let bestMtime = -1;
+function createAgySessionsRegistryReader(deskV1StateDir: string): {
+  readonly read: (isWatchTrigger: boolean) => Map<string, AgySessionRegistryEntry>;
+} {
+  const dir = path.join(deskV1StateDir, "agy-sessions");
+  const fileCache = new Map<string, CachedAgyRegistryFile>();
+  let lastResult = new Map<string, AgySessionRegistryEntry>();
+  let lastDirMtimeMs: number | null = null;
+  let lastScanMs = 0;
 
-  const walk = (dir: string, remaining: number) => {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      const full = path.join(dir, entry.name);
-      if (remaining > 0 && entry.isDirectory()) {
-        walk(full, remaining - 1);
-      } else if (remaining === 0 && entry.isFile() && predicate(entry.name)) {
+  return {
+    read(isWatchTrigger: boolean): Map<string, AgySessionRegistryEntry> {
+      let dirStat: fs.Stats;
+      try {
+        dirStat = fs.statSync(dir);
+      } catch {
+        fileCache.clear();
+        lastResult = new Map();
+        lastDirMtimeMs = null;
+        return lastResult;
+      }
+      const nowMs = Date.now();
+      if (
+        isWatchTrigger &&
+        lastDirMtimeMs !== null &&
+        lastDirMtimeMs === dirStat.mtimeMs &&
+        nowMs - lastScanMs < AGY_REGISTRY_WATCH_TTL_MS
+      ) {
+        return lastResult;
+      }
+
+      let files: string[];
+      try {
+        files = fs.readdirSync(dir);
+      } catch {
+        return lastResult;
+      }
+
+      const out = new Map<string, AgySessionRegistryEntry>();
+      const seenPaths = new Set<string>();
+      for (const name of files) {
+        if (!name.endsWith(".json")) continue;
+        const full = path.join(dir, name);
+        seenPaths.add(full);
         try {
           const st = fs.lstatSync(full);
-          if (st.isFile() && st.mtimeMs > bestMtime) {
-            bestMtime = st.mtimeMs;
-            bestPath = full;
+          if (!st.isFile() || st.isSymbolicLink() || st.size > 64 * 1024) {
+            fileCache.delete(full);
+            continue;
           }
+          const cached = fileCache.get(full);
+          if (
+            cached &&
+            cached.dev === st.dev &&
+            cached.ino === st.ino &&
+            cached.size === st.size &&
+            cached.mtimeMs === st.mtimeMs &&
+            cached.ctimeMs === st.ctimeMs
+          ) {
+            if (cached.entry) out.set(cached.entry.paneId, cached.entry);
+            continue;
+          }
+          const rec = JSON.parse(fs.readFileSync(full, "utf8")) as Record<string, unknown>;
+          const paneId = typeof rec.pane_id === "string" ? rec.pane_id : "";
+          const sessionId = typeof rec.session_id === "string" ? rec.session_id : "";
+          const entry: AgySessionRegistryEntry | null =
+            paneId && SESSION_ID_RE.test(sessionId)
+              ? {
+                  paneId,
+                  sessionId,
+                  transcriptPath:
+                    typeof rec.transcript_path === "string" && path.isAbsolute(rec.transcript_path)
+                      ? rec.transcript_path
+                      : null,
+                  cwd: typeof rec.cwd === "string" ? rec.cwd : null,
+                }
+              : null;
+          fileCache.set(full, {
+            dev: st.dev,
+            ino: st.ino,
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+            ctimeMs: st.ctimeMs,
+            entry,
+          });
+          if (entry) out.set(entry.paneId, entry);
         } catch {
-          // ignore
+          fileCache.delete(full);
+          continue;
         }
       }
-    }
+      for (const key of Array.from(fileCache.keys())) {
+        if (!seenPaths.has(key)) fileCache.delete(key);
+      }
+      lastResult = out;
+      lastDirMtimeMs = dirStat.mtimeMs;
+      lastScanMs = nowMs;
+      return out;
+    },
   };
-
-  walk(rootDir, depth);
-  return bestPath;
 }
 
 function computeWatchPriority(pane: LivePaneSessionRef): number {
@@ -229,6 +272,7 @@ export function makeNativeFeedReader(opts: {
   const pathCache = new Map<string, { path: string | null; checkedAt: number }>();
   const seenBySpace = new Map<string, Map<string, { len: number; local: boolean }>>();
   const subagentGuard = createAgySubagentGuard({ homeDir });
+  const agyRegistryReader = createAgySessionsRegistryReader(opts.deskV1StateDir);
   let syncInFlight: Promise<unknown> | null = null;
   const pendingWatchPanes = new Map<string, LivePaneSessionRef>();
   let watchDrainScheduled = false;
@@ -269,11 +313,12 @@ export function makeNativeFeedReader(opts: {
     return map;
   };
 
-  const resolveTranscriptPath = (
+  const resolveTranscriptPathAsync = async (
     agent: AgentKind,
     sessionId: string,
-    agyEntry?: AgySessionRegistryEntry
-  ): string | null => {
+    agyEntry?: AgySessionRegistryEntry,
+    cwd?: string | null
+  ): Promise<string | null> => {
     if (!SESSION_ID_RE.test(sessionId)) return null;
     const cacheKey = `${agent}:${sessionId}`;
     const hit = pathCache.get(cacheKey);
@@ -299,17 +344,9 @@ export function makeNativeFeedReader(opts: {
         }
       }
     } else if (agent === "claude") {
-      found = findNewestMatchingFile(
-        path.join(homeDir, ".claude", "projects"),
-        1,
-        (name) => name === `${sessionId}.jsonl`
-      );
+      found = await findClaudeTranscriptPathAsync(homeDir, sessionId, cwd);
     } else if (agent === "codex") {
-      found = findNewestMatchingFile(
-        path.join(homeDir, ".codex", "sessions"),
-        3,
-        (name) => name.startsWith("rollout-") && name.endsWith(`-${sessionId}.jsonl`)
-      );
+      found = await findCodexTranscriptPathAsync(homeDir, sessionId);
     }
 
     setBoundedMapEntry(pathCache, cacheKey, { path: found, checkedAt: now }, MAX_PATH_CACHE_ENTRIES);
@@ -345,7 +382,9 @@ export function makeNativeFeedReader(opts: {
 
     await fs.promises.mkdir(feedsDir, { recursive: true, mode: 0o700 });
     const feedPath = getFeedPath(spaceKey);
-    const payload = fresh.map((item) => JSON.stringify(item)).join("\n") + "\n";
+    // Mark native records as pre-sanitized (_s: 1) since transcriptParser.ts:263-264 already runs
+    // redactSecrets + stripAnsi + sanitizeForDisplay + truncateEventText before writing.
+    const payload = fresh.map((item) => JSON.stringify({ ...item, _s: 1 })).join("\n") + "\n";
 
     let fileSizeAfterWrite = 0;
     const fd = fs.openSync(feedPath, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT, 0o600);
@@ -426,13 +465,16 @@ export function makeNativeFeedReader(opts: {
         opts.store.setTranscriptOffset(FORMAT_VERSION_KEY, "format", FEED_READER_FORMAT_VERSION);
       }
     }
-    const agyReg = readAgySessionsRegistry(opts.deskV1StateDir);
-    const knownAgyRoots = new Set<string>(subagentGuard.getKnownRootSessionIds());
-    for (const entry of agyReg.values()) {
-      knownAgyRoots.add(entry.sessionId);
-    }
-    for (const p of panes) {
-      if (p.agent === "agy" && p.sessionId) knownAgyRoots.add(p.sessionId);
+    const hasAgyPane = panes.some((p) => p.agent === "agy");
+    const agyReg = hasAgyPane ? agyRegistryReader.read(isWatchTrigger) : new Map<string, AgySessionRegistryEntry>();
+    const knownAgyRoots = hasAgyPane ? new Set<string>(subagentGuard.getKnownRootSessionIds()) : new Set<string>();
+    if (hasAgyPane) {
+      for (const entry of agyReg.values()) {
+        knownAgyRoots.add(entry.sessionId);
+      }
+      for (const p of panes) {
+        if (p.agent === "agy" && p.sessionId) knownAgyRoots.add(p.sessionId);
+      }
     }
     const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
 
@@ -459,7 +501,7 @@ export function makeNativeFeedReader(opts: {
       }
       if (!sid) continue;
 
-      const transcriptPath = resolveTranscriptPath(pane.agent, sid, agyEntry);
+      const transcriptPath = await resolveTranscriptPathAsync(pane.agent, sid, agyEntry, pane.cwd);
       if (!transcriptPath) continue;
 
       if (!isWatchTrigger) {

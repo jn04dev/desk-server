@@ -5,6 +5,11 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { AgentKind, PaneStatus } from "@desk-v2/schema";
 import {
+  encodeClaudeProjectDirName,
+  findClaudeTranscriptPathAsync,
+  findCodexTranscriptPathAsync,
+} from "./claudeTranscriptLookup.js";
+import {
   computeContextPct,
   formatModelWithEffort,
   mergeSessionMetadata,
@@ -15,16 +20,17 @@ import {
   type ParsedSessionMeta,
 } from "./sessionMetadataParsers.js";
 
+export { encodeClaudeProjectDirName };
 export * from "./sessionMetadataParsers.js";
 
 const execFileAsync = promisify(execFile);
 
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const STATUS_FILE_MAX_BYTES = 64 * 1024;
+const STATUS_CACHE_MAX_ENTRIES = 512;
+const STATUS_INACTIVE_RESTAT_MS = 60_000;
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 const TRANSCRIPT_HEAD_BYTES = 512 * 1024;
-const MAX_CLAUDE_PROJECT_DIRS = 500;
-const MAX_CODEX_DAY_DIRS = 400;
 const PATH_MISS_TTL_MS = 60_000;
 const IDLE_REFRESH_TTL_MS = 60_000;
 const ACTIVE_REFRESH_TTL_MS = 6_000;
@@ -43,7 +49,25 @@ export interface PaneStatusRecord {
   readonly updatedAt: number;
 }
 
-function readSmallStatusJson(filePath: string): Record<string, unknown> | null {
+interface CachedStatusFileEntry {
+  readonly dev: number;
+  readonly ino: number;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
+  readonly defaultAgent: AgentKind | undefined;
+  readonly paneId: string | null;
+  readonly record: PaneStatusRecord | null;
+  checkedAtMs: number;
+}
+
+const statusFileCache = new Map<string, CachedStatusFileEntry>();
+const statusDirMtimeCache = new Map<string, number>();
+
+function readSmallStatusJsonWithStat(filePath: string): {
+  readonly stat: fs.Stats;
+  readonly rec: Record<string, unknown> | null;
+} | null {
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
   let fd: number;
   try {
@@ -53,12 +77,16 @@ function readSmallStatusJson(filePath: string): Record<string, unknown> | null {
   }
   try {
     const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size <= 0 || st.size > STATUS_FILE_MAX_BYTES) return null;
+    if (!st.isFile() || st.size <= 0 || st.size > STATUS_FILE_MAX_BYTES) {
+      return { stat: st, rec: null };
+    }
     const buf = Buffer.alloc(st.size);
     const bytesRead = fs.readSync(fd, buf, 0, st.size, 0);
     const parsed = JSON.parse(buf.subarray(0, bytesRead).toString("utf8")) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    return parsed as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { stat: st, rec: null };
+    }
+    return { stat: st, rec: parsed as Record<string, unknown> };
   } catch {
     return null;
   } finally {
@@ -66,73 +94,181 @@ function readSmallStatusJson(filePath: string): Record<string, unknown> | null {
   }
 }
 
-function scanStatusDirectory(
-  dir: string,
-  defaultAgent: AgentKind | undefined,
-  out: Map<string, PaneStatusRecord>
-): void {
-  if (!fs.existsSync(dir)) return;
-  let files: string[];
-  try {
-    files = fs.readdirSync(dir);
-  } catch {
-    return;
-  }
-  for (const name of files) {
-    if (!name.endsWith(".json") || name.startsWith(".")) continue;
-    const rec = readSmallStatusJson(path.join(dir, name));
-    if (!rec) continue;
-    const pid = typeof rec.pane_id === "string" ? rec.pane_id.trim() : "";
-    if (!pid) continue;
+function parsePaneStatusRecord(
+  rec: Record<string, unknown>,
+  defaultAgent: AgentKind | undefined
+): { readonly paneId: string; readonly record: PaneStatusRecord } | null {
+  const pid = typeof rec.pane_id === "string" ? rec.pane_id.trim() : "";
+  if (!pid) return null;
 
-    const rawAgent = typeof rec.agent === "string" ? rec.agent.toLowerCase() : "";
-    const agent: AgentKind | undefined =
-      rawAgent === "agy" || rawAgent === "claude" || rawAgent === "codex"
-        ? rawAgent
-        : defaultAgent;
+  const rawAgent = typeof rec.agent === "string" ? rec.agent.toLowerCase() : "";
+  const agent: AgentKind | undefined =
+    rawAgent === "agy" || rawAgent === "claude" || rawAgent === "codex"
+      ? rawAgent
+      : defaultAgent;
 
-    const formatted = formatModelWithEffort(
-      typeof rec.model === "string" ? rec.model : null,
-      typeof rec.effort === "string" ? rec.effort : null
-    );
-    const updatedRaw =
-      typeof rec.updated_at === "number" && Number.isFinite(rec.updated_at) && rec.updated_at > 0
-        ? rec.updated_at >= 1e12
-          ? Math.round(rec.updated_at)
-          : Math.round(rec.updated_at * 1000)
-        : Date.now();
+  const formatted = formatModelWithEffort(
+    typeof rec.model === "string" ? rec.model : null,
+    typeof rec.effort === "string" ? rec.effort : null
+  );
+  const updatedRaw =
+    typeof rec.updated_at === "number" && Number.isFinite(rec.updated_at) && rec.updated_at > 0
+      ? rec.updated_at >= 1e12
+        ? Math.round(rec.updated_at)
+        : Math.round(rec.updated_at * 1000)
+      : Date.now();
 
-    out.set(pid, {
+  return {
+    paneId: pid,
+    record: {
       model: formatted.model,
       effort: formatted.effort,
       ctxPct: computeContextPct(rec, agent),
       quota5h: parseStrictPct(rec.quota_5h),
       quotaWk: parseStrictPct(rec.quota_wk),
       updatedAt: updatedRaw,
-    });
+    },
+  };
+}
+
+function scanStatusDirectory(
+  dir: string,
+  defaultAgent: AgentKind | undefined,
+  out: Map<string, PaneStatusRecord>,
+  activePaneIds?: ReadonlySet<string>
+): void {
+  let dirStat: fs.Stats;
+  try {
+    dirStat = fs.statSync(dir);
+  } catch {
+    return;
   }
+  let files: string[];
+  try {
+    files = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  const nowMs = Date.now();
+  const prevDirMtime = statusDirMtimeCache.get(dir);
+  const dirUnchanged = prevDirMtime !== undefined && prevDirMtime === dirStat.mtimeMs;
+  statusDirMtimeCache.set(dir, dirStat.mtimeMs);
+
+  const seenPaths = new Set<string>();
+  for (const name of files) {
+    if (!name.endsWith(".json") || name.startsWith(".")) continue;
+    const fullPath = path.join(dir, name);
+    seenPaths.add(fullPath);
+
+    const cached = statusFileCache.get(fullPath);
+    // When filtering by active panes, avoid even statSync on historical dead status files
+    // whose directory has not changed within the restat window.
+    if (
+      activePaneIds &&
+      cached &&
+      cached.defaultAgent === defaultAgent &&
+      (!cached.paneId || !activePaneIds.has(cached.paneId)) &&
+      dirUnchanged &&
+      nowMs - cached.checkedAtMs < STATUS_INACTIVE_RESTAT_MS
+    ) {
+      continue;
+    }
+
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(fullPath);
+    } catch {
+      statusFileCache.delete(fullPath);
+      continue;
+    }
+    if (!st.isFile() || st.isSymbolicLink()) {
+      statusFileCache.delete(fullPath);
+      continue;
+    }
+
+    if (
+      cached &&
+      cached.dev === st.dev &&
+      cached.ino === st.ino &&
+      cached.size === st.size &&
+      cached.mtimeMs === st.mtimeMs &&
+      cached.ctimeMs === st.ctimeMs &&
+      cached.defaultAgent === defaultAgent
+    ) {
+      cached.checkedAtMs = nowMs;
+      if (cached.paneId && cached.record && (!activePaneIds || activePaneIds.has(cached.paneId))) {
+        out.set(cached.paneId, cached.record);
+      }
+      continue;
+    }
+
+    const loaded = readSmallStatusJsonWithStat(fullPath);
+    if (!loaded) {
+      statusFileCache.delete(fullPath);
+      continue;
+    }
+    const parsed = loaded.rec ? parsePaneStatusRecord(loaded.rec, defaultAgent) : null;
+    if (statusFileCache.size >= STATUS_CACHE_MAX_ENTRIES && !statusFileCache.has(fullPath)) {
+      const oldest = statusFileCache.keys().next().value;
+      if (oldest !== undefined) statusFileCache.delete(oldest);
+    }
+    statusFileCache.set(fullPath, {
+      dev: loaded.stat.dev,
+      ino: loaded.stat.ino,
+      size: loaded.stat.size,
+      mtimeMs: loaded.stat.mtimeMs,
+      ctimeMs: loaded.stat.ctimeMs,
+      defaultAgent,
+      paneId: parsed?.paneId ?? null,
+      record: parsed?.record ?? null,
+      checkedAtMs: nowMs,
+    });
+    if (parsed && (!activePaneIds || activePaneIds.has(parsed.paneId))) {
+      out.set(parsed.paneId, parsed.record);
+    }
+  }
+
+  // Prune deleted files under this directory from the cache
+  const dirPrefix = dir.endsWith(path.sep) ? dir : dir + path.sep;
+  for (const key of Array.from(statusFileCache.keys())) {
+    if (key.startsWith(dirPrefix) && !seenPaths.has(key)) {
+      statusFileCache.delete(key);
+    }
+  }
+}
+
+export function clearPaneStatusCache(): void {
+  statusFileCache.clear();
+  statusDirMtimeCache.clear();
 }
 
 /**
  * Read every ~/.desk/agy-status/<pane>.json file WITHOUT expiring idle entries after 120s.
  * Uses 1,000,000-token context window fallback for Gemini 4 Neon when ctx_pct is omitted.
  */
-export function readAgyStatusMap(deskV1StateDir: string): Map<string, PaneStatusRecord> {
+export function readAgyStatusMap(
+  deskV1StateDir: string,
+  activePaneIds?: ReadonlySet<string>
+): Map<string, PaneStatusRecord> {
   const out = new Map<string, PaneStatusRecord>();
-  scanStatusDirectory(path.join(deskV1StateDir, "agy-status"), "agy", out);
+  scanStatusDirectory(path.join(deskV1StateDir, "agy-status"), "agy", out, activePaneIds);
   return out;
 }
 
 /**
  * Read all pane status files under ~/.desk/ (agy-status plus optional claude-status,
  * codex-status, and pane-status) without expiring idle entries.
+ * When `activePaneIds` is provided, historical status files for inactive panes are skipped.
  */
-export function readPaneStatusMap(deskV1StateDir: string): Map<string, PaneStatusRecord> {
+export function readPaneStatusMap(
+  deskV1StateDir: string,
+  activePaneIds?: ReadonlySet<string>
+): Map<string, PaneStatusRecord> {
   const out = new Map<string, PaneStatusRecord>();
-  scanStatusDirectory(path.join(deskV1StateDir, "agy-status"), "agy", out);
-  scanStatusDirectory(path.join(deskV1StateDir, "claude-status"), "claude", out);
-  scanStatusDirectory(path.join(deskV1StateDir, "codex-status"), "codex", out);
-  scanStatusDirectory(path.join(deskV1StateDir, "pane-status"), undefined, out);
+  scanStatusDirectory(path.join(deskV1StateDir, "agy-status"), "agy", out, activePaneIds);
+  scanStatusDirectory(path.join(deskV1StateDir, "claude-status"), "claude", out, activePaneIds);
+  scanStatusDirectory(path.join(deskV1StateDir, "codex-status"), "codex", out, activePaneIds);
+  scanStatusDirectory(path.join(deskV1StateDir, "pane-status"), undefined, out, activePaneIds);
   return out;
 }
 
@@ -143,114 +279,6 @@ async function isRegularNonSymlinkFileAsync(target: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-/**
- * Encode a working directory into Claude Code's ~/.claude/projects/<dir> slug
- * (e.g. "/Users/alice/Code/desk-v2" -> "-Users-alice-Code-desk-v2").
- */
-export function encodeClaudeProjectDirName(cwd: string): string | null {
-  const trimmed = cwd.trim().replace(/\/+$/, "");
-  if (!trimmed) return null;
-  const slug = trimmed.replace(/[^A-Za-z0-9-]/g, "-");
-  return slug && slug !== "." && slug !== ".." ? slug : null;
-}
-
-/**
- * Locate a Claude session transcript directly via encoded cwd first (O(1)),
- * then fall back to checking direct `<sid>.jsonl` stat across project directories
- * sorted by newest directory mtime without ever enumerating thousands of old session files.
- */
-async function findClaudeTranscriptPathAsync(
-  homeDir: string,
-  sessionId: string,
-  cwd: string | null | undefined
-): Promise<string | null> {
-  const projectsRoot = path.join(homeDir, ".claude", "projects");
-  const fileName = `${sessionId}.jsonl`;
-
-  if (cwd) {
-    const encoded = encodeClaudeProjectDirName(cwd);
-    if (encoded) {
-      const direct = path.join(projectsRoot, encoded, fileName);
-      if (await isRegularNonSymlinkFileAsync(direct)) return direct;
-    }
-  }
-
-  let dirEntries: fs.Dirent[];
-  try {
-    dirEntries = await fs.promises.readdir(projectsRoot, { withFileTypes: true });
-  } catch {
-    return null;
-  }
-
-  const dirsWithMtime: Array<{ readonly full: string; readonly mtimeMs: number }> = [];
-  for (const entry of dirEntries) {
-    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-    const full = path.join(projectsRoot, entry.name);
-    try {
-      const st = await fs.promises.lstat(full);
-      if (st.isDirectory()) {
-        dirsWithMtime.push({ full, mtimeMs: st.mtimeMs });
-      }
-    } catch {
-      // ignore unreadable entry
-    }
-  }
-  dirsWithMtime.sort((a, b) => b.mtimeMs - a.mtimeMs);
-
-  for (const dir of dirsWithMtime.slice(0, MAX_CLAUDE_PROJECT_DIRS)) {
-    const candidate = path.join(dir.full, fileName);
-    if (await isRegularNonSymlinkFileAsync(candidate)) return candidate;
-  }
-  return null;
-}
-
-/**
- * Locate a Codex rollout transcript by walking ~/.codex/sessions/YYYY/MM/DD in
- * reverse chronological order (newest date folders first) and stopping at the first match.
- */
-async function findCodexTranscriptPathAsync(homeDir: string, sessionId: string): Promise<string | null> {
-  const sessionsRoot = path.join(homeDir, ".codex", "sessions");
-  const suffix = `-${sessionId}.jsonl`;
-
-  const listSubdirsDesc = async (dir: string): Promise<string[]> => {
-    try {
-      const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-      return entries
-        .filter((e) => !e.isSymbolicLink() && e.isDirectory())
-        .map((e) => e.name)
-        .sort((a, b) => b.localeCompare(a));
-    } catch {
-      return [];
-    }
-  };
-
-  let daysScanned = 0;
-  for (const year of await listSubdirsDesc(sessionsRoot)) {
-    const yearDir = path.join(sessionsRoot, year);
-    for (const month of await listSubdirsDesc(yearDir)) {
-      const monthDir = path.join(yearDir, month);
-      for (const day of await listSubdirsDesc(monthDir)) {
-        if (daysScanned >= MAX_CODEX_DAY_DIRS) return null;
-        daysScanned++;
-        const dayDir = path.join(monthDir, day);
-        let files: fs.Dirent[];
-        try {
-          files = await fs.promises.readdir(dayDir, { withFileTypes: true });
-        } catch {
-          continue;
-        }
-        for (const f of files) {
-          if (f.isSymbolicLink() || !f.isFile()) continue;
-          if (!f.name.startsWith("rollout-") || !f.name.endsWith(suffix)) continue;
-          const candidate = path.join(dayDir, f.name);
-          if (await isRegularNonSymlinkFileAsync(candidate)) return candidate;
-        }
-      }
-    }
-  }
-  return null;
 }
 
 async function readBoundedSlice(
