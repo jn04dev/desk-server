@@ -323,6 +323,7 @@ describe("Engine C direct local transport (same-Mac F6 passthrough)", () => {
     expect(body).toMatchObject({ ok: true, audioTransport: "direct" });
 
     const states: string[] = [];
+    let pongs = 0;
     const ws = new WebSocket(`ws://127.0.0.1:${port}/api/voicews`, [VOICE_SUBPROTOCOL, `desk-ticket-${body.ticket}`], {
       headers: { Origin: base },
     });
@@ -332,6 +333,7 @@ describe("Engine C direct local transport (same-Mac F6 passthrough)", () => {
         if (isBin) return;
         const ev = JSON.parse(data.toString()) as { type?: string; state?: string };
         if (ev.type === "state" && ev.state) states.push(ev.state);
+        if (ev.type === "pong") pongs++;
         if (ev.type === "ready") resolve();
       });
     });
@@ -347,8 +349,10 @@ describe("Engine C direct local transport (same-Mac F6 passthrough)", () => {
     await new Promise((r) => setTimeout(r, 1700));
     expect(states).not.toContain("idle_reset");
 
-    now += 400_000;
-    ws.send(JSON.stringify({ type: "ping" })); // ping is not activity: the idle reset must still fire
+    // ping is not activity: once the server has answered it, crossing the keepalive's idle deadline still resets.
+    ws.send(JSON.stringify({ type: "ping" }));
+    while (pongs === 0) await settle();
+    now += 100_000;
     const deadline = Date.now() + 3000;
     while (!states.includes("idle_reset") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
     expect(states).toContain("idle_reset");

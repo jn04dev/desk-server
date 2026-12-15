@@ -364,8 +364,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       if (this.closed) throw new Error("Voice session closed");
 
       if (this.audioTransport === "tunnel") await this.openTunnel(ctx, target);
-      this.activePaneId = target.paneId;
-      this.activeSpaceKey = target.spaceKey;
+      else [this.activePaneId, this.activeSpaceKey] = [target.paneId, target.spaceKey];
 
       if (this.closed) throw new Error("Voice session closed");
       // 5) Activate native `agy` Live Voice on target pane via F6
