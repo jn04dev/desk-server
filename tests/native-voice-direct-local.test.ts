@@ -348,6 +348,7 @@ describe("Engine C direct local transport (same-Mac F6 passthrough)", () => {
     expect(states).not.toContain("idle_reset");
 
     now += 400_000;
+    ws.send(JSON.stringify({ type: "ping" })); // ping is not activity: the idle reset must still fire
     const deadline = Date.now() + 3000;
     while (!states.includes("idle_reset") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
     expect(states).toContain("idle_reset");

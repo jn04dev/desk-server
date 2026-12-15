@@ -134,8 +134,7 @@ export function makeVoiceService(opts: {
         ? new NativeCliVoiceEngine(cfg, stateDir, opts.getSnapshot, nativeController, nativeDeps, transport)
         : createVoiceEngine(cfg));
   // Same Mac (local port) and a client that asks for it: `agy` keeps the Mac's own mic/speakers. Else BlackHole.
-  // Status probes carry no capabilities, so they report what a direct-capable client would get.
-  const transportFor = (portKind: PortKind, caps: ReadonlyArray<string> = [VOICE_DIRECT_CAPABILITY]) =>
+  const transportFor = (portKind: PortKind, caps: ReadonlyArray<string>) =>
     portKind === "local" && opts.cfg.engine === "native_cli" && caps.includes(VOICE_DIRECT_CAPABILITY)
       ? ("direct" as const)
       : ("tunnel" as const);
@@ -244,7 +243,8 @@ export function makeVoiceService(opts: {
     async getStatusPayload(origin, portKind = "local") {
       prune();
       const [eng, audioRoute] = await Promise.all([
-        engineFactory(opts.cfg, transportFor(portKind)).status(false),
+        // Status probes carry no capabilities: report what a direct-capable client would get.
+        engineFactory(opts.cfg, transportFor(portKind, [VOICE_DIRECT_CAPABILITY])).status(false),
         readMacAudioRoute(nativeCfg.switchAudioBin, {
           execFile: nativeDeps.execFile,
           platform: nativeDeps.platform,

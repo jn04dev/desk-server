@@ -363,9 +363,9 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       }
       if (this.closed) throw new Error("Voice session closed");
 
+      if (this.audioTransport === "tunnel") await this.openTunnel(ctx, target);
       this.activePaneId = target.paneId;
       this.activeSpaceKey = target.spaceKey;
-      if (this.audioTransport === "tunnel") await this.openTunnel(ctx, target);
 
       if (this.closed) throw new Error("Voice session closed");
       // 5) Activate native `agy` Live Voice on target pane via F6
@@ -400,7 +400,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
     }
   }
 
-  /** Tunnel only (steps 1-4): BlackHole route, crash-safe restore file, audio bridge. */
+  /** Tunnel steps 1-4: BlackHole route, crash-safe restore file, audio bridge. */
   private async openTunnel(ctx: VoiceEngineContext, target: NativeCliTargetMatch): Promise<void> {
     // 1-3) Hold kernel flock across live-owner check + route capture + audio-restore.json write + BlackHole switch
     // (released immediately after switch completes, BEFORE bridge spawn / F6 / live call).
@@ -436,6 +436,8 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       this.savedInputDevice = normalizeRestoreInput(inRes.stdout.trim());
       this.savedSticky =
         capturedSticky && !isBlackHoleDevice(capturedSticky.device) ? capturedSticky : null;
+      this.activePaneId = target.paneId;
+      this.activeSpaceKey = target.spaceKey;
 
       // 2) Persist crash-safe restore file BEFORE mutating macOS audio routes
       this.restoreNonce = crypto.randomBytes(12).toString("hex");
