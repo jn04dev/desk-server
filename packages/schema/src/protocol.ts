@@ -29,6 +29,7 @@ import {
 
 export const VOICE_SUBPROTOCOL = "desk-voice-v1" as const;
 export const VOICE_DTX_CAPABILITY = "voice-dtx-v1" as const;
+export const VOICE_DIRECT_CAPABILITY = "voice-direct-v1" as const;
 export const TERMINAL_DIFF_CAPABILITY = "terminal-diff-v1" as const;
 export const TICKET_PREFIX = "desk-ticket-" as const;
 export const AUDIO_MAGIC = 0x01;
@@ -488,8 +489,15 @@ export type VoicePostRequest = typeof VoicePostRequest.Type;
 export const VoiceDtxReason = Schema.Literal("echo_guard", "silence");
 export type VoiceDtxReason = typeof VoiceDtxReason.Type;
 
+/** `/api/voice` session `audioTransport`: "direct" (local port, Engine C, client sent `voice-direct-v1`) = agy keeps
+ * the Mac's own mic/speakers and the client uploads no audio; omitted = "tunnel". */
+export const VoiceAudioTransport = Schema.Literal("direct", "tunnel");
+export type VoiceAudioTransport = typeof VoiceAudioTransport.Type;
+
 export const VoiceCommand = Schema.Union(
   Schema.Struct({ type: Schema.Literal("ping") }),
+  // Counts as activity for the idle reset (ping does not); sent by clients that upload no audio ("direct").
+  Schema.Struct({ type: Schema.Literal("keepalive") }),
   Schema.Struct({ type: Schema.Literal("resume") }),
   Schema.Struct({ type: Schema.Literal("barge_in") }),
   Schema.Struct({ type: Schema.Literal("end_turn") }),

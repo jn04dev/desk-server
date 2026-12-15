@@ -1,3 +1,4 @@
+import type { VoiceAudioTransport } from "@desk-v2/schema";
 import type { NativeCliVoiceConfig } from "../config.js";
 import {
   defaultAccessExecutable,
@@ -22,13 +23,17 @@ export interface NativeCliController {
   readonly runSerialized: <T>(
     fn: (helpers: { readonly forceCloseActiveDirect: () => Promise<void> }) => Promise<T>
   ) => Promise<T>;
-  readonly checkStatus: (forceCheck?: boolean) => Promise<{ ready: boolean; hint: string }>;
+  readonly checkStatus: (
+    forceCheck?: boolean,
+    transport?: VoiceAudioTransport
+  ) => Promise<{ ready: boolean; hint: string }>;
 }
 
 export function createNativeCliController(opts: {
   readonly stateDir: string;
   readonly nativeCfg: NativeCliVoiceConfig;
   readonly deps?: NativeCliExecDeps;
+  readonly isHerdrOnline?: () => boolean;
 }): NativeCliController {
   const runExec = opts.deps?.execFile ?? defaultExec;
   const checkExec = opts.deps?.accessExecutable ?? defaultAccessExecutable;
@@ -110,9 +115,15 @@ export function createNativeCliController(opts: {
       return serialize(() => fn({ forceCloseActiveDirect }));
     },
 
-    async checkStatus(forceCheck = false) {
+    async checkStatus(forceCheck = false, transport = "tunnel") {
       if (platform !== "darwin") {
         return { ready: false, hint: "Engine C requires macOS with BlackHole 2ch and 16ch" };
+      }
+      // Direct (same-Mac) sessions never touch BlackHole, mic roam, SwitchAudioSource or the bridge.
+      if (transport === "direct") {
+        return opts.isHerdrOnline?.() === false
+          ? { ready: false, hint: "Herdr is offline" }
+          : { ready: true, hint: "Engine C ready (direct Mac audio)" };
       }
       const now = Date.now();
       if (!forceCheck && cachedStatus && now - cachedStatus.checkedAt < DEVICE_CACHE_TTL_MS) {

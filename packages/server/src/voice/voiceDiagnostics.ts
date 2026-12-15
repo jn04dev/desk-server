@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import {
+  VOICE_DIRECT_CAPABILITY,
   VOICE_DTX_CAPABILITY,
   type DecisionCard,
   type DeskSnapshot,
@@ -14,7 +15,7 @@ const CONFIRM_TTL_MS = 60_000;
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const MAX_CAPABILITY_TOKENS = 16;
 const CAPABILITY_TOKEN_RE = /^[a-z0-9._-]{1,64}$/;
-export const SUPPORTED_VOICE_CAPABILITIES: ReadonlyArray<string> = [VOICE_DTX_CAPABILITY];
+export const SUPPORTED_VOICE_CAPABILITIES: ReadonlyArray<string> = [VOICE_DTX_CAPABILITY, VOICE_DIRECT_CAPABILITY];
 
 export interface VoiceClientMetadata {
   readonly userAgent?: string;

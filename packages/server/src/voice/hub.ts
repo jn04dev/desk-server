@@ -3,8 +3,10 @@ import { Context, Effect, Layer } from "effect";
 import type WebSocket from "ws";
 import {
   TICKET_PREFIX,
+  VOICE_DIRECT_CAPABILITY,
   VOICE_SUBPROTOCOL,
   type DeskSnapshot,
+  type VoiceAudioTransport,
   type VoiceEngineStatus,
   type VoiceMode,
 } from "@desk-v2/schema";
@@ -123,13 +125,20 @@ export function makeVoiceService(opts: {
       stateDir,
       nativeCfg,
       deps: nativeDeps,
+      isHerdrOnline: () => opts.getSnapshot().herdrOnline,
     });
-  const engineFactory =
+  const engineFactory: (cfg: VoiceConfig, transport?: VoiceAudioTransport) => VoiceEngine =
     opts.engineFactory ??
-    ((cfg: VoiceConfig) =>
+    ((cfg, transport) =>
       cfg.engine === "native_cli"
-        ? new NativeCliVoiceEngine(cfg, stateDir, opts.getSnapshot, nativeController, nativeDeps)
+        ? new NativeCliVoiceEngine(cfg, stateDir, opts.getSnapshot, nativeController, nativeDeps, transport)
         : createVoiceEngine(cfg));
+  // Same Mac (local port) and a client that asks for it: `agy` keeps the Mac's own mic/speakers. Else BlackHole.
+  // Status probes carry no capabilities, so they report what a direct-capable client would get.
+  const transportFor = (portKind: PortKind, caps: ReadonlyArray<string> = [VOICE_DIRECT_CAPABILITY]) =>
+    portKind === "local" && opts.cfg.engine === "native_cli" && caps.includes(VOICE_DIRECT_CAPABILITY)
+      ? ("direct" as const)
+      : ("tunnel" as const);
 
   const tickets = new Map<string, VoiceTicketRecord>();
   const confirmBook = createVoiceConfirmationBook({ getSnapshot: opts.getSnapshot, clock });
@@ -235,7 +244,7 @@ export function makeVoiceService(opts: {
     async getStatusPayload(origin, portKind = "local") {
       prune();
       const [eng, audioRoute] = await Promise.all([
-        engineFactory(opts.cfg).status(false),
+        engineFactory(opts.cfg, transportFor(portKind)).status(false),
         readMacAudioRoute(nativeCfg.switchAudioBin, {
           execFile: nativeDeps.execFile,
           platform: nativeDeps.platform,
@@ -445,7 +454,8 @@ export function makeVoiceService(opts: {
           sessionId,
           subprotocol: VOICE_SUBPROTOCOL,
           ticketPrefix: TICKET_PREFIX,
-          engine: await engineFactory(opts.cfg).status(true),
+          engine: await engineFactory(opts.cfg, transportFor(portKind, negotiatedCaps)).status(true),
+          audioTransport: transportFor(portKind, negotiatedCaps),
           target,
           idleResetS: opts.cfg.idleResetS,
           ...(negotiatedCaps.length > 0 ? { capabilities: negotiatedCaps } : {}),
@@ -650,7 +660,7 @@ export function makeVoiceService(opts: {
         liveCheck,
         getSnapshot: opts.getSnapshot,
         herdr: opts.herdr,
-        engineFactory,
+        engineFactory: (cfg) => engineFactory(cfg, transportFor(ticket.portKind, ticket.requestedCapabilities ?? [])),
         confirmBook,
         resolveConfirmation,
         listTargets,

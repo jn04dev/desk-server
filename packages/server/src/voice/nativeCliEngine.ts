@@ -4,6 +4,7 @@ import {
   MAX_SAMPLE_RATE,
   MIN_SAMPLE_RATE,
   type DeskSnapshot,
+  type VoiceAudioTransport,
   type VoiceDtxReason,
   type VoiceEngineStatus,
 } from "@desk-v2/schema";
@@ -38,6 +39,7 @@ import {
   writeAudioRestoreState,
   type AudioStickyState,
   type NativeCliExecDeps,
+  type NativeCliTargetMatch,
 } from "./nativeCliAudio.js";
 import { createNativeCliController, type NativeCliController } from "./nativeCliController.js";
 import type { VoiceDiagnosticsLogger } from "./voiceDiagnostics.js";
@@ -85,10 +87,9 @@ export const DEFAULT_ECHO_GUARD_TAIL_MS = 650;
 export const ECHO_GUARD_BARGE_IN_BYPASS_MS = 1_500;
 
 /**
- * Engine C: Direct duplex CoreAudio bridge to a live `agy` pane's native Live Voice.
- * Routes iPhone/browser mic PCM16 -> BlackHole 2ch -> `agy` input, and `agy` output -> BlackHole 16ch -> client speaker.
- * Guarantees seamless Mac <-> iPhone handoff (including Bluetooth headsets like MDR-1000X)
- * and fail-safe desk audio restoration on hangup, error, crash, idle timeout, SIGINT/SIGTERM, and SIGKILL recovery.
+ * Engine C: drives a live `agy` pane's native Live Voice (F6 on, F7 hang up).
+ * "tunnel": client mic PCM16 -> BlackHole 2ch -> `agy` -> BlackHole 16ch -> client speaker, with fail-safe Mac
+ * audio restore on hangup, error, crash, idle timeout and signals. "direct" (same Mac): no audio routing at all.
  */
 export class NativeCliVoiceEngine implements VoiceEngine {
   readonly name = "native_cli" as const;
@@ -133,7 +134,9 @@ export class NativeCliVoiceEngine implements VoiceEngine {
     private readonly stateDir: string,
     private readonly getSnapshot: () => DeskSnapshot,
     private readonly controller: NativeCliController,
-    private readonly deps: NativeCliExecDeps = {}
+    private readonly deps: NativeCliExecDeps = {},
+    /** "direct": agy keeps the Mac's own mic/speakers. */
+    readonly audioTransport: VoiceAudioTransport = "tunnel"
   ) {
     this.nativeCfg = cfg.nativeCli ?? defaultNativeCliConfig();
     this.savedOutputDevice = this.nativeCfg.fallbackOutput;
@@ -167,7 +170,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
   }
 
   async status(forceCheck = false): Promise<VoiceEngineStatus> {
-    const info = await this.controller.checkStatus(forceCheck);
+    const info = await this.controller.checkStatus(forceCheck, this.audioTransport);
     return {
       engine: this.name,
       label: this.label,
@@ -301,7 +304,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
     };
 
     try {
-      const readiness = await this.controller.checkStatus(true);
+      const readiness = await this.controller.checkStatus(true, this.audioTransport);
       if (!readiness.ready) throw new Error(readiness.hint);
       if (this.closed) throw new Error("Voice session closed");
 
@@ -360,136 +363,9 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       }
       if (this.closed) throw new Error("Voice session closed");
 
-      // 1-3) Hold kernel flock across live-owner check + route capture + audio-restore.json write + BlackHole switch
-      // (released immediately after switch completes, BEFORE bridge spawn / F6 / live call).
-      await withAudioRouteFileLock(this.stateDir, async () => {
-        if (this.closed) throw new Error("Voice session closed");
-        // Astra R5 HIGH #2: Never clobber an audio-restore.json owned by a live foreign PID
-        // or another live in-process voice session.
-        if (
-          isRestoreOwnedByOtherLive({
-            restore: readAudioRestoreState(this.stateDir),
-            sessionId: ctx.sessionId,
-            isPidAlive: this.deps.isPidAlive,
-            isLiveSession: this.controller.isLiveSession,
-          })
-        ) {
-          throw new Error(
-            "Native Live Voice audio route is already owned by another active Desk process or session."
-          );
-        }
-        // 1) Capture FULL pre-session macOS audio state (output + input + lock-audio-input sticky)
-        const [inRes, outRes] = await Promise.all([
-          this.runExec(this.nativeCfg.switchAudioBin, ["-c", "-t", "input"], { timeout: 3000 }).catch(() => ({
-            stdout: "",
-            stderr: "",
-          })),
-          this.runExec(this.nativeCfg.switchAudioBin, ["-c", "-t", "output"], { timeout: 3000 }).catch(() => ({
-            stdout: "",
-            stderr: "",
-          })),
-        ]);
-        const capturedSticky = readAudioInputSticky(this.stickyFilePath);
-        this.savedOutputDevice = normalizeRestoreOutput(outRes.stdout.trim(), this.nativeCfg.fallbackOutput);
-        this.savedInputDevice = normalizeRestoreInput(inRes.stdout.trim());
-        this.savedSticky =
-          capturedSticky && !isBlackHoleDevice(capturedSticky.device) ? capturedSticky : null;
-        this.activePaneId = target.paneId;
-        this.activeSpaceKey = target.spaceKey;
-
-        // 2) Persist crash-safe restore file BEFORE mutating macOS audio routes
-        this.restoreNonce = crypto.randomBytes(12).toString("hex");
-        writeAudioRestoreState(this.stateDir, {
-          active: true,
-          pid: process.pid,
-          sessionId: ctx.sessionId,
-          nonce: this.restoreNonce,
-          paneId: target.paneId,
-          previousOutput: this.savedOutputDevice,
-          previousInput: this.savedInputDevice,
-          previousStickyMode: this.savedSticky?.mode ?? null,
-          previousStickyDevice: this.savedSticky?.device ?? null,
-          startedAt: Date.now(),
-        });
-        this.controller.registerLiveRestoreNonce?.(ctx.sessionId, this.restoreNonce);
-        this.restoreWritten = true;
-
-        if (this.closed) throw new Error("Voice session closed");
-        // 3) Route macOS input -> BlackHole 2ch and output -> BlackHole 16ch
-        this.audioSwitched = true;
-        await this.runExec(this.nativeCfg.micScript, ["roam", this.nativeCfg.micDevice], { timeout: 4000 });
-        if (this.closed) throw new Error("Voice session closed");
-        await this.runExec(
-          this.nativeCfg.switchAudioBin,
-          ["-s", this.nativeCfg.speakerDevice, "-t", "output"],
-          { timeout: 4000 }
-        );
-        invalidateMacAudioRouteCache();
-      });
-      this.logger?.log({
-        kind: "voice_audio_switched",
-        spaceKey: target.spaceKey,
-        summary: `Switched Mac audio to ${this.nativeCfg.micDevice} / ${this.nativeCfg.speakerDevice}`,
-        payload: {
-          sessionId: ctx.sessionId,
-          paneId: target.paneId,
-          previousInput: this.savedInputDevice,
-          previousOutput: this.savedOutputDevice,
-          previousStickyMode: this.savedSticky?.mode ?? null,
-          previousStickyDevice: this.savedSticky?.device ?? null,
-        },
-      });
-
-      if (this.closed) throw new Error("Voice session closed");
-      // 4) Launch Swift CoreAudio full-duplex helper and await ready handshake on stderr
-      this.bridge = await startNativeAudioBridge({
-        nativeCfg: this.nativeCfg,
-        sampleRateIn: this.cfg.sampleRateIn,
-        sampleRateOut: this.cfg.sampleRateOut,
-        spawnBridge: this.deps.spawnBridge,
-        speakEndDebounceMs: this.speakEndDebounceMs,
-        isClosed: () => this.closed,
-        onSpeakingChanged: (speaking) => {
-          this.micGate.onSpeakingChanged(speaking);
-          this.emit({ type: "state", state: speaking ? "speaking" : "listening" });
-        },
-        onAudio: (pcm16, sampleRate) => {
-          this.lastOutboundAudioAt = Date.now();
-          this.emit({ type: "audio", pcm16, sampleRate });
-        },
-        onDiagnostic: (diag) => {
-          if (diag.event !== "gain_restored") return;
-          const scalarLabel = diag.previousScalar !== null ? `scalar=${diag.previousScalar}` : "scalar=unknown";
-          this.logger?.log({
-            kind: "voice_audio_warning",
-            spaceKey: this.activeSpaceKey ?? target.spaceKey,
-            summary: `Restored ${diag.device} (${diag.scope}) unity gain during ${diag.phase} (${scalarLabel}, muted=${diag.previousMuted})`,
-            payload: {
-              sessionId: this.ctx?.sessionId ?? ctx.sessionId,
-              paneId: this.activePaneId ?? target.paneId,
-              event: diag.event,
-              phase: diag.phase,
-              device: diag.device,
-              scope: diag.scope,
-              previousScalar: diag.previousScalar,
-              previousMuted: diag.previousMuted,
-            },
-            level: "warn",
-          });
-        },
-        onRuntimeError: (code, message, detail) => {
-          this.logger?.log({
-            kind: code === "native_bridge_crashed" ? "voice_bridge_crashed" : "voice_bridge_error",
-            spaceKey: this.activeSpaceKey,
-            summary: message,
-            payload: { sessionId: this.ctx?.sessionId ?? "", paneId: this.activePaneId, ...detail },
-            level: "error",
-          });
-          void this.closeAsync();
-          this.emit({ type: "error", code, message });
-          this.emit({ type: "state", state: "idle_reset", detail: "Audio bridge stopped; desk audio restored." });
-        },
-      });
+      this.activePaneId = target.paneId;
+      this.activeSpaceKey = target.spaceKey;
+      if (this.audioTransport === "tunnel") await this.openTunnel(ctx, target);
 
       if (this.closed) throw new Error("Voice session closed");
       // 5) Activate native `agy` Live Voice on target pane via F6
@@ -522,6 +398,138 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       await this.closeAsync();
       throw err;
     }
+  }
+
+  /** Tunnel only (steps 1-4): BlackHole route, crash-safe restore file, audio bridge. */
+  private async openTunnel(ctx: VoiceEngineContext, target: NativeCliTargetMatch): Promise<void> {
+    // 1-3) Hold kernel flock across live-owner check + route capture + audio-restore.json write + BlackHole switch
+    // (released immediately after switch completes, BEFORE bridge spawn / F6 / live call).
+    await withAudioRouteFileLock(this.stateDir, async () => {
+      if (this.closed) throw new Error("Voice session closed");
+      // Astra R5 HIGH #2: Never clobber an audio-restore.json owned by a live foreign PID
+      // or another live in-process voice session.
+      if (
+        isRestoreOwnedByOtherLive({
+          restore: readAudioRestoreState(this.stateDir),
+          sessionId: ctx.sessionId,
+          isPidAlive: this.deps.isPidAlive,
+          isLiveSession: this.controller.isLiveSession,
+        })
+      ) {
+        throw new Error(
+          "Native Live Voice audio route is already owned by another active Desk process or session."
+        );
+      }
+      // 1) Capture FULL pre-session macOS audio state (output + input + lock-audio-input sticky)
+      const [inRes, outRes] = await Promise.all([
+        this.runExec(this.nativeCfg.switchAudioBin, ["-c", "-t", "input"], { timeout: 3000 }).catch(() => ({
+          stdout: "",
+          stderr: "",
+        })),
+        this.runExec(this.nativeCfg.switchAudioBin, ["-c", "-t", "output"], { timeout: 3000 }).catch(() => ({
+          stdout: "",
+          stderr: "",
+        })),
+      ]);
+      const capturedSticky = readAudioInputSticky(this.stickyFilePath);
+      this.savedOutputDevice = normalizeRestoreOutput(outRes.stdout.trim(), this.nativeCfg.fallbackOutput);
+      this.savedInputDevice = normalizeRestoreInput(inRes.stdout.trim());
+      this.savedSticky =
+        capturedSticky && !isBlackHoleDevice(capturedSticky.device) ? capturedSticky : null;
+
+      // 2) Persist crash-safe restore file BEFORE mutating macOS audio routes
+      this.restoreNonce = crypto.randomBytes(12).toString("hex");
+      writeAudioRestoreState(this.stateDir, {
+        active: true,
+        pid: process.pid,
+        sessionId: ctx.sessionId,
+        nonce: this.restoreNonce,
+        paneId: target.paneId,
+        previousOutput: this.savedOutputDevice,
+        previousInput: this.savedInputDevice,
+        previousStickyMode: this.savedSticky?.mode ?? null,
+        previousStickyDevice: this.savedSticky?.device ?? null,
+        startedAt: Date.now(),
+      });
+      this.controller.registerLiveRestoreNonce?.(ctx.sessionId, this.restoreNonce);
+      this.restoreWritten = true;
+
+      if (this.closed) throw new Error("Voice session closed");
+      // 3) Route macOS input -> BlackHole 2ch and output -> BlackHole 16ch
+      this.audioSwitched = true;
+      await this.runExec(this.nativeCfg.micScript, ["roam", this.nativeCfg.micDevice], { timeout: 4000 });
+      if (this.closed) throw new Error("Voice session closed");
+      await this.runExec(
+        this.nativeCfg.switchAudioBin,
+        ["-s", this.nativeCfg.speakerDevice, "-t", "output"],
+        { timeout: 4000 }
+      );
+      invalidateMacAudioRouteCache();
+    });
+    this.logger?.log({
+      kind: "voice_audio_switched",
+      spaceKey: target.spaceKey,
+      summary: `Switched Mac audio to ${this.nativeCfg.micDevice} / ${this.nativeCfg.speakerDevice}`,
+      payload: {
+        sessionId: ctx.sessionId,
+        paneId: target.paneId,
+        previousInput: this.savedInputDevice,
+        previousOutput: this.savedOutputDevice,
+        previousStickyMode: this.savedSticky?.mode ?? null,
+        previousStickyDevice: this.savedSticky?.device ?? null,
+      },
+    });
+
+    if (this.closed) throw new Error("Voice session closed");
+    // 4) Launch Swift CoreAudio full-duplex helper and await ready handshake on stderr
+    this.bridge = await startNativeAudioBridge({
+      nativeCfg: this.nativeCfg,
+      sampleRateIn: this.cfg.sampleRateIn,
+      sampleRateOut: this.cfg.sampleRateOut,
+      spawnBridge: this.deps.spawnBridge,
+      speakEndDebounceMs: this.speakEndDebounceMs,
+      isClosed: () => this.closed,
+      onSpeakingChanged: (speaking) => {
+        this.micGate.onSpeakingChanged(speaking);
+        this.emit({ type: "state", state: speaking ? "speaking" : "listening" });
+      },
+      onAudio: (pcm16, sampleRate) => {
+        this.lastOutboundAudioAt = Date.now();
+        this.emit({ type: "audio", pcm16, sampleRate });
+      },
+      onDiagnostic: (diag) => {
+        if (diag.event !== "gain_restored") return;
+        const scalarLabel = diag.previousScalar !== null ? `scalar=${diag.previousScalar}` : "scalar=unknown";
+        this.logger?.log({
+          kind: "voice_audio_warning",
+          spaceKey: this.activeSpaceKey ?? target.spaceKey,
+          summary: `Restored ${diag.device} (${diag.scope}) unity gain during ${diag.phase} (${scalarLabel}, muted=${diag.previousMuted})`,
+          payload: {
+            sessionId: this.ctx?.sessionId ?? ctx.sessionId,
+            paneId: this.activePaneId ?? target.paneId,
+            event: diag.event,
+            phase: diag.phase,
+            device: diag.device,
+            scope: diag.scope,
+            previousScalar: diag.previousScalar,
+            previousMuted: diag.previousMuted,
+          },
+          level: "warn",
+        });
+      },
+      onRuntimeError: (code, message, detail) => {
+        this.logger?.log({
+          kind: code === "native_bridge_crashed" ? "voice_bridge_crashed" : "voice_bridge_error",
+          spaceKey: this.activeSpaceKey,
+          summary: message,
+          payload: { sessionId: this.ctx?.sessionId ?? "", paneId: this.activePaneId, ...detail },
+          level: "error",
+        });
+        void this.closeAsync();
+        this.emit({ type: "error", code, message });
+        this.emit({ type: "state", state: "idle_reset", detail: "Audio bridge stopped; desk audio restored." });
+      },
+    });
   }
 
   updateContext(patch: Partial<VoiceEngineContext>): void {
@@ -592,7 +600,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
         }
         this.activePaneId = nextTarget.paneId;
         this.activeSpaceKey = nextTarget.spaceKey;
-        writeAudioRestoreState(this.stateDir, {
+        if (this.restoreWritten) writeAudioRestoreState(this.stateDir, {
           active: true,
           pid: process.pid,
           sessionId: this.ctx?.sessionId ?? null,
