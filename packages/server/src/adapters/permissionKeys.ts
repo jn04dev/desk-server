@@ -529,7 +529,7 @@ export function resolveEscDisabledRejectKeys(
   const tail = visibleTailLines(visibleText);
   const first = detected.numberedOptions[0]!;
   const indentOf = (l: string) => l.length - l.trimStart().length;
-  const optIndent = indentOf(tail[first.lineIndex] ?? "");
+  const optIndent = Math.min(...detected.numberedOptions.map((o) => indentOf(tail[o.lineIndex] ?? "")));
   const question = tail.slice(0, first.lineIndex).reverse().find((l) => indentOf(l) <= optIndent) ?? "";
   if (!ESC_DISABLED_FILE_REVIEW_RE.test(question)) return null;
   const reject = detected.numberedOptions.find((o) => DENY_OPTION_RE.test(o.label));

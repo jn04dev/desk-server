@@ -120,6 +120,7 @@ describe("JND-122 unit: agy 1.6.0 title signal, dialog classification, options a
     expect(titleSignalsNeedsAttention(PLAIN_TITLE)).toBe(false);
     expect(titleSignalsNeedsAttention("COORDINATOR · idle")).toBe(false);
     expect(titleSignalsNeedsAttention("")).toBe(false);
+    expect(titleSignalsNeedsAttention("⚑ 0 need you · Antigravity CLI")).toBe(false);
     expect(titleSignalsNeedsAttention("The plugin needs you to sign in")).toBe(false);
   });
 
@@ -632,5 +633,23 @@ describe("JND-122 review round 1 hardening", () => {
     const snippet = extractActiveDialogFallbackText(screen, "fallback") ?? "";
     expect(snippet.split("\n")[0]).toBe("Accept this file edit?");
     expect(snippet).not.toContain("secret diff line");
+  });
+});
+
+describe("JND-122 review round 2 hardening", () => {
+  it("selects the reject option on a file-creation review when the cursor sits on option 2", () => {
+    const screen = [
+      "Allow creation of this file?",
+      "  docs/new.md",
+      "  1. Yes, allow creation",
+      "> 2. No, deny creation",
+      "↑/↓ Navigate · f full diff",
+    ].join("\n");
+    expect(resolvePermissionInput({ responseText: "deny", visibleText: screen, agent: "agy" })).toEqual({
+      ok: true,
+      mode: "tui_deny",
+      text: "",
+      keys: ["enter"],
+    });
   });
 });

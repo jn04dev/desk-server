@@ -22,7 +22,7 @@ export const ESC_DISABLED_FILE_REVIEW_RE = /accept this file edit\?|allow creati
  * agy sets its window title to `⚑ 1 needs you · …` / `⚑ N need you · …` while an approval,
  * question or input request is pending. Herdr 0.9.5 can still report such panes `idle`.
  */
-const NEEDS_ATTENTION_TITLE_RE = /(?:^|[\s·|⚑])\d+\s+(?:more\s+)?needs?\s+you\b/i;
+const NEEDS_ATTENTION_TITLE_RE = /(?:^|[\s·|⚑])[1-9]\d*\s+(?:more\s+)?needs?\s+you\b/i;
 
 export function titleSignalsNeedsAttention(title: string | null | undefined): boolean {
   return typeof title === "string" && NEEDS_ATTENTION_TITLE_RE.test(title);
