@@ -45,6 +45,8 @@ import { registerLinearRoutes } from "./http/linearRoutes.js";
 import { registerPermissionRoutes } from "./http/permissionRoutes.js";
 import { registerQueueRoutes } from "./http/queueRoutes.js";
 import { registerReviewQueueRoutes } from "./http/reviewQueueRoutes.js";
+import { registerAgendaRoutes } from "./http/agendaRoutes.js";
+import type { AgendaServiceApi } from "./adapters/agendaService.js";
 import { registerRolloverRoutes } from "./http/rolloverRoutes.js";
 import { registerSecuritySettingsRoutes } from "./http/securitySettingsRoutes.js";
 import { registerSpaceRoutes } from "./http/spaceRoutes.js";
@@ -105,6 +107,7 @@ export interface DeskServerDeps {
   readonly macReleases?: MacReleaseServiceApi;
   readonly filePreview?: FilePreviewServiceApi;
   readonly reviewQueue?: ReviewQueueServiceApi;
+  readonly agenda?: AgendaServiceApi;
   readonly athenaIndex?: AthenaIndexServiceApi;
   readonly liveVoiceTailer?: LiveVoicePaneTailerApi;
   readonly linearRoadmap?: LinearRoadmapAdapterApi;
@@ -435,6 +438,7 @@ export function createDeskServer(
         voice: voiceStatus,
         telemetry,
         reviewQueue: reviewQueueSummary,
+        ...(deps.agenda ? { agenda: deps.agenda.getSummary({ spaces: guardedSpaces }, { compact: true }) } : {}),
         security: currentSecurityState(),
       };
       wsRef?.broadcastSnapshot(latestSnapshot);
@@ -575,6 +579,29 @@ export function createDeskServer(
     localUnlock,
     triggerRefresh,
   });
+
+  if (deps.agenda) {
+    const agenda = deps.agenda;
+    registerAgendaRoutes(app, {
+      portKind,
+      agenda,
+      getSnapshot: () => latestSnapshot,
+      localUnlock,
+      publish: () => {
+        const s = latestSnapshot;
+        const reviewQueueNow = reviewQueue.getQueue({
+          spaces: s.spaces,
+          decisions: s.decisions,
+          permissions: s.permissions,
+          staleAgyInodes: deps.staleAgyGuard?.getStaleInodeMap(),
+          linearSnapshot: deps.linearRoadmap?.getSnapshot() ?? null,
+        });
+        const snap = { ...s, generatedAt: Date.now(), reviewQueue: reviewQueueNow, agenda: agenda.getSummary(s, { compact: true }) };
+        pushExternalSnapshot(snap);
+        deps.onSnapshot?.(snap);
+      },
+    });
+  }
 
   registerAthenaRoutes(app, {
     portKind,

@@ -15,6 +15,8 @@ import { makeLinearWriteAdapter } from "./adapters/linearWrite.js";
 import { createPromptQueueService } from "./adapters/promptQueue.js";
 import { createQuotaBurnService } from "./adapters/quotaBurn.js";
 import { createReviewQueueService } from "./adapters/reviewQueue.js";
+import { createAgendaService } from "./adapters/agendaService.js";
+import { createAgendaStore } from "./adapters/agendaStore.js";
 import { makeRolloverAdapter } from "./adapters/rollover.js";
 import { createSpaceStateTracker } from "./adapters/spaceStateTracker.js";
 import { resolveServerGitSha } from "./adapters/techStats.js";
@@ -69,6 +71,11 @@ export * from "./adapters/herdrAgentInfo.js";
 export * from "./adapters/promptQueue.js";
 export * from "./adapters/quotaBurn.js";
 export * from "./adapters/reviewQueue.js";
+export * from "./adapters/agendaStore.js";
+export * from "./adapters/agendaService.js";
+export * from "./adapters/agendaValidation.js";
+export * from "./adapters/agendaProjection.js";
+export * from "./adapters/agendaReviewQueueBridge.js";
 export * from "./adapters/spaceStateTracker.js";
 export * from "./adapters/askJake.js";
 export * from "./adapters/rollover.js";
@@ -233,7 +240,14 @@ export async function startDeskV2(
         deskV1StateDir: cfg.deskV1StateDir,
         onUpdated: triggerLocalRefresh,
       });
+  // Agenda v2 lives in the same desk-v2.db WAL file (memory-only in demo mode, where the store is :memory:).
+  const agenda = createAgendaService({
+    store: createAgendaStore(store.db ?? null),
+    privatePathPatterns: cfg.privacy?.privatePathPatterns,
+  });
   const reviewQueue = createReviewQueueService({
+    agenda,
+    autoScanScratchArtifacts: cfg.features?.autoScanScratchArtifacts === true,
     stateDir: useDemo ? undefined : cfg.stateDir,
     scratchDir: cfg.scratchDir,
     weeklyReportsDir: cfg.paths?.vaultDir
@@ -380,6 +394,7 @@ export async function startDeskV2(
       tokenLedger30d,
       quotaBurn,
       reviewQueue,
+      agenda,
       athenaIndex,
       linearRoadmap,
       linearWrite,
@@ -462,6 +477,7 @@ export async function startDeskV2(
         tokenLedger30d,
         quotaBurn,
         reviewQueue,
+        agenda,
         linearRoadmap,
         linearWrite,
         serverStartedAtMs,

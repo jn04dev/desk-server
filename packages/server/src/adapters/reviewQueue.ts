@@ -17,6 +17,8 @@ import { isLocalRecord, refuseControlChars, sanitizeForDisplay } from "../privac
 import { isSpacePrivateForRemote } from "../remotePrivacy.js";
 import { isDenylistedPreviewPath, normalizePreviewInputPath } from "./filePreview.js";
 import { extractNamesJakeLinearItems } from "./linearWatcher.js";
+import type { AgendaServiceApi } from "./agendaService.js";
+import * as bridge from "./agendaReviewQueueBridge.js";
 
 const MAX_PERSISTED_ITEMS = 200;
 const MAX_PERSISTED_FILE_BYTES = 1024 * 1024; // 1 MiB
@@ -72,15 +74,15 @@ export interface ReviewQueuePatchInput {
 
 export type ReviewQueueCreateResult =
   | { readonly ok: true; readonly item: ReviewQueueItem; readonly queue: ReviewQueueSummary }
-  | { readonly ok: false; readonly status: 400 | 403; readonly error: string };
+  | { readonly ok: false; readonly status: 400 | 403 | 404 | 409; readonly error: string };
 
 export type ReviewQueuePatchResult =
   | { readonly ok: true; readonly queue: ReviewQueueSummary }
-  | { readonly ok: false; readonly status: 400 | 404; readonly error: string };
+  | { readonly ok: false; readonly status: 400 | 403 | 404 | 409; readonly error: string };
 
 export type ReviewQueueDeleteResult =
   | { readonly ok: true; readonly queue: ReviewQueueSummary }
-  | { readonly ok: false; readonly status: 404; readonly error: string };
+  | { readonly ok: false; readonly status: 400 | 403 | 404 | 409; readonly error: string };
 
 export interface ReviewQueueServiceApi {
   readonly getQueue: (
@@ -386,6 +388,10 @@ export function createReviewQueueService(opts: {
   readonly artifactScanCacheMs?: number;
   readonly clock?: () => number;
   readonly fixture?: ReviewQueueSummary;
+  /** `features.autoScanScratchArtifacts`: opt-in scan of scratch dashboards (default off). */
+  readonly autoScanScratchArtifacts?: boolean;
+  /** Agenda v2: manual tasks become today's objectives; today's objectives appear in this queue. */
+  readonly agenda?: AgendaServiceApi;
 } = {}): ReviewQueueServiceApi {
   const homeDir = opts.homeDir ?? os.homedir();
   const scratchDir = opts.scratchDir ?? DEFAULT_SCRATCH_REVIEW_DIR;
@@ -411,6 +417,12 @@ export function createReviewQueueService(opts: {
     }
   };
 
+  if (opts.agenda && persisted.manualItems.length > 0) {
+    bridge.migrateLegacyManualItems(opts.agenda, persisted.manualItems);
+    persisted = { ...persisted, manualItems: [] };
+    savePersisted();
+  }
+
   const scanRecentArtifacts = (nowMs: number): ReadonlyArray<DiscoveredArtifactItem> => {
     if (opts.fixture) return [];
     if (lastArtifactScanAt > 0 && nowMs - lastArtifactScanAt < artifactScanCacheMs) {
@@ -420,8 +432,8 @@ export function createReviewQueueService(opts: {
     const cutoffMs = nowMs - ARTIFACT_MAX_AGE_MS;
     const found: DiscoveredArtifactItem[] = [];
 
-    // 1) <scratchDir>/*/index.html (excluding desk-* build dirs)
-    try {
+    // 1) <scratchDir>/*/index.html (excluding desk-* build dirs), opt-in only
+    if (opts.autoScanScratchArtifacts === true) try {
       const entries = fs.readdirSync(scratchDir, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
@@ -684,7 +696,8 @@ export function createReviewQueueService(opts: {
       };
     });
 
-    return { items: [...mergedAuto, ...manualItems], artifactMtimes, itemFingerprints };
+    const agendaItems = opts.agenda?.reviewQueueItems(ctx, { includeDismissed: true }) ?? [];
+    return { items: [...mergedAuto, ...manualItems, ...agendaItems], artifactMtimes, itemFingerprints };
   };
 
   const getQueue = (
@@ -705,6 +718,11 @@ export function createReviewQueueService(opts: {
     input: ReviewQueueCreateInput,
     ctx: ReviewQueueLiveContext
   ): ReviewQueueCreateResult => {
+    if (opts.agenda) {
+      const r = bridge.createReviewQueueTaskInAgenda(opts.agenda, input, ctx);
+      if (!r.ok) return r;
+      if (r.item) return { ok: true, item: r.item, queue: getQueue(ctx) };
+    }
     const rawTitle = typeof input.title === "string" ? input.title.trim() : "";
     if (rawTitle.length < 1 || rawTitle.length > 200) {
       return { ok: false, status: 400, error: "Task title must be between 1 and 200 characters." };
@@ -768,6 +786,10 @@ export function createReviewQueueService(opts: {
     patch: ReviewQueuePatchInput,
     ctx: ReviewQueueLiveContext
   ): ReviewQueuePatchResult => {
+    if (opts.agenda?.hasItem(id)) {
+      const r = bridge.patchReviewQueueTaskInAgenda(opts.agenda, id, patch, ctx);
+      return r.ok ? { ok: true, queue: getQueue(ctx) } : r;
+    }
     const manualIdx = persisted.manualItems.findIndex((m) => m.id === id);
     const nowIso = new Date(clock()).toISOString();
 
@@ -813,6 +835,10 @@ export function createReviewQueueService(opts: {
   };
 
   const deleteItem = (id: string, ctx: ReviewQueueLiveContext): ReviewQueueDeleteResult => {
+    if (opts.agenda?.hasItem(id)) {
+      const r = bridge.dismissReviewQueueTaskInAgenda(opts.agenda, id, ctx);
+      return r.ok ? { ok: true, queue: getQueue(ctx) } : r;
+    }
     const manualIdx = persisted.manualItems.findIndex((m) => m.id === id);
     if (manualIdx >= 0) {
       persisted.manualItems.splice(manualIdx, 1);

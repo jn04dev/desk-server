@@ -1,4 +1,6 @@
 import type {
+  AgendaItem,
+  AgendaSummary,
   ArtifactContentResponse,
   ArtifactPreview,
   ChecklistItem,
@@ -364,6 +366,54 @@ export function redactReviewQueueForRemote(
   return { openCount, highPriorityCount, items: visibleItems };
 }
 
+/** An agenda item is private for locked remote callers when local, tied to, or linking a private Space. */
+export function isAgendaItemPrivateForRemote(item: AgendaItem, privateWorkspaceIds: ReadonlySet<string>): boolean {
+  return (
+    item.local ||
+    Boolean(item.spaceId && privateWorkspaceIds.has(item.spaceId)) ||
+    item.links.some((l) => l.kind === "space" && privateWorkspaceIds.has(l.target))
+  );
+}
+
+/**
+ * Agenda v2 on a locked remote caller: drop `local: true` items, items tied to (or linking) a private Space,
+ * and sub-tasks whose objective was dropped; strip local file paths (as the legacy queue hides `linkPath`
+ * items); re-sanitize URL links and recount.
+ */
+export function redactAgendaForRemote(
+  agenda: AgendaSummary | null | undefined,
+  privateWorkspaceIds: ReadonlySet<string>,
+  allowLocalSpaces: boolean
+): AgendaSummary | null | undefined {
+  if (allowLocalSpaces || !agenda) return agenda;
+  const isHidden = (it: AgendaItem) => isAgendaItemPrivateForRemote(it, privateWorkspaceIds);
+  const visibleObjectives = new Set(agenda.items.filter((i) => !i.parentId && !isHidden(i)).map((i) => i.id));
+  const items: AgendaItem[] = [];
+  let openObjectiveCount = 0;
+  let openSubtaskCount = 0;
+  for (const it of agenda.items) {
+    if (isHidden(it) || (it.parentId ? !visibleObjectives.has(it.parentId) : !visibleObjectives.has(it.id))) continue;
+    const links = it.links.flatMap((l) => {
+      if (l.kind === "file") return [];
+      if (l.kind !== "url" && !(l.kind === "linear" && /^https?:/i.test(l.target))) return [l];
+      const safe = sanitizeExternalUrl(l.target);
+      return safe ? [{ ...l, target: safe }] : [];
+    });
+    items.push({ ...it, links });
+    if (!it.dismissedAt && (it.status === "open" || it.status === "in_progress" || it.status === "waiting")) {
+      if (it.parentId) openSubtaskCount++;
+      else openObjectiveCount++;
+    }
+  }
+  return {
+    version: 2,
+    openObjectiveCount,
+    openSubtaskCount,
+    items,
+    ...(agenda.truncated ? { truncated: true } : {}),
+  };
+}
+
 export function stripLocalRecordsForRemoteSummarize(
   space: Space,
   decisions: ReadonlyArray<DecisionCard>
@@ -525,6 +575,9 @@ export function redactSnapshotForRemote(
             allowLocalSpaces
           ),
         }
+      : {}),
+    ...(snap.agenda !== undefined
+      ? { agenda: redactAgendaForRemote(snap.agenda, privateWorkspaceIds, allowLocalSpaces) }
       : {}),
     ...(snap.security !== undefined
       ? {

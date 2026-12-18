@@ -195,6 +195,7 @@ describe("ReviewQueue adapter: auto-discovery, persistence, overrides, and mtime
       const svc = createReviewQueueService({
         stateDir,
         scratchDir,
+        autoScanScratchArtifacts: true,
         weeklyReportsDir: weeklyDir,
         homeDir: tmp,
         artifactScanCacheMs: 0,
@@ -238,6 +239,7 @@ describe("ReviewQueue adapter: auto-discovery, persistence, overrides, and mtime
       const svcReloaded = createReviewQueueService({
         stateDir,
         scratchDir,
+        autoScanScratchArtifacts: true,
         weeklyReportsDir: weeklyDir,
         homeDir: tmp,
         artifactScanCacheMs: 0,
@@ -268,6 +270,7 @@ describe("ReviewQueue adapter: auto-discovery, persistence, overrides, and mtime
       const svcCorrupt = createReviewQueueService({
         stateDir,
         scratchDir,
+        autoScanScratchArtifacts: true,
         weeklyReportsDir: weeklyDir,
         homeDir: tmp,
         artifactScanCacheMs: 0,
@@ -294,6 +297,7 @@ describe("ReviewQueue HTTP routes and remotePrivacy redaction", () => {
     const rq = createReviewQueueService({
       stateDir,
       scratchDir,
+      autoScanScratchArtifacts: true,
       weeklyReportsDir: path.join(tmp, "none"),
       homeDir: tmp,
       artifactScanCacheMs: 0,

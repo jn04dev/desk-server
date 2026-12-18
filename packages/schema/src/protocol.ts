@@ -1,4 +1,5 @@
 import { Schema } from "effect";
+import { AgendaSummary } from "./agenda.js";
 import {
   ArtifactKind,
   ArtifactPreview,
@@ -713,6 +714,7 @@ export const SnapshotDeltaFields = {
   voice: Schema.optional(VoiceEngineStatus),
   telemetry: Schema.optional(FleetTelemetry),
   reviewQueue: Schema.optional(Schema.NullOr(ReviewQueueSummary)),
+  agenda: Schema.optional(Schema.NullOr(AgendaSummary)),
   security: Schema.optional(SnapshotSecurityState),
 };
 

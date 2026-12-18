@@ -146,6 +146,8 @@ export interface EventStoreApi extends DeviceLookup {
     updatedAt: string
   ) => QueuedPromptItem | null;
   readonly deleteQueuedPrompt: (spaceKey: string, id: string) => boolean;
+  /** Shared `desk-v2.db` handle so Agenda v2 (`agendaStore.ts`) lives in the same WAL file. */
+  readonly db?: DatabaseSync;
   readonly close: () => void;
 }
 
@@ -808,6 +810,8 @@ export function createSqliteEventStore(dbPath: string): EventStoreApi {
       }
       return false;
     },
+
+    db,
 
     close() {
       db.close();
