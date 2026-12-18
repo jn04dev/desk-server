@@ -85,6 +85,8 @@ export interface HerdrRuntimeState {
       options: ReadonlyArray<PromptOption>;
       allowOther: boolean;
       hasVisiblePrompt: boolean;
+      /** `classifyVisibleDialog` verdict, used to promote panes Herdr reports idle (JND-122). */
+      dialogKind: "approval" | "input" | null;
       hintIsPrivate: boolean;
     }
   >;

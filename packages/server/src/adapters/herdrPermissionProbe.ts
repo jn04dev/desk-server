@@ -1,5 +1,6 @@
 import type { Pane, PermissionPrompt, PromptOption } from "@desk-v2/schema";
-import { sanitizeForDisplay, type PrivacyPathPolicy } from "../privacy.js";
+import { sanitizeForDisplay, stripAnsi, type PrivacyPathPolicy } from "../privacy.js";
+import { AGY_APPROVAL_QUESTION_LINE_RE, titleSignalsNeedsAttention } from "./agyApprovalDialogs.js";
 import type { HerdrRuntimeState } from "./herdrTerminal.js";
 import {
   clearPendingHookHintFile,
@@ -17,14 +18,30 @@ import {
   type PendingHookApprovalHint,
 } from "./hookApprovals.js";
 import {
+  classifyVisibleDialog,
   detectPermissionPromptStyle,
   extractVisiblePermissionSnippet,
   hashPermissionPromptFingerprint,
   makePermissionPromptId,
   normalizePermissionPromptFingerprint,
   readVisiblePaneScreen,
+  stripBoxBorder,
 } from "./permissionKeys.js";
 import { extractStructuredPromptOptions } from "./permissionOptions.js";
+
+type DialogKind = "approval" | "input" | null;
+
+/**
+ * Fail-closed privacy for agy approval dialogs (JND-122): the diff or tool context above an
+ * agy approval question (for example a file edit of `~/.ssh/config`) never reaches the snippet,
+ * but if anything on the visible screen names a sealed path the card stays local so remote
+ * views redact it. The whole screen is scanned: a long diff can push its file header far up.
+ */
+function agyDialogContextHasSealedPath(visibleText: string): boolean {
+  const lines = stripAnsi(visibleText).split(/\r?\n/);
+  const hasAgyQuestion = lines.some((l) => AGY_APPROVAL_QUESTION_LINE_RE.test(stripBoxBorder(l).trim()));
+  return hasAgyQuestion && containsSealedPathText(lines.join("\n"));
+}
 
 export interface HerdrPermissionProberApi {
   readonly readPendingHints: (
@@ -43,6 +60,8 @@ export interface HerdrPermissionProberApi {
     readonly permissions: ReadonlyArray<PermissionPrompt>;
     readonly blockedCount: number;
     readonly activePermissionPaneIds: ReadonlyArray<string>;
+    /** Panes whose visible screen was probed this pass (their prompt cache is kept). */
+    readonly probedPaneIds: ReadonlyArray<string>;
     readonly seenHookHintPaneIds: ReadonlyArray<string>;
     readonly needsQuickHookRetry: boolean;
   }>;
@@ -101,6 +120,7 @@ export function createHerdrPermissionProber(opts: {
     readonly options: ReadonlyArray<PromptOption>;
     readonly allowOther: boolean;
     readonly hasVisiblePrompt: boolean;
+    readonly dialogKind: DialogKind;
     readonly screenOk: boolean;
     readonly matchedHint: PendingHookApprovalHint | null;
     readonly hintIsPrivate: boolean;
@@ -118,6 +138,7 @@ export function createHerdrPermissionProber(opts: {
         options: cached.options,
         allowOther: cached.allowOther,
         hasVisiblePrompt: cached.hasVisiblePrompt,
+        dialogKind: cached.dialogKind,
         screenOk: true,
         matchedHint: null,
         hintIsPrivate: cached.hintIsPrivate,
@@ -133,6 +154,7 @@ export function createHerdrPermissionProber(opts: {
             options: cached.options,
             allowOther: cached.allowOther,
             hasVisiblePrompt: cached.hasVisiblePrompt,
+            dialogKind: cached.dialogKind,
             screenOk: false,
             matchedHint: null,
             hintIsPrivate: cached.hintIsPrivate,
@@ -143,6 +165,7 @@ export function createHerdrPermissionProber(opts: {
             options: [],
             allowOther: true,
             hasVisiblePrompt: false,
+            dialogKind: null,
             screenOk: false,
             matchedHint: null,
             hintIsPrivate: anyHintPrivate,
@@ -151,6 +174,7 @@ export function createHerdrPermissionProber(opts: {
 
     const stdout = screenRes.text;
     const detected = detectPermissionPromptStyle(stdout, pane.agent);
+    const dialogKind = classifyVisibleDialog(stdout, pane.agent);
     const parsed = extractStructuredPromptOptions(stdout, pane.agent);
     const isHookDialog = detected.hasVisiblePrompt && isActiveHookDialogVisible(stdout);
     const visibleTag = isHookDialog ? extractVisibleConfirmTag(stdout) : null;
@@ -166,7 +190,8 @@ export function createHerdrPermissionProber(opts: {
     const hintIsPrivate = Boolean(
       (matchedHint && isHookHintPrivate(matchedHint, privacyPolicy, homeDir)) ||
         ((isHookDialog || visibleTag) && !matchedHint) ||
-        containsSealedPathText(snippet)
+        containsSealedPathText(snippet) ||
+        agyDialogContextHasSealedPath(stdout)
     );
     const promptFingerprint = hashPermissionPromptFingerprint(
       normalizePermissionPromptFingerprint(stdout),
@@ -185,6 +210,7 @@ export function createHerdrPermissionProber(opts: {
         options: parsed.options,
         allowOther: parsed.allowOther,
         hasVisiblePrompt: detected.hasVisiblePrompt,
+        dialogKind,
         hintIsPrivate,
       });
     }
@@ -194,6 +220,7 @@ export function createHerdrPermissionProber(opts: {
       options: parsed.options,
       allowOther: parsed.allowOther,
       hasVisiblePrompt: detected.hasVisiblePrompt,
+      dialogKind,
       screenOk: true,
       matchedHint,
       hintIsPrivate,
@@ -227,6 +254,7 @@ export function createHerdrPermissionProber(opts: {
       const effectiveActivePanes: Pane[] = [];
       const permissions: PermissionPrompt[] = [];
       const activePermissionPaneIds: string[] = [];
+      const probedPaneIds: string[] = [];
       const seenHookHintPaneIds: string[] = [];
       let blockedCount = 0;
       let needsQuickHookRetry = false;
@@ -240,10 +268,15 @@ export function createHerdrPermissionProber(opts: {
         const isAgentPane = p.agent === "claude" || p.agent === "agy" || p.agent === "codex";
         const paneHookHints = isAgentPane ? allPaneHints : [];
         const isHerdrBlocked = p.status === "blocked" || p.status === "waiting";
-        if (!isHerdrBlocked && paneHookHints.length === 0) {
+        // JND-122: Herdr 0.9.5 reports agy 1.6.0 approval dialogs as `idle` while agy's title
+        // says `⚑ N needs you`; probe those panes too, but promote only on a real visible dialog.
+        const titleNeedsYou =
+          isAgentPane && !isHerdrBlocked && p.status !== "stopped" && titleSignalsNeedsAttention(p.title);
+        if (!isHerdrBlocked && paneHookHints.length === 0 && !titleNeedsYou) {
           effectiveActivePanes.push(p);
           continue;
         }
+        probedPaneIds.push(p.paneId);
 
         const fallbackText =
           p.title || `${p.agent.toUpperCase()} pane ${p.paneId} is ${p.status} for review`;
@@ -262,6 +295,7 @@ export function createHerdrPermissionProber(opts: {
             options: [] as ReadonlyArray<PromptOption>,
             allowOther: true,
             hasVisiblePrompt: false,
+            dialogKind: null as DialogKind,
             screenOk: false,
             matchedHint: null as PendingHookApprovalHint | null,
             hintIsPrivate: paneHookHints.some((h) =>
@@ -292,17 +326,23 @@ export function createHerdrPermissionProber(opts: {
         if (matchedHint) {
           recordBoundedTimestamp(lastMatchedAt, matchedHint.filePath, nowMs);
         }
-        const shouldSurface = isHerdrBlocked || Boolean(matchedHint);
+        // Fail closed on stale titles: only a visible approval/input dialog promotes the pane
+        // (a same-key cached verdict stands in for one failed read so sendPrompt stays refused).
+        const titleDialog = titleNeedsYou ? promptInfo.dialogKind : null;
+        const shouldSurface = isHerdrBlocked || Boolean(matchedHint) || titleDialog !== null;
         if (!shouldSurface) {
           effectiveActivePanes.push(p);
           continue;
         }
 
+        const effectiveStatus: Pane["status"] = isHerdrBlocked
+          ? p.status
+          : matchedHint || titleDialog === "approval"
+          ? "blocked"
+          : "waiting";
         blockedCount++;
         activePermissionPaneIds.push(p.paneId);
-        effectiveActivePanes.push(
-          !isHerdrBlocked && matchedHint ? { ...p, status: "blocked" } : p
-        );
+        effectiveActivePanes.push(effectiveStatus === p.status ? p : { ...p, status: effectiveStatus });
         const promptFingerprint = promptInfo.promptFingerprint || undefined;
         permissions.push({
           id: makePermissionPromptId(p.paneId, promptFingerprint),
@@ -311,7 +351,7 @@ export function createHerdrPermissionProber(opts: {
           paneId: p.paneId,
           agent: p.agent,
           promptText: promptInfo.snippet,
-          kind: p.status === "blocked" || Boolean(matchedHint) ? "approval" : "input",
+          kind: effectiveStatus === "blocked" || Boolean(matchedHint) ? "approval" : "input",
           detectedAt: matchedHint ? matchedHint.createdAt : p.updatedAt,
           local: isSpaceLocal || p.local || promptInfo.hintIsPrivate,
           options: promptInfo.options,
@@ -325,6 +365,7 @@ export function createHerdrPermissionProber(opts: {
         permissions,
         blockedCount,
         activePermissionPaneIds,
+        probedPaneIds,
         seenHookHintPaneIds,
         needsQuickHookRetry,
       };

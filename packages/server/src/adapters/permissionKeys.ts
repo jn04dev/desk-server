@@ -4,10 +4,10 @@ import { promisify } from "node:util";
 import {
   TERMINAL_ALLOWED_KEYS,
   type AgentKind,
-  type PaneStatus,
   type TerminalAllowedKey,
 } from "@desk-v2/schema";
 import { hasRemoteShellEscape, refuseControlChars, sanitizeForDisplay, stripAnsi } from "../privacy.js";
+import { AGY_APPROVAL_QUESTION_SOURCE, ESC_DISABLED_FILE_REVIEW_RE } from "./agyApprovalDialogs.js";
 
 const execFileAsync = promisify(execFile);
 const PROMPT_HMAC_SECRET = crypto.randomBytes(32);
@@ -56,8 +56,10 @@ const MAX_PERMISSION_TEXT_CHARS = 1000;
 const MAX_PERMISSION_KEYS = 16;
 
 const DECORATION_ONLY_LINE_RE = /^[\s─━═\-_|│┃║┌┐└┘├┤┬┴┼╭╮╰╯·•]+$/;
-const PROMPT_HEADER_RE =
-  /requesting permission for:|would\s+you\s+like\s+to\s+run|do you want to proceed|run this command\?|allow command\?|allow access|do you trust|trust this folder|trust this workspace|mcp server\s+["“].+["”]\s+requests|waiting for user confirmation|\[[yY]\/[nN](?:\/[aA])?\]|\([yY]\/[nN]\)/i;
+const PROMPT_HEADER_RE = new RegExp(
+  `${/requesting permission for:|would\s+you\s+like\s+to\s+run|do you want to proceed|run this command\?|allow command\?|allow access|do you trust|trust this folder|trust this workspace|mcp server\s+["“].+["”]\s+requests|waiting for user confirmation|\[[yY]\/[nN](?:\/[aA])?\]|\([yY]\/[nN]\)/.source}|${AGY_APPROVAL_QUESTION_SOURCE}`,
+  "i"
+);
 const SNIPPET_OUTER_HEADER_RE =
   /^\s*(?:bash\s+command\b|hook\s+pretooluse\b|(?:edit|write|create|update|delete)\s+file\b)/i;
 const NUMBERED_OPTION_RE = /^\s*(?:([❯›>*•▸▶])\s*)?([1-9])[.)]\s+(.+)$/;
@@ -169,72 +171,6 @@ export type PermissionInputPlan =
       readonly error: string;
       readonly reason?: string;
     };
-
-/**
- * Parses `herdr agent list` JSON output across current (`{ result: { agents: [...] } }`)
- * and fallback array shapes.
- */
-export function parseAgentListEntries(stdout: string): ReadonlyArray<Record<string, unknown>> {
-  const raw = JSON.parse(stdout) as {
-    result?: { agents?: unknown } | unknown[];
-    agents?: unknown;
-  } | unknown[];
-  const list = Array.isArray(raw)
-    ? raw
-    : Array.isArray(raw?.result)
-    ? raw.result
-    : Array.isArray((raw?.result as { agents?: unknown } | undefined)?.agents)
-    ? ((raw.result as { agents: unknown[] }).agents)
-    : Array.isArray(raw?.agents)
-    ? raw.agents
-    : [];
-  return list.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"));
-}
-
-function normalizeAgentStatusString(raw: unknown): PaneStatus | null {
-  if (typeof raw !== "string" || !raw.trim()) return null;
-  const v = raw.trim().toLowerCase();
-  if (v === "working" || v === "running" || v === "busy" || v === "thinking") return "working";
-  if (v === "waiting" || v === "needs_input" || v === "approval" || v === "permission") return "waiting";
-  if (v === "blocked" || v === "error" || v === "failed") return "blocked";
-  if (v === "idle" || v === "ready" || v === "done") return "idle";
-  if (v === "stopped" || v === "exited") return "stopped";
-  return "unknown";
-}
-
-/**
- * Parses `herdr agent get <paneId>` JSON output across `{ result: { agent: {...} } }`
- * and fallback shapes, returning both the normalized `PaneStatus` and live `state_change_seq`.
- */
-export function parseAgentGetInfo(stdout: string): {
-  readonly status: PaneStatus | null;
-  readonly stateSeq: string | null;
-} {
-  try {
-    const raw = JSON.parse(stdout) as Record<string, unknown> | null;
-    if (!raw || typeof raw !== "object") return { status: null, stateSeq: null };
-    const result = raw.result && typeof raw.result === "object" ? (raw.result as Record<string, unknown>) : null;
-    const agentObj =
-      result?.agent && typeof result.agent === "object"
-        ? (result.agent as Record<string, unknown>)
-        : raw.agent && typeof raw.agent === "object"
-        ? (raw.agent as Record<string, unknown>)
-        : result ?? raw;
-    const status = normalizeAgentStatusString(agentObj.agent_status ?? agentObj.status ?? agentObj.state);
-    const rawSeq = agentObj.state_change_seq ?? agentObj.stateChangeSeq;
-    const stateSeq =
-      rawSeq !== undefined && rawSeq !== null && String(rawSeq).trim() !== ""
-        ? String(rawSeq).trim()
-        : null;
-    return { status, stateSeq };
-  } catch {
-    return { status: null, stateSeq: null };
-  }
-}
-
-export function parseAgentGetStatus(stdout: string): PaneStatus | null {
-  return parseAgentGetInfo(stdout).status;
-}
 
 /**
  * Builds an exact Herdr key sequence for selecting a numbered menu option:
@@ -424,16 +360,43 @@ export function extractVisiblePermissionSnippet(
   return joined.length <= maxChars ? joined : `${joined.slice(0, maxChars - 3).trimEnd()}...`;
 }
 
+/** Last `count` meaningful visible lines (ANSI, box borders and decoration-only lines removed). */
+function visibleTailLines(visibleText: string, count = 18): string[] {
+  return stripAnsi(visibleText)
+    .split(/\r?\n/)
+    .map((l) => stripBoxBorder(l).trimEnd())
+    .filter((l) => l.trim().length > 0 && !DECORATION_ONLY_LINE_RE.test(l.trim()))
+    .slice(-count);
+}
+
+/**
+ * Stricter than `hasVisiblePrompt`, for panes Herdr does NOT report blocked (JND-122). A menu
+ * counts only when it is live (a highlighted option or a menu footer hint), then as "approval"
+ * with a recognized approval header or "input" with a footer hint; a [y/N] prompt counts only on
+ * the last line. A normal `>` prompt line, numbered prose or old command output stays `null`.
+ */
+export function classifyVisibleDialog(
+  visibleText: string,
+  agent?: AgentKind
+): "approval" | "input" | null {
+  const detected = detectPermissionPromptStyle(visibleText, agent);
+  if (!detected.hasVisiblePrompt) return null;
+  const tail = visibleTailLines(visibleText);
+  const tailJoined = tail.join("\n");
+  const hasFooter = FOOTER_HINT_RE.test(tailJoined);
+  const menu = detected.numberedOptions.length >= 2 ? detected.numberedOptions : detected.cursorOptions;
+  if (menu.length >= 2 && (hasFooter || menu.some((o) => o.highlighted))) {
+    if (PROMPT_HEADER_RE.test(tailJoined)) return "approval";
+    return hasFooter ? "input" : null;
+  }
+  return YN_PROMPT_RE.test(tail[tail.length - 1] ?? "") ? "approval" : null;
+}
+
 export function detectPermissionPromptStyle(
   visibleText: string,
   agent?: AgentKind
 ): DetectedPromptStyle {
-  const clean = stripAnsi(visibleText);
-  const lines = clean
-    .split(/\r?\n/)
-    .map((l) => stripBoxBorder(l).trimEnd())
-    .filter((l) => l.trim().length > 0 && !DECORATION_ONLY_LINE_RE.test(l.trim()));
-  const tail = lines.slice(-18);
+  const tail = visibleTailLines(visibleText);
 
   const numberedOptions: ParsedMenuOption[] = [];
   for (let i = 0; i < tail.length; i++) {
@@ -550,6 +513,30 @@ export function detectPermissionPromptStyle(
     numberedOptions: [],
     cursorOptions: [],
   };
+}
+
+/**
+ * agy 1.6.0 disables Esc on file-edit and file-creation reviews, so deny must select the
+ * numbered reject option by its label. Returns `null` on every other prompt (Esc stays), and
+ * fails closed when such a review shows no recognizable reject option.
+ */
+export function resolveEscDisabledRejectKeys(
+  visibleText: string,
+  detected: DetectedPromptStyle
+): PermissionInputPlan | null {
+  if (detected.numberedOptions.length < 2) return null;
+  // The active dialog's question: first line above the options at or left of their indent.
+  const tail = visibleTailLines(visibleText);
+  const first = detected.numberedOptions[0]!;
+  const indentOf = (l: string) => l.length - l.trimStart().length;
+  const optIndent = Math.min(...detected.numberedOptions.map((o) => indentOf(tail[o.lineIndex] ?? "")));
+  const question = tail.slice(0, first.lineIndex).reverse().find((l) => indentOf(l) <= optIndent) ?? "";
+  if (!ESC_DISABLED_FILE_REVIEW_RE.test(question)) return null;
+  const reject = detected.numberedOptions.find((o) => DENY_OPTION_RE.test(o.label));
+  if (!reject?.num) {
+    return { ok: false, error: "Could not identify the reject option on this file review. Answer in the Terminal view." };
+  }
+  return { ok: true, mode: "tui_deny", text: "", keys: buildNumberedOptionKeys(detected.numberedOptions, reject) };
 }
 
 /**
@@ -729,6 +716,8 @@ export function resolvePermissionInput(input: {
         return { ok: true, mode: "tui_deny", text: "", keys: [...nav, "enter"] };
       }
     }
+    const fileReviewReject = resolveEscDisabledRejectKeys(input.visibleText ?? "", detected);
+    if (fileReviewReject) return fileReviewReject;
     return { ok: true, mode: "tui_deny", text: "", keys: ["esc"] };
   }
 

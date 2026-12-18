@@ -53,7 +53,7 @@ import { createHerdrPermissionProber } from "./herdrPermissionProbe.js";
 import { makeHerdrSpaceLifecycle, type SpaceLifecycleResult } from "./herdrSpaceLifecycle.js";
 import { resolveStablePaneUpdatedAt, resolveStableSpaceUpdatedAt } from "./herdrStability.js";
 import { makeHerdrTerminalActions, type HerdrRuntimeState } from "./herdrTerminal.js";
-import { parseAgentListEntries } from "./permissionKeys.js";
+import { parseAgentListEntries } from "./herdrAgentInfo.js";
 import type { PermissionAuthCheckResult } from "./permissionResponder.js";
 import {
   createPaneMetadataResolver,
@@ -400,6 +400,7 @@ export function makeHerdrAdapter(opts: {
         const paneStateSeqs = new Map<string, string>();
         const nextLivePanes = new Set<string>();
         const activePermissionPaneIds = new Set<string>();
+        const probedPromptPaneIds = new Set<string>();
         const permissions: PermissionPrompt[] = [];
 
         interface RawPreparedPane {
@@ -619,6 +620,7 @@ export function makeHerdrAdapter(opts: {
               permissions: [] as ReadonlyArray<PermissionPrompt>,
               blockedCount: 0,
               activePermissionPaneIds: [] as ReadonlyArray<string>,
+              probedPaneIds: [] as ReadonlyArray<string>,
               seenHookHintPaneIds: activePanes.map((p) => p.paneId),
               needsQuickHookRetry: false,
             }),
@@ -627,6 +629,7 @@ export function makeHerdrAdapter(opts: {
           const effectiveActivePanes = probeRes.effectiveActivePanes;
           const blockedCount = probeRes.blockedCount;
           for (const pid of probeRes.activePermissionPaneIds) activePermissionPaneIds.add(pid);
+          for (const pid of probeRes.probedPaneIds) probedPromptPaneIds.add(pid);
           for (const pid of probeRes.seenHookHintPaneIds) seenHookHintPaneIds.add(pid);
           for (const perm of probeRes.permissions) permissions.push(perm);
           if (probeRes.needsQuickHookRetry) needsQuickHookRetry = true;
@@ -723,7 +726,8 @@ export function makeHerdrAdapter(opts: {
         }
 
         for (const cachedPaneId of Array.from(runtimeState.visiblePromptCache.keys())) {
-          if (!activePermissionPaneIds.has(cachedPaneId)) {
+          // Keep probed panes' entries (e.g. a stale agy needs-you title) so idle polling stays cheap.
+          if (!activePermissionPaneIds.has(cachedPaneId) && !probedPromptPaneIds.has(cachedPaneId)) {
             runtimeState.visiblePromptCache.delete(cachedPaneId);
           }
         }

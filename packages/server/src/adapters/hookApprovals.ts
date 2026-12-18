@@ -9,6 +9,7 @@ import {
   type PrivacyPathPolicy,
 } from "../privacy.js";
 import { stripBoxBorder } from "./permissionKeys.js";
+import { AGY_APPROVAL_QUESTION_LINE_RE } from "./agyApprovalDialogs.js";
 
 export const PENDING_HOOK_APPROVALS_SUBDIR = "pending-hook-approvals";
 export const HOOK_HINT_MAX_BYTES = 8192;
@@ -402,7 +403,7 @@ export function extractActiveDialogBlock(visibleText: string): {
     const stripped = stripBoxBorder(tail[i]!).trimEnd();
     const trimmed = stripped.trim();
     if (!trimmed) continue;
-    if (DIALOG_QUESTION_LINE_RE.test(trimmed)) {
+    if (DIALOG_QUESTION_LINE_RE.test(trimmed) || AGY_APPROVAL_QUESTION_LINE_RE.test(trimmed)) {
       questionIndent = stripped.length - stripped.trimStart().length;
     }
     break;
@@ -433,7 +434,11 @@ export function extractActiveDialogBlock(visibleText: string): {
     }
     startIdx = i;
     const indent = stripped.length - stripped.trimStart().length;
-    if (indent <= questionIndent && OUTER_TOOL_HEADER_RE.test(trimmed)) {
+    // Indent-gated so a header-like line inside indented command/diff text never cuts context.
+    if (
+      indent <= questionIndent &&
+      (OUTER_TOOL_HEADER_RE.test(trimmed) || AGY_APPROVAL_QUESTION_LINE_RE.test(trimmed))
+    ) {
       break;
     }
   }
