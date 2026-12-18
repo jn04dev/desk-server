@@ -13,6 +13,7 @@ import type {
   ReviewQueueItem,
   Space,
 } from "@desk-v2/schema";
+import { isPrivatePath } from "../privacy.js";
 import { isDenylistedPreviewPath } from "./filePreview.js";
 import {
   buildAgendaSummary,
@@ -104,6 +105,15 @@ export interface AgendaServiceApi {
   readonly revision: () => number;
   readonly getSummary: (ctx: AgendaLiveContext, opts?: AgendaViewOptions) => AgendaSummary;
   readonly getItem: (ref: string, ctx: AgendaLiveContext) => AgendaItem | null;
+  /** Resolve the existing item an upsert would modify (same precedence and errors as `upsert`). */
+  readonly findUpsertTarget: (
+    req: Pick<AgendaUpsertRequest, "id" | "sourceRef">,
+    ctx: AgendaLiveContext
+  ) =>
+    | { readonly ok: true; readonly item: AgendaItem | null }
+    | { readonly ok: false; readonly status: 400 | 403 | 404 | 409; readonly error: string };
+  /** Private workspace ids including sealed Spaces that are briefly absent (fail closed). */
+  readonly privateWorkspaceIds: (ctx: AgendaLiveContext) => ReadonlySet<string>;
   /** The item plus its sub-tasks (what a dismiss or delete cascades to). */
   readonly getFamily: (ref: string, ctx: AgendaLiveContext) => AgendaItem[];
   readonly upsert: (req: AgendaUpsertRequest, ctx: AgendaLiveContext, caller: AgendaCaller) => AgendaMutationResult;
@@ -166,11 +176,21 @@ export function createAgendaService(opts: {
 } = {}): AgendaServiceApi {
   const store = opts.store ?? createAgendaStore(null);
   const clock = opts.clock ?? Date.now;
-  const policy: AgendaValidationPolicy = {
-    homeDir: opts.homeDir ?? os.homedir(),
-    privatePathPatterns: opts.privatePathPatterns,
+  const policy: AgendaValidationPolicy = { homeDir: opts.homeDir ?? os.homedir() };
+  // File links matching the user's privacy.privatePathPatterns make an item local, evaluated live on every
+  // projection (so `local: false` can never un-hide one). Classification (which may resolve symlinks) is
+  // cached per path for the process lifetime; patterns only change with a restart.
+  const patterns = opts.privatePathPatterns ?? [];
+  const filePrivateCache = new Map<string, boolean>();
+  const filePrivate = (target: string): boolean => {
+    const hit = filePrivateCache.get(target);
+    if (hit !== undefined) return hit;
+    const result = isPrivatePath(target, { privatePathPatterns: patterns });
+    if (filePrivateCache.size >= 20_000) filePrivateCache.clear();
+    filePrivateCache.set(target, result);
+    return result;
   };
-  const trackPrivacy = createAgendaPrivacyTracker();
+  const trackPrivacy = createAgendaPrivacyTracker(patterns.length > 0 ? filePrivate : undefined);
   const now = () => new Date(clock()).toISOString();
   const viewOf = (ctx: AgendaLiveContext): AgendaPrivacyView =>
     trackPrivacy(ctx.spaces, privateWorkspaceIdsOf(ctx.spaces));
@@ -192,12 +212,8 @@ export function createAgendaService(opts: {
     if (req.rank !== undefined) ch.rank = req.rank;
     if (req.space !== undefined) ch.spaceId = resolveSpaceRef(req.space, ctx.spaces);
     if (req.curator !== undefined) ch.curator = cleanCurator(req.curator);
-    if (req.links !== undefined) {
-      const v = validateLinks(req.links, policy, ctx.spaces);
-      ch.links = v.links;
-      if (v.privatePath) ch.localFlag = true;
-    }
-    if (req.local !== undefined && ch.localFlag !== true) ch.localFlag = req.local;
+    if (req.links !== undefined) ch.links = validateLinks(req.links, policy, ctx.spaces);
+    if (req.local !== undefined) ch.localFlag = req.local;
     return ch;
   };
 
@@ -242,13 +258,11 @@ export function createAgendaService(opts: {
     if (rows.length < AGENDA_MAX_ROWS) return;
     const nowMs = clock();
     const finished = (r: AgendaRow) => r.dismissedAt !== null || r.status === "done";
+    // Never evict a recent tombstone or done sourceRef (agents could then resurrect it), on the row or a child.
+    const evictable = (r: AgendaRow) =>
+      finished(r) && (r.sourceRef === null || nowMs - (Date.parse(r.updatedAt) || 0) > STALE_PRUNE_MS);
     const candidates = rows
-      .filter(
-        (r) =>
-          finished(r) &&
-          store.childrenOf(r.id).every(finished) &&
-          (r.sourceRef === null || nowMs - (Date.parse(r.updatedAt) || 0) > STALE_PRUNE_MS)
-      )
+      .filter((r) => r.parentId === null && evictable(r) && store.childrenOf(r.id).every(evictable))
       .sort((a, b) => (a.updatedAt < b.updatedAt ? -1 : 1));
     const victim = candidates[0];
     if (!victim) {
@@ -372,16 +386,23 @@ export function createAgendaService(opts: {
     return ok(store.get(row.id), ctx, { changed: true });
   };
 
+  /** The row an upsert targets: `id` (must exist) wins over `sourceRef`. Shared with the HTTP privacy gate. */
+  const findUpsertRow = (req: Pick<AgendaUpsertRequest, "id" | "sourceRef">): AgendaRow | null => {
+    if (req.id !== undefined) {
+      const id = req.id.trim();
+      if (!id) throw new AgendaInputError(400, "id must not be blank.");
+      const row = store.get(id);
+      if (!row) throw new AgendaInputError(404, "Agenda item not found.");
+      return row;
+    }
+    const sourceRef = cleanSourceRef(req.sourceRef);
+    return sourceRef ? store.getBySourceRef(sourceRef) : null;
+  };
+
   const upsert: AgendaServiceApi["upsert"] = (req, ctx, caller) => {
     try {
       const sourceRef = cleanSourceRef(req.sourceRef);
-      let existing: AgendaRow | null = null;
-      if (typeof req.id === "string" && req.id.trim()) {
-        existing = store.get(req.id.trim());
-        if (!existing) return { ok: false, status: 404, error: "Agenda item not found." };
-      } else if (sourceRef) {
-        existing = store.getBySourceRef(sourceRef);
-      }
+      const existing = findUpsertRow(req);
       if (existing && existing.dismissedAt !== null && caller.actor === "agent") {
         return ok(existing, ctx, { skippedTombstoned: true });
       }
@@ -537,6 +558,16 @@ export function createAgendaService(opts: {
       const row = resolveRow(ref);
       return row ? toAgendaItem(row, viewOf(ctx), false) : null;
     },
+    findUpsertTarget: (req, ctx) => {
+      try {
+        const row = findUpsertRow(req);
+        return { ok: true, item: row ? toAgendaItem(row, viewOf(ctx), false) : null };
+      } catch (err) {
+        if (err instanceof AgendaInputError) return { ok: false, status: err.status, error: err.message };
+        throw err;
+      }
+    },
+    privateWorkspaceIds: (ctx) => viewOf(ctx).privateIds,
     getFamily: (ref, ctx) => {
       const row = resolveRow(ref);
       if (!row) return [];

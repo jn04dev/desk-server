@@ -25,7 +25,7 @@ Agenda v2 replaces the mechanical Today's Agenda (every `~/scratch/*/index.html`
 | `sourceRef` | stable external key (`linear:JND-21`, `vault:creator-strategy`, `meeting:2026-12-18-adyen`), unique, used for idempotent upserts |
 | `userEditedAt` | stamped by every human edit |
 | `dismissedAt` | tombstone set by a human dismissal |
-| `local` | true when explicitly flagged, tied to or linking a sealed Space, or a file link matches `privacy.privatePathPatterns` |
+| `local` | true when explicitly flagged, tied to or linking a sealed Space, or a file link matches `privacy.privatePathPatterns` (computed live) |
 
 `DeskSnapshot.agenda` (optional) is `{ version: 2, openObjectiveCount, openSubtaskCount, items, truncated? }`: active objectives in order, each followed by its sub-tasks (done sub-tasks included), capped at 96 KB. It travels in full snapshots and `snapshot_delta` messages.
 
@@ -72,7 +72,8 @@ The whole payload is validated first (at most 300 items, unique `sourceRef`s, pa
 - `file` links pass `normalizePreviewInputPath` and `isDenylistedPreviewPath`: sealed paths (`.ssh`, `Health`, `Tax`, `.env*`, private keys, ...) and `..` traversal are refused with 403. Files matching user `privacy.privatePathPatterns` are accepted but make the item `local`.
 - `url` links, and `linear` links that are not a bare issue key (`JND-125`), must be `http://` or `https://` after `sanitizeExternalUrl`; `javascript:`, `file:`, `data:` and the rest are refused.
 - `local` is computed live from Spaces. A sealed Space that briefly disappears from Herdr keeps its items local until it is seen non-sealed again.
-- A **locked remote caller** (`redactAgendaForRemote`): never sees `local` items, items tied to or linking a private Space, or sub-tasks of hidden objectives; gets file links stripped; cannot read (404) or mutate (403 `locked`) hidden items; cannot add file links, target a private Space, parent under a hidden objective, or dismiss/delete an objective whose cascade would reach a hidden sub-task; and cannot call `reconcile`. Remote callers are always treated as humans.
+- `local` is also recomputed live for file links matching `privacy.privatePathPatterns`, so `local: false` can never un-hide such an item.
+- A **locked remote caller** (`redactAgendaForRemote`, `redactAgendaItemLinksForRemote`): never sees `local` items, items tied to or linking a private Space, or sub-tasks of hidden objectives; gets file links stripped from every response (lists, single items, mutation results); cannot read (404) or mutate (403 `locked`) hidden items, with the upsert target resolved exactly as the write resolves it; cannot add file links, set `local`, target a private Space (including a sealed Space that is briefly absent), parent under a hidden objective, or dismiss, restore or delete an objective whose cascade would reach a hidden sub-task (in the 1.5.x bridge such an objective counts as local); and cannot call `reconcile`. Remote callers are always treated as humans.
 
 ## Desk 1.5.0 / 1.5.1 compatibility
 

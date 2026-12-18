@@ -222,8 +222,8 @@ export function createAgendaStore(db: DatabaseSync | null): AgendaStoreApi {
 
   const put = (row: AgendaRow) => {
     const prev = cache.get(row.id);
-    if (prev?.sourceRef && prev.sourceRef !== row.sourceRef) bySourceRef.delete(prev.sourceRef);
     upsertStmt?.run(...rowParams(row));
+    if (prev?.sourceRef && prev.sourceRef !== row.sourceRef) bySourceRef.delete(prev.sourceRef);
     indexRow(row);
     if (!inTransaction) revision++;
   };
@@ -242,8 +242,8 @@ export function createAgendaStore(db: DatabaseSync | null): AgendaStoreApi {
   const transaction = <T>(fn: () => T): T => {
     if (inTransaction) return fn();
     const snapshot = new Map(cache);
+    db?.exec("BEGIN IMMEDIATE"); // throws before any state changes if the database is busy
     inTransaction = true;
-    db?.exec("BEGIN IMMEDIATE");
     try {
       const out = fn();
       db?.exec("COMMIT");

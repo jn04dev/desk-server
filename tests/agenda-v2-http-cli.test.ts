@@ -423,6 +423,56 @@ describe("Agenda v2 HTTP API (remote port privacy)", () => {
     const lockedItem = await json(await fetch(`${p.remoteUrl}/api/agenda`, { headers: p.remoteHeaders }));
     expect(lockedItem.items.find((i: any) => i.id === withFile.id).links).toEqual([]);
 
+    // Neon R1 CRITICAL: the gate resolves the upsert target exactly like the service (blank id refused,
+    // sourceRef of a private item refused), and a restore cannot cascade into hidden sub-tasks.
+    const privRef = (await json(await post({ title: "Sealed by ref", sourceRef: "vault:sealed", local: true, actor: "agent" }))).item;
+    for (const body of [
+      { id: " ", sourceRef: "vault:sealed", title: "pwn", local: false },
+      { sourceRef: "vault:sealed", title: "pwn", local: false },
+      { sourceRef: " vault:sealed ", title: "pwn" },
+    ]) {
+      const res = await fetch(`${p.remoteUrl}/api/agenda/items`, { method: "POST", headers: p.remoteHeaders, body: JSON.stringify(body) });
+      expect([400, 403]).toContain(res.status);
+      expect(JSON.stringify(await json(res))).not.toContain("Sealed by ref");
+    }
+    expect(p.agenda.getItem(privRef.id, { spaces: [] })).toMatchObject({ title: "Sealed by ref", local: true });
+    const dismissedParent = (await json(await post({ title: "Dismissed parent", sourceRef: "vault:dp", actor: "agent" }))).item;
+    await post({ title: "Hidden child", parent: dismissedParent.id, local: true, actor: "agent" });
+    await fetch(`${p.localUrl}/api/agenda/items/${dismissedParent.id}`, { method: "DELETE", headers: { Origin: p.localUrl } });
+    const restoreViaUpsert = await fetch(`${p.remoteUrl}/api/agenda/items`, {
+      method: "POST",
+      headers: p.remoteHeaders,
+      body: JSON.stringify({ sourceRef: "vault:dp", title: "Dismissed parent" }),
+    });
+    expect(restoreViaUpsert.status).toBe(403);
+    // Locked callers cannot flip items local either
+    const makeLocal = await fetch(`${p.remoteUrl}/api/agenda/items/${pub.id}`, {
+      method: "PATCH",
+      headers: p.remoteHeaders,
+      body: JSON.stringify({ local: true }),
+    });
+    expect(makeLocal.status).toBe(403);
+    // Single-item GET and mutation responses also strip file paths for locked callers
+    const fileGet = await json(await fetch(`${p.remoteUrl}/api/agenda/items/${withFile.id}`, { headers: p.remoteHeaders }));
+    expect(fileGet.item.links).toEqual([]);
+    const filePatch = await json(
+      await fetch(`${p.remoteUrl}/api/agenda/items/${withFile.id}`, { method: "PATCH", headers: p.remoteHeaders, body: "{}" })
+    );
+    expect(filePatch.item.links).toEqual([]);
+    // Security hook: the 1.5.x review-queue DELETE cannot cascade into a hidden sub-task either
+    const rqDelete = await fetch(`${p.remoteUrl}/api/review-queue/${parent.id}`, { method: "DELETE", headers: p.remoteHeaders });
+    expect(rqDelete.status).toBe(403);
+    // A sealed Space that briefly vanished from Herdr still counts as private for locked writes
+    const snapNow = p.remote.getSnapshot();
+    p.remote.pushExternalSnapshot({ ...snapNow, spaces: snapNow.spaces.filter((s) => s.workspaceId !== "w2B") });
+    const ghost = await fetch(`${p.remoteUrl}/api/agenda/items`, {
+      method: "POST",
+      headers: p.remoteHeaders,
+      body: JSON.stringify({ title: "to absent sealed space", space: "w2B" }),
+    });
+    expect(ghost.status).toBe(403);
+    p.remote.pushExternalSnapshot(snapNow);
+
     // Remote writes are always human edits, even if the body claims to be an agent
     const remoteCreate = await fetch(`${p.remoteUrl}/api/agenda/items`, {
       method: "POST",

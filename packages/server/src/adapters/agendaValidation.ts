@@ -13,7 +13,7 @@ import {
   type AgendaLinkInput,
   type Space,
 } from "@desk-v2/schema";
-import { isPrivatePath, refuseControlChars, sanitizeForDisplay } from "../privacy.js";
+import { refuseControlChars, sanitizeForDisplay } from "../privacy.js";
 import { isSpacePrivateForRemote } from "../remotePrivacy.js";
 import { isDenylistedPreviewPath, normalizePreviewInputPath } from "./filePreview.js";
 import { sanitizeExternalUrl } from "./linearRoadmapParser.js";
@@ -30,8 +30,6 @@ export class AgendaInputError extends Error {
 
 export interface AgendaValidationPolicy {
   readonly homeDir: string;
-  /** Extra user-configured `privacy.privatePathPatterns`: matching file links are accepted but mark the item local. */
-  readonly privatePathPatterns?: ReadonlyArray<string>;
 }
 
 const LINEAR_IDENTIFIER_RE = /^[A-Z][A-Z0-9]{0,9}-[0-9]{1,7}$/;
@@ -122,11 +120,6 @@ export function resolveSpaceRef(raw: string | null | undefined, spaces: Readonly
   return ref;
 }
 
-export interface ValidatedLinks {
-  readonly links: AgendaLink[];
-  /** True when a file link matched a user-configured private path pattern. */
-  readonly privatePath: boolean;
-}
 
 function linkId(raw: string | undefined, kind: string, target: string, used: Set<string>): string {
   let id =
@@ -141,19 +134,19 @@ function linkId(raw: string | undefined, kind: string, target: string, used: Set
 /**
  * Validate links: file paths via `normalizePreviewInputPath` + `isDenylistedPreviewPath` (sealed paths: 403),
  * url/linear via `sanitizeExternalUrl` (http/https only), Linear issue identifiers, and Space refs.
+ * (User `privacy.privatePathPatterns` matches are accepted and make the item local live, in the projection.)
  */
 export function validateLinks(
   raw: ReadonlyArray<AgendaLinkInput> | undefined,
   policy: AgendaValidationPolicy,
   spaces: ReadonlyArray<Space>
-): ValidatedLinks {
-  if (!raw || raw.length === 0) return { links: [], privatePath: false };
+): AgendaLink[] {
+  if (!raw || raw.length === 0) return [];
   if (raw.length > AGENDA_MAX_LINKS) {
     throw new AgendaInputError(400, `At most ${AGENDA_MAX_LINKS} links per item.`);
   }
   const used = new Set<string>();
   const links: AgendaLink[] = [];
-  let privatePath = false;
   for (const l of raw) {
     const rawTarget = typeof l.target === "string" ? l.target.trim() : "";
     if (!rawTarget || rawTarget.length > AGENDA_MAX_LINK_TARGET_CHARS) {
@@ -169,13 +162,6 @@ export function validateLinks(
       if (!norm.ok) throw new AgendaInputError(norm.status, norm.error);
       if (isDenylistedPreviewPath(norm.normalizedPath)) {
         throw new AgendaInputError(403, "Sensitive or sealed paths cannot be linked from the agenda.");
-      }
-      if (
-        policy.privatePathPatterns &&
-        policy.privatePathPatterns.length > 0 &&
-        isPrivatePath(norm.normalizedPath, { privatePathPatterns: policy.privatePathPatterns })
-      ) {
-        privatePath = true;
       }
       target = norm.normalizedPath;
       fallbackLabel = path.basename(target) || target;
@@ -202,7 +188,7 @@ export function validateLinks(
         : collapse(fallbackLabel).slice(0, AGENDA_MAX_LINK_LABEL_CHARS) || l.kind;
     links.push({ id: linkId(l.id, l.kind, target, used), label, kind: l.kind, target });
   }
-  return { links, privatePath };
+  return links;
 }
 
 /** True when a link points at a live Space that is private (sealed) for remote callers. */

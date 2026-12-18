@@ -23,6 +23,8 @@ export interface AgendaPrivacyView {
   readonly labels: ReadonlyMap<string, string>;
   /** Live private workspace ids, plus ids last seen private while their Space is temporarily absent. */
   readonly privateIds: ReadonlySet<string>;
+  /** True when a file link target matches the user's `privacy.privatePathPatterns`. */
+  readonly filePrivate?: (target: string) => boolean;
 }
 
 /**
@@ -30,7 +32,9 @@ export interface AgendaPrivacyView {
  * while that Space is briefly missing from Herdr (fail closed), without permanently tainting a Space
  * that is no longer sealed.
  */
-export function createAgendaPrivacyTracker(): (spaces: ReadonlyArray<Space>, privateLive: ReadonlySet<string>) => AgendaPrivacyView {
+export function createAgendaPrivacyTracker(
+  filePrivate?: (target: string) => boolean
+): (spaces: ReadonlyArray<Space>, privateLive: ReadonlySet<string>) => AgendaPrivacyView {
   const lastSeenPrivate = new Set<string>();
   return (spaces, privateLive) => {
     const labels = new Map<string, string>();
@@ -39,13 +43,15 @@ export function createAgendaPrivacyTracker(): (spaces: ReadonlyArray<Space>, pri
       if (privateLive.has(s.workspaceId)) lastSeenPrivate.add(s.workspaceId);
       else lastSeenPrivate.delete(s.workspaceId);
     }
-    return { labels, privateIds: new Set([...privateLive, ...lastSeenPrivate]) };
+    return { labels, privateIds: new Set([...privateLive, ...lastSeenPrivate]), filePrivate };
   };
 }
 
 export function toAgendaItem(row: AgendaRow, view: AgendaPrivacyView, compact: boolean): AgendaItem {
   const spacePrivate = Boolean(row.spaceId && view.privateIds.has(row.spaceId));
-  const linkPrivate = row.links.some((l) => linkTouchesPrivateSpace(l, view.privateIds));
+  const linkPrivate = row.links.some(
+    (l) => linkTouchesPrivateSpace(l, view.privateIds) || (l.kind === "file" && view.filePrivate?.(l.target) === true)
+  );
   return {
     id: row.id,
     parentId: row.parentId,
@@ -186,6 +192,12 @@ export function projectAgendaToReviewQueue(
   nowMs: number,
   includeDismissed: boolean
 ): ReviewQueueItem[] {
+  // A 1.5.x dismiss/delete cascades to sub-tasks, so an objective with any private sub-task is itself treated
+  // as local there: locked remote callers then neither see it nor (via the review-queue routes) cascade into it.
+  const privateChildParents = new Set<string>();
+  for (const row of rows) {
+    if (row.parentId !== null && toAgendaItem(row, view, true).local) privateChildParents.add(row.parentId);
+  }
   const out: ReviewQueueItem[] = [];
   for (const row of rows) {
     if (row.parentId !== null || row.horizon !== "today" || row.status === "snoozed") continue;
@@ -210,7 +222,7 @@ export function projectAgendaToReviewQueue(
       linkPath: file?.target ?? null,
       externalUrl: url?.target ?? null,
       updatedAt: row.updatedAt,
-      local: item.local,
+      local: item.local || privateChildParents.has(row.id),
     });
   }
   return out;

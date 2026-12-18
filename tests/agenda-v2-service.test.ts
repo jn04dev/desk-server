@@ -199,6 +199,51 @@ describe("Agenda v2 SQLite persistence", () => {
   });
 });
 
+describe("Agenda v2 store robustness (Neon R1)", () => {
+  it("recovers cleanly when BEGIN IMMEDIATE fails: later transactions stay atomic and revisions keep moving", () => {
+    const db = new DatabaseSync(":memory:");
+    const store = createAgendaStore(db);
+    const realExec = db.exec.bind(db);
+    let failBegin = true;
+    (db as unknown as { exec: (sql: string) => void }).exec = (sql: string) => {
+      if (sql === "BEGIN IMMEDIATE" && failBegin) {
+        failBegin = false;
+        throw new Error("SQLITE_BUSY: database is locked");
+      }
+      realExec(sql);
+    };
+    const svc = createAgendaService({ store, homeDir: tmpDir() });
+    expect(() => svc.upsert({ title: "busy" }, ctx, AGENT)).toThrow(/SQLITE_BUSY/);
+    const rev = store.revision();
+    upsertOk(svc, { title: "after busy", sourceRef: "r:1" });
+    expect(store.revision()).toBeGreaterThan(rev);
+    expect(svc.getSummary(ctx, { compact: true }).items.map((i) => i.title)).toEqual(["after busy"]);
+    // Atomicity still holds: a failing transaction rolls back its earlier writes
+    expect(() =>
+      store.transaction(() => {
+        store.put({ ...store.getBySourceRef("r:1")!, id: "agd-x", sourceRef: "r:2" });
+        store.put({ ...store.getBySourceRef("r:1")!, id: "agd-y", sourceRef: "r:1" });
+      })
+    ).toThrow();
+    expect(store.getBySourceRef("r:2")).toBeNull();
+    expect(db.prepare("SELECT COUNT(*) AS n FROM agenda_items").get()).toEqual({ n: 1 });
+  });
+
+  it("never evicts a recent tombstoned or done sourceRef (row or child) to make room", () => {
+    let now = Date.parse("2026-12-18T00:00:00.000Z");
+    const svc = makeService({ clock: () => now });
+    const parent = upsertOk(svc, { title: "Done parent" });
+    upsertOk(svc, { title: "Tombstoned child", sourceRef: "vault:keep-dead", parent: parent.id });
+    mustOk(svc.remove("vault:keep-dead", {}, ctx, USER));
+    mustOk(svc.patch(parent.id, { status: "done" }, ctx, USER));
+    for (let i = 0; i < 998; i++) upsertOk(svc, { title: `Open ${i}` });
+    expect(svc.upsert({ title: "One too many" }, ctx, AGENT)).toMatchObject({ ok: false, status: 409 });
+    now += 91 * 24 * 60 * 60 * 1000;
+    upsertOk(svc, { title: "Fits after 90 days" });
+    expect(svc.getItem("vault:keep-dead", ctx)).toBeNull();
+  });
+});
+
 describe("Agenda v2 hierarchy, validation and sanitization", () => {
   it("enforces max depth 1, rejects cycles, self-parenting and orphan parents", () => {
     const svc = makeService();
@@ -281,6 +326,9 @@ describe("Agenda v2 hierarchy, validation and sanitization", () => {
       upsertOk(svc, { title: "Pattern", links: [{ kind: "file", target: path.join(home, "clients-private", "a.md") }] }).local
     ).toBe(true);
     expect(upsertOk(svc, { title: "Flag", local: true }).local).toBe(true);
+    // Neon R1 HIGH: a private-path file link keeps the item local even if a caller sends local:false
+    const patterned = svc.getSummary(ctx).items.find((i) => i.title === "Pattern")!;
+    expect(mustOk(svc.patch(patterned.id, { local: false }, ctx, USER)).item!.local).toBe(true);
     expect(upsertOk(svc, { title: "Normal", space: "w3A" })).toMatchObject({ local: false, spaceLabel: "DESK V2" });
     expect(svc.upsert({ title: "Unknown space", space: "not a real space!" }, ctx, AGENT)).toMatchObject({
       ok: false,

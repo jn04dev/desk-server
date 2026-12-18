@@ -366,6 +366,17 @@ export function redactReviewQueueForRemote(
   return { openCount, highPriorityCount, items: visibleItems };
 }
 
+/** Locked remote view of a visible agenda item: local file paths stripped, URL links re-sanitized. */
+export function redactAgendaItemLinksForRemote(item: AgendaItem): AgendaItem {
+  const links = item.links.flatMap((l) => {
+    if (l.kind === "file") return [];
+    if (l.kind !== "url" && !(l.kind === "linear" && /^https?:/i.test(l.target))) return [l];
+    const safe = sanitizeExternalUrl(l.target);
+    return safe ? [{ ...l, target: safe }] : [];
+  });
+  return { ...item, links };
+}
+
 /** An agenda item is private for locked remote callers when local, tied to, or linking a private Space. */
 export function isAgendaItemPrivateForRemote(item: AgendaItem, privateWorkspaceIds: ReadonlySet<string>): boolean {
   return (
@@ -393,13 +404,7 @@ export function redactAgendaForRemote(
   let openSubtaskCount = 0;
   for (const it of agenda.items) {
     if (isHidden(it) || (it.parentId ? !visibleObjectives.has(it.parentId) : !visibleObjectives.has(it.id))) continue;
-    const links = it.links.flatMap((l) => {
-      if (l.kind === "file") return [];
-      if (l.kind !== "url" && !(l.kind === "linear" && /^https?:/i.test(l.target))) return [l];
-      const safe = sanitizeExternalUrl(l.target);
-      return safe ? [{ ...l, target: safe }] : [];
-    });
-    items.push({ ...it, links });
+    items.push(redactAgendaItemLinksForRemote(it));
     if (!it.dismissedAt && (it.status === "open" || it.status === "in_progress" || it.status === "waiting")) {
       if (it.parentId) openSubtaskCount++;
       else openObjectiveCount++;

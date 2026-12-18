@@ -10,8 +10,12 @@ import {
   type DeskSnapshot,
 } from "@desk-v2/schema";
 import type { AgendaCaller, AgendaMutationResult, AgendaServiceApi } from "../adapters/agendaService.js";
-import { privateWorkspaceIdsOf, resolveSpaceRef } from "../adapters/agendaValidation.js";
-import { isAgendaItemPrivateForRemote, redactAgendaForRemote } from "../remotePrivacy.js";
+import { resolveSpaceRef } from "../adapters/agendaValidation.js";
+import {
+  isAgendaItemPrivateForRemote,
+  redactAgendaForRemote,
+  redactAgendaItemLinksForRemote,
+} from "../remotePrivacy.js";
 import type { PortKind } from "../security/guard.js";
 import type { LocalUnlockController } from "./deviceAuthRoutes.js";
 
@@ -74,7 +78,7 @@ export function registerAgendaRoutes(
     const unlocked = localUnlock.isRequestLocalUnlocked(c);
     if (portKind === "remote" && unlocked) c.header("Cache-Control", "private, no-store");
     const locked = portKind === "remote" && !unlocked;
-    const privateIds = privateWorkspaceIdsOf(getSnapshot().spaces);
+    const privateIds = agenda.privateWorkspaceIds(liveCtx());
     const hidden = (item: AgendaItem | null): boolean => {
       if (!locked || !item) return false;
       if (isAgendaItemPrivateForRemote(item, privateIds)) return true;
@@ -86,8 +90,10 @@ export function registerAgendaRoutes(
       readonly space?: string | null;
       readonly links?: ReadonlyArray<AgendaLinkInput>;
       readonly parent?: string | null;
+      readonly local?: boolean;
     }): boolean => {
       if (!locked) return false;
+      if (body.local === true) return true;
       if (body.links?.some((l) => l.kind === "file")) return true;
       const spaces = getSnapshot().spaces;
       const isPrivateRef = (ref: string | null | undefined) => {
@@ -110,19 +116,26 @@ export function registerAgendaRoutes(
       locked && agenda.getFamily(ref, liveCtx()).some((member) => hidden(member));
     const filter = (summary: AgendaSummary): AgendaSummary =>
       locked ? redactAgendaForRemote(summary, privateIds, false) ?? summary : summary;
-    return { locked, hidden, familyHidden, refusesWrite, filter };
+    /** Per-item view for this caller (locked remote: file paths stripped, URLs re-sanitized). */
+    const view = (item: AgendaItem): AgendaItem => (locked ? redactAgendaItemLinksForRemote(item) : item);
+    return { locked, hidden, familyHidden, refusesWrite, filter, view };
   };
 
   const lockedResponse = (c: Context) => c.json({ ok: false, locked: true, error: REMOTE_LOCKED_AGENDA_ERROR }, 403);
 
-  const respond = (c: Context, res: AgendaMutationResult, createdStatus = false) => {
+  const respond = (
+    c: Context,
+    view: (item: AgendaItem) => AgendaItem,
+    res: AgendaMutationResult,
+    createdStatus = false
+  ) => {
     if (!res.ok) {
       const { ok: _ok, status, ...rest } = res;
       return c.json({ ok: false, ...rest }, status);
     }
     if (res.changed) publish();
     const { ok: _ok, item, ...rest } = res;
-    return c.json({ ok: true, ...(item ? { item } : {}), ...rest }, createdStatus && res.created ? 201 : 200);
+    return c.json({ ok: true, ...(item ? { item: view(item) } : {}), ...rest }, createdStatus && res.created ? 201 : 200);
   };
 
   const itemRef = (c: Context): string => (c.req.param("ref") ?? "").trim();
@@ -140,7 +153,7 @@ export function registerAgendaRoutes(
     const a = access(c);
     const item = agenda.getItem(itemRef(c), liveCtx());
     if (!item || a.hidden(item)) return c.json({ ok: false, error: "Agenda item not found." }, 404);
-    return c.json({ ok: true, item });
+    return c.json({ ok: true, item: a.view(item) });
   });
 
   app.post("/api/agenda/items", async (c) => {
@@ -151,14 +164,14 @@ export function registerAgendaRoutes(
     if (decoded._tag === "Left") return c.json({ ok: false, error: "Invalid agenda item payload." }, 400);
     const req = decoded.right;
     if (a.locked) {
-      const existing = req.id
-        ? agenda.getItem(req.id, liveCtx())
-        : req.sourceRef
-          ? agenda.getItem(req.sourceRef, liveCtx())
-          : null;
+      // Resolve the target exactly as the service will, so the gate and the write can never disagree.
+      const target = agenda.findUpsertTarget(req, liveCtx());
+      if (!target.ok) return c.json({ ok: false, error: target.error }, target.status);
+      const existing = target.item;
       if (a.hidden(existing) || a.refusesWrite(req)) return lockedResponse(c);
+      if (existing?.dismissedAt && a.familyHidden(existing.id)) return lockedResponse(c);
     }
-    return respond(c, agenda.upsert(req, liveCtx(), callerFor(req)), true);
+    return respond(c, a.view, agenda.upsert(req, liveCtx(), callerFor(req)), true);
   });
 
   app.patch("/api/agenda/items/:ref", async (c) => {
@@ -175,7 +188,7 @@ export function registerAgendaRoutes(
       if (a.hidden(existing) || a.refusesWrite(req)) return lockedResponse(c);
       if (req.dismissed !== undefined && a.familyHidden(ref)) return lockedResponse(c);
     }
-    return respond(c, agenda.patch(ref, req, liveCtx(), callerFor(req)));
+    return respond(c, a.view, agenda.patch(ref, req, liveCtx(), callerFor(req)));
   });
 
   app.delete("/api/agenda/items/:ref", (c) => {
@@ -188,7 +201,7 @@ export function registerAgendaRoutes(
     }
     const actor = c.req.query("actor") === "agent" ? "agent" : "user";
     const caller = callerFor({ actor, force: c.req.query("force") === "1" });
-    return respond(c, agenda.remove(ref, { hard: c.req.query("hard") === "1" }, liveCtx(), caller));
+    return respond(c, a.view, agenda.remove(ref, { hard: c.req.query("hard") === "1" }, liveCtx(), caller));
   });
 
   app.post("/api/agenda/reconcile", async (c) => {
