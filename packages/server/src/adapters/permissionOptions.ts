@@ -11,9 +11,11 @@ import {
   isAlwaysOptionLabel,
   isAlwaysPermissionResponseText,
   NO_VISIBLE_PERMISSION_PROMPT_ERROR,
+  resolveEscDisabledRejectKeys,
   stripBoxBorder,
   type PermissionInputPlan,
 } from "./permissionKeys.js";
+import { AGY_APPROVAL_QUESTION_SOURCE } from "./agyApprovalDialogs.js";
 
 const MAX_OPTION_LABEL_CHARS = 120;
 const MAX_OPTION_DESC_CHARS = 200;
@@ -26,8 +28,10 @@ const CURSOR_OPTION_RE = /^\s*([❯›▸▶>])\s+(.+)$/;
 const BULLET_OPTION_RE = /^\s*([•◦○●])\s+(.+)$/;
 const FOOTER_HINT_RE =
   /esc to cancel|enter to confirm|enter confirm|enter to select|tab amend|tab to amend|↑\/↓\s*navigate|arrow keys to navigate/i;
-const PROMPT_HEADER_RE =
-  /requesting permission for:|hook\s+pretooluse\b|confirmation\s+required:|^\s*bash\s+command\b|do you want to proceed|would you like|run this command\?|allow command\?|allow access|do you trust|trust this folder|trust this workspace|waiting for user confirmation|choose an option|select an option|how would you like|mcp server\s+["“].+["”]\s+requests/i;
+const PROMPT_HEADER_RE = new RegExp(
+  `${/requesting permission for:|hook\s+pretooluse\b|confirmation\s+required:|^\s*bash\s+command\b|do you want to proceed|would you like|run this command\?|allow command\?|allow access|do you trust|trust this folder|trust this workspace|waiting for user confirmation|choose an option|select an option|how would you like|mcp server\s+["“].+["”]\s+requests/.source}|${AGY_APPROVAL_QUESTION_SOURCE}`,
+  "i"
+);
 const ALLOW_OTHER_OPTION_RE =
   /\bother\b|\btell\s+(?:claude|codex|agent|me)\b|\bsomething\s+else\b|\bcustom\b|\btype\s+(?:a|your|custom)\b|\bamend\b|\bfeedback\b|\bprovide\s+instructions\b|\bdifferently\b/i;
 const ALLOW_OTHER_FOOTER_RE =
@@ -272,8 +276,10 @@ export function resolveOptionSelection(input: {
         keys: buildNumberedOptionKeys(detected.numberedOptions, shortcutOpt),
       };
     }
-    if (lower === "n" && detected.hasEscCancelHint) {
-      return { ok: true, mode: "tui_option", text: "", keys: ["esc"] };
+    if (lower === "n") {
+      const fileReviewReject = resolveEscDisabledRejectKeys(input.visibleText, detected);
+      if (fileReviewReject) return fileReviewReject.ok ? { ...fileReviewReject, mode: "tui_option" } : fileReviewReject;
+      if (detected.hasEscCancelHint) return { ok: true, mode: "tui_option", text: "", keys: ["esc"] };
     }
     return {
       ok: false,

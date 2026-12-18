@@ -8,6 +8,7 @@ import {
   type TerminalAllowedKey,
 } from "@desk-v2/schema";
 import { hasRemoteShellEscape, refuseControlChars, sanitizeForDisplay, stripAnsi } from "../privacy.js";
+import { AGY_APPROVAL_QUESTION_SOURCE, ESC_DISABLED_FILE_REVIEW_RE } from "./agyApprovalDialogs.js";
 
 const execFileAsync = promisify(execFile);
 const PROMPT_HMAC_SECRET = crypto.randomBytes(32);
@@ -56,8 +57,10 @@ const MAX_PERMISSION_TEXT_CHARS = 1000;
 const MAX_PERMISSION_KEYS = 16;
 
 const DECORATION_ONLY_LINE_RE = /^[\s─━═\-_|│┃║┌┐└┘├┤┬┴┼╭╮╰╯·•]+$/;
-const PROMPT_HEADER_RE =
-  /requesting permission for:|would\s+you\s+like\s+to\s+run|do you want to proceed|run this command\?|allow command\?|allow access|do you trust|trust this folder|trust this workspace|mcp server\s+["“].+["”]\s+requests|waiting for user confirmation|\[[yY]\/[nN](?:\/[aA])?\]|\([yY]\/[nN]\)/i;
+const PROMPT_HEADER_RE = new RegExp(
+  `${/requesting permission for:|would\s+you\s+like\s+to\s+run|do you want to proceed|run this command\?|allow command\?|allow access|do you trust|trust this folder|trust this workspace|mcp server\s+["“].+["”]\s+requests|waiting for user confirmation|\[[yY]\/[nN](?:\/[aA])?\]|\([yY]\/[nN]\)/.source}|${AGY_APPROVAL_QUESTION_SOURCE}`,
+  "i"
+);
 const SNIPPET_OUTER_HEADER_RE =
   /^\s*(?:bash\s+command\b|hook\s+pretooluse\b|(?:edit|write|create|update|delete)\s+file\b)/i;
 const NUMBERED_OPTION_RE = /^\s*(?:([❯›>*•▸▶])\s*)?([1-9])[.)]\s+(.+)$/;
@@ -424,16 +427,39 @@ export function extractVisiblePermissionSnippet(
   return joined.length <= maxChars ? joined : `${joined.slice(0, maxChars - 3).trimEnd()}...`;
 }
 
+/** Last `count` meaningful visible lines (ANSI, box borders and decoration-only lines removed). */
+function visibleTailLines(visibleText: string, count = 18): string[] {
+  return stripAnsi(visibleText)
+    .split(/\r?\n/)
+    .map((l) => stripBoxBorder(l).trimEnd())
+    .filter((l) => l.trim().length > 0 && !DECORATION_ONLY_LINE_RE.test(l.trim()))
+    .slice(-count);
+}
+
+/**
+ * Stricter than `hasVisiblePrompt`, for panes Herdr does NOT report blocked (JND-122): an
+ * active menu or [y/N] prompt counts only with a recognized approval header ("approval") or a
+ * menu footer hint ("input"), so a normal `>` prompt line or numbered prose stays `null`.
+ */
+export function classifyVisibleDialog(
+  visibleText: string,
+  agent?: AgentKind
+): "approval" | "input" | null {
+  const detected = detectPermissionPromptStyle(visibleText, agent);
+  if (!detected.hasVisiblePrompt) return null;
+  const tailJoined = visibleTailLines(visibleText).join("\n");
+  const hasMenu = detected.numberedOptions.length >= 2 || detected.cursorOptions.length >= 2;
+  if (YN_PROMPT_RE.test(tailJoined)) return "approval";
+  if (!hasMenu) return null;
+  if (PROMPT_HEADER_RE.test(tailJoined)) return "approval";
+  return FOOTER_HINT_RE.test(tailJoined) ? "input" : null;
+}
+
 export function detectPermissionPromptStyle(
   visibleText: string,
   agent?: AgentKind
 ): DetectedPromptStyle {
-  const clean = stripAnsi(visibleText);
-  const lines = clean
-    .split(/\r?\n/)
-    .map((l) => stripBoxBorder(l).trimEnd())
-    .filter((l) => l.trim().length > 0 && !DECORATION_ONLY_LINE_RE.test(l.trim()));
-  const tail = lines.slice(-18);
+  const tail = visibleTailLines(visibleText);
 
   const numberedOptions: ParsedMenuOption[] = [];
   for (let i = 0; i < tail.length; i++) {
@@ -550,6 +576,24 @@ export function detectPermissionPromptStyle(
     numberedOptions: [],
     cursorOptions: [],
   };
+}
+
+/**
+ * agy 1.6.0 disables Esc on file-edit and file-creation reviews, so deny must select the
+ * numbered reject option by its label. Returns `null` on every other prompt (Esc stays), and
+ * fails closed when such a review shows no recognizable reject option.
+ */
+export function resolveEscDisabledRejectKeys(
+  visibleText: string,
+  detected: DetectedPromptStyle
+): PermissionInputPlan | null {
+  if (detected.numberedOptions.length < 2) return null;
+  if (!ESC_DISABLED_FILE_REVIEW_RE.test(visibleTailLines(visibleText).join("\n"))) return null;
+  const reject = detected.numberedOptions.find((o) => DENY_OPTION_RE.test(o.label));
+  if (!reject?.num) {
+    return { ok: false, error: "Could not identify the reject option on this file review. Answer in the Terminal view." };
+  }
+  return { ok: true, mode: "tui_deny", text: "", keys: buildNumberedOptionKeys(detected.numberedOptions, reject) };
 }
 
 /**
@@ -729,6 +773,8 @@ export function resolvePermissionInput(input: {
         return { ok: true, mode: "tui_deny", text: "", keys: [...nav, "enter"] };
       }
     }
+    const fileReviewReject = resolveEscDisabledRejectKeys(input.visibleText ?? "", detected);
+    if (fileReviewReject) return fileReviewReject;
     return { ok: true, mode: "tui_deny", text: "", keys: ["esc"] };
   }
 

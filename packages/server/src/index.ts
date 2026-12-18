@@ -64,6 +64,7 @@ export * from "./adapters/filePreview.js";
 export * from "./adapters/sessionMetadata.js";
 export * from "./adapters/permissionKeys.js";
 export * from "./adapters/permissionOptions.js";
+export * from "./adapters/agyApprovalDialogs.js";
 export * from "./adapters/promptQueue.js";
 export * from "./adapters/quotaBurn.js";
 export * from "./adapters/reviewQueue.js";
