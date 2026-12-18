@@ -242,6 +242,17 @@ describe("Agenda v2 store robustness (Neon R1)", () => {
     upsertOk(svc, { title: "Fits after 90 days" });
     expect(svc.getItem("vault:keep-dead", ctx)).toBeNull();
   });
+
+  it("never evicts the objective a new sub-task is being added under (Neon R2)", () => {
+    const now = Date.parse("2026-12-18T00:00:00.000Z");
+    const svc = makeService({ clock: () => now });
+    const target = upsertOk(svc, { title: "Old done target" });
+    mustOk(svc.patch(target.id, { status: "done" }, ctx, USER));
+    for (let i = 0; i < 999; i++) upsertOk(svc, { title: `Open ${i}` });
+    // The only evictable objective is the parent itself, so the agenda is reported full instead of orphaning.
+    expect(svc.upsert({ title: "Child", parent: target.id }, ctx, AGENT)).toMatchObject({ ok: false, status: 409 });
+    expect(svc.getItem(target.id, ctx)).not.toBeNull();
+  });
 });
 
 describe("Agenda v2 hierarchy, validation and sanitization", () => {
@@ -410,7 +421,7 @@ describe("Agenda v2 idempotent upserts, user overrides and tombstones", () => {
     expect(svc.remove(obj.id, {}, ctx, AGENT)).toMatchObject({ ok: false, status: 409, skippedByUserOverride: true });
     // Agent cannot lower an explicit local flag on a user-edited item
     mustOk(svc.patch(obj.id, { local: true }, ctx, USER));
-    expect(mustOk(svc.patch(obj.id, { local: false }, ctx, AGENT)).protectedFields).toEqual(["localFlag"]);
+    expect(mustOk(svc.patch(obj.id, { local: false }, ctx, AGENT)).protectedFields).toEqual(["local"]);
     expect(svc.getItem(obj.id, ctx)!.local).toBe(true);
   });
 
@@ -504,6 +515,44 @@ describe("Agenda v2 reconcile", () => {
     expect(by("meeting:adyen")).toMatchObject({ title: "Adyen recap" });
     expect(by("meeting:adyen").dismissedAt).not.toBeNull();
     expect(by("linear:JND-125").title).toBe("Ship Agenda v2 (server)");
+  });
+
+  it("skips items whose hierarchy a human reshaped instead of aborting the batch (Neon R2)", () => {
+    const svc = makeService();
+    mustOk(
+      svc.reconcile(
+        {
+          curator: "athena",
+          items: [
+            { sourceRef: "p", title: "Parent" },
+            { sourceRef: "q", title: "Other objective" },
+            { sourceRef: "q#1", parentSourceRef: "q", title: "Q child" },
+          ],
+        },
+        ctx
+      )
+    );
+    // The user moves objective "p" under "x", making it a sub-task
+    const x = upsertOk(svc, { title: "X" }, USER);
+    mustOk(svc.patch("p", { parent: x.id }, ctx, USER));
+    const res = mustOk(
+      svc.reconcile(
+        {
+          curator: "athena",
+          items: [
+            { sourceRef: "p", title: "Parent" },
+            { sourceRef: "p#1", parentSourceRef: "p", title: "Child of p" },
+            { sourceRef: "q", parentSourceRef: "new", title: "Demote q (has children)" },
+            { sourceRef: "new", title: "New objective" },
+          ],
+        },
+        ctx
+      )
+    );
+    expect(res).toMatchObject({ created: 1, skippedConflicts: 2 });
+    expect(svc.getItem("p#1", ctx)).toBeNull();
+    expect(svc.getItem("q", ctx)!.parentId).toBeNull();
+    expect(svc.getItem("new", ctx)).not.toBeNull();
   });
 
   it("validates the whole payload first: invalid items, duplicates, depth-2 parents or missing parents write nothing", () => {
@@ -663,6 +712,15 @@ describe("Agenda v2 <-> Desk 1.5.x review queue bridge", () => {
     expect(titles).not.toContain("CoS sub");
     expect(titles).not.toContain("Next week");
     expect(titles).not.toContain("Snoozed");
+
+    // The 1.5.x routes only touch items they project: sub-tasks and non-today objectives are 404 there (Neon R2)
+    const cosSub = agenda.getSummary(ctx).items.find((i) => i.title === "CoS sub")!;
+    const nextWeek = agenda.getSummary(ctx).items.find((i) => i.title === "Next week")!;
+    for (const id of [cosSub.id, nextWeek.id]) {
+      expect(rq.patchItem(id, { status: "done" }, live)).toMatchObject({ ok: false, status: 404 });
+      expect(rq.deleteItem(id, live)).toMatchObject({ ok: false, status: 404 });
+    }
+    expect(agenda.getItem(cosSub.id, ctx)).toMatchObject({ status: "open", dismissedAt: null });
 
     // POST via the 1.5.x API creates a user-owned today objective
     const created = rq.createManualItem({ title: "From Desk 1.5 box", priority: "high" }, live);

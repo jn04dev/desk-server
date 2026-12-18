@@ -37,8 +37,21 @@ Commands:
 
 Environment: DESK_PORT (default 8765), DESK_AGENDA_CURATOR (default curator for upsert).`;
 
-const BOOLEAN_FLAGS = new Set(["json", "all", "as-user", "force", "hard", "local"]);
+const BOOLEAN_FLAGS = new Set(["json", "all", "as-user", "force", "hard", "local", "help"]);
 const REPEATABLE = new Set(["link"]);
+const EDIT_FLAGS = [
+  "title", "subtitle", "details", "details-file", "horizon", "priority", "rank", "status",
+  "space", "curator", "link", "local", "parent", "as-user", "force", "json",
+];
+/** Flags each command accepts; anything else is a usage error (catches typos such as --detials). */
+const COMMAND_FLAGS: Record<string, ReadonlySet<string>> = {
+  list: new Set(["json", "all"]),
+  upsert: new Set([...EDIT_FLAGS, "source-ref"]),
+  update: new Set(EDIT_FLAGS),
+  done: new Set(["as-user", "force", "json"]),
+  remove: new Set(["as-user", "hard", "force", "json"]),
+  reconcile: new Set(["file", "json"]),
+};
 
 interface ParsedArgs {
   readonly positional: string[];
@@ -60,6 +73,7 @@ function parseArgs(argv: ReadonlyArray<string>): ParsedArgs {
     const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2);
     let value: string;
     if (BOOLEAN_FLAGS.has(name)) {
+      if (eq > 0) throw new UsageError(`--${name} takes no value.`);
       value = "1";
     } else if (eq > 0) {
       value = arg.slice(eq + 1);
@@ -243,7 +257,17 @@ export async function runDeskAgenda(argv: ReadonlyArray<string>, io: DeskAgendaI
     const a = parseArgs(argv);
     const [command, ref, ...extra] = a.positional;
     const asJson = has(a, "json");
+    if (has(a, "help")) {
+      io.out(USAGE);
+      return 0;
+    }
     if (extra.length > 0) throw new UsageError(`unexpected argument '${extra[0]}'.`);
+    const allowed = command ? COMMAND_FLAGS[command] : undefined;
+    if (allowed) {
+      for (const name of a.flags.keys()) {
+        if (!allowed.has(name)) throw new UsageError(`${command} does not take --${name}.`);
+      }
+    }
     const refPath = () => {
       if (!ref || !ref.trim()) throw new UsageError(`${command} needs an item id or source-ref.`);
       return `/api/agenda/items/${encodeURIComponent(ref.trim())}`;
@@ -300,7 +324,8 @@ export async function runDeskAgenda(argv: ReadonlyArray<string>, io: DeskAgendaI
           const j = r.json;
           io.out(
             `reconciled: ${j.created} created, ${j.updated} updated, ${j.unchanged} unchanged, ` +
-              `${j.skippedUserEdited} kept user edits, ${j.skippedTombstoned} dismissed by user, ${j.pruned} pruned`
+              `${j.skippedUserEdited} kept user edits, ${j.skippedTombstoned} dismissed by user, ` +
+              `${j.skippedConflicts ?? 0} hierarchy conflicts, ${j.pruned} pruned`
           );
         }
         return 0;

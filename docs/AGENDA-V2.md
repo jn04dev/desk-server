@@ -65,7 +65,7 @@ Every change is published at once to both listeners' snapshots and over the WebS
 }
 ```
 
-The whole payload is validated first (at most 300 items, unique `sourceRef`s, parents in the payload or already stored, depth 1); an invalid payload writes nothing. Objectives are then upserted before sub-tasks in one SQLite transaction. With `pruneMissingAgentItems`, this curator's agent-owned, never-user-edited, non-tombstoned items missing from the payload are marked `done` (never deleted). Response: `{ ok, created, updated, unchanged, skippedUserEdited, skippedTombstoned, pruned }`. Running the same payload twice reports everything `unchanged`.
+The whole payload is validated first (at most 300 items, unique `sourceRef`s, parents in the payload or already stored, depth 1); an invalid payload writes nothing. Objectives are then upserted before sub-tasks in one SQLite transaction. With `pruneMissingAgentItems`, this curator's agent-owned, never-user-edited, non-tombstoned items missing from the payload are marked `done` (never deleted). Response: `{ ok, created, updated, unchanged, skippedUserEdited, skippedTombstoned, skippedConflicts, pruned }`. An item whose hierarchy a human reshaped (its parent is now a sub-task, or it would demote an objective that has sub-tasks) is skipped and counted in `skippedConflicts` rather than aborting the batch. Running the same payload twice reports everything `unchanged`.
 
 ## Privacy model
 
@@ -79,7 +79,7 @@ The whole payload is validated first (at most 300 items, unique `sourceRef`s, pa
 
 - `DeskSnapshot.reviewQueue` and `/api/review-queue` keep their shape.
 - Today's Agenda v2 objectives (`horizon: today`, not snoozed; done ones for 24 hours) appear in `reviewQueue` as `source: "manual"`, `kind: "task"` items, so 1.5.x clients show CoS objectives right away.
-- `POST /api/review-queue` creates a user-owned `horizon: today` objective; `PATCH` (`open`/`done`/`dismissed`, `title`, `priority`) and `DELETE` (dismiss) act on that Agenda v2 item.
+- `POST /api/review-queue` creates a user-owned `horizon: today` objective; `PATCH` (`open`/`done`/`dismissed`, `title`, `priority`) and `DELETE` (dismiss) act on that Agenda v2 item. These routes only reach items the bridge projects; sub-tasks and other objectives return 404 there.
 - Legacy manual items in `review-queue.json` move into Agenda v2 once at startup, keeping their ids, so nothing is listed twice.
 
 ## `desk-agenda` CLI

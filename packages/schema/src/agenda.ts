@@ -186,6 +186,8 @@ export const AgendaReconcileResponse = Schema.Struct({
   unchanged: Schema.Number,
   skippedUserEdited: Schema.Number,
   skippedTombstoned: Schema.Number,
+  /** Items skipped because a human reshaped the hierarchy (e.g. the parent is now a sub-task) or the agenda is full. */
+  skippedConflicts: Schema.optional(Schema.Number),
   pruned: Schema.Number,
   agenda: Schema.optional(AgendaSummary),
   error: Schema.optional(Schema.String),

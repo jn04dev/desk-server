@@ -786,7 +786,7 @@ export function createReviewQueueService(opts: {
     patch: ReviewQueuePatchInput,
     ctx: ReviewQueueLiveContext
   ): ReviewQueuePatchResult => {
-    if (opts.agenda?.hasItem(id)) {
+    if (opts.agenda?.isBridgedItem(id, ctx)) {
       const r = bridge.patchReviewQueueTaskInAgenda(opts.agenda, id, patch, ctx);
       return r.ok ? { ok: true, queue: getQueue(ctx) } : r;
     }
@@ -835,7 +835,7 @@ export function createReviewQueueService(opts: {
   };
 
   const deleteItem = (id: string, ctx: ReviewQueueLiveContext): ReviewQueueDeleteResult => {
-    if (opts.agenda?.hasItem(id)) {
+    if (opts.agenda?.isBridgedItem(id, ctx)) {
       const r = bridge.dismissReviewQueueTaskInAgenda(opts.agenda, id, ctx);
       return r.ok ? { ok: true, queue: getQueue(ctx) } : r;
     }

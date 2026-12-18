@@ -8,6 +8,7 @@ export interface AgendaReconcileCounts {
   readonly unchanged: number;
   readonly skippedUserEdited: number;
   readonly skippedTombstoned: number;
+  readonly skippedConflicts: number;
   readonly pruned: number;
 }
 
@@ -75,7 +76,15 @@ export function reconcileAgenda(
     }
   }
 
-  const counts = { created: 0, updated: 0, unchanged: 0, skippedUserEdited: 0, skippedTombstoned: 0, pruned: 0 };
+  const counts = {
+    created: 0,
+    updated: 0,
+    unchanged: 0,
+    skippedUserEdited: 0,
+    skippedTombstoned: 0,
+    skippedConflicts: 0,
+    pruned: 0,
+  };
   const caller = { actor: "agent" as const, force: req.force === true };
   const ordered = [
     ...planned.filter((p) => p.parentSourceRef === null),
@@ -96,9 +105,25 @@ export function reconcileAgenda(
           counts.skippedTombstoned++;
           continue;
         }
+        if (parent.parentId !== null) {
+          // A human turned the parent into a sub-task; depth 1 forbids nesting under it.
+          counts.skippedConflicts++;
+          continue;
+        }
         parentId = parent.id;
       }
-      const res = engine.applyUpsert(existing, { ...p.changes, parentId }, caller, { sourceRef: p.sourceRef });
+      let res: ReturnType<AgendaEngine["applyUpsert"]>;
+      try {
+        res = engine.applyUpsert(existing, { ...p.changes, parentId }, caller, { sourceRef: p.sourceRef });
+      } catch (err) {
+        // A hierarchy conflict (objective with sub-tasks cannot be demoted) or a full agenda: applyUpsert
+        // throws before writing, so skip this item rather than abort the whole batch.
+        if (err instanceof AgendaInputError && err.status === 409) {
+          counts.skippedConflicts++;
+          continue;
+        }
+        throw err;
+      }
       if (res.created) counts.created++;
       else if (res.protectedFields.length > 0) counts.skippedUserEdited++;
       else if (res.changed) counts.updated++;

@@ -135,7 +135,8 @@ export interface AgendaServiceApi {
     ctx: AgendaLiveContext,
     opts?: { readonly includeDismissed?: boolean }
   ) => ReviewQueueItem[];
-  readonly hasItem: (id: string) => boolean;
+  /** True only for items the 1.5.x review-queue bridge projects (today's non-snoozed objectives). */
+  readonly isBridgedItem: (id: string, ctx: AgendaLiveContext) => boolean;
   /** One-time migration of a legacy `review-queue.json` manual item (keeps its id). */
   readonly importLegacyManualItem: (item: ReviewQueueItem) => boolean;
 }
@@ -155,6 +156,9 @@ export interface AgendaEngine {
     meta: { readonly sourceRef: string | null }
   ) => { row: AgendaRow; created: boolean; changed: boolean; protectedFields: string[] };
 }
+
+/** Report protected fields by their API names. */
+const PUBLIC_FIELD_NAMES: Partial<Record<keyof AgendaChanges, string>> = { localFlag: "local", parentId: "parent" };
 
 function legacySubtitle(raw: string | null | undefined): string | null {
   try {
@@ -253,7 +257,7 @@ export function createAgendaService(opts: {
     return max === null ? 0 : Math.min(max + 1, 1_000_000);
   };
 
-  const ensureCapacity = () => {
+  const ensureCapacity = (keepId: string | null) => {
     const rows = store.list();
     if (rows.length < AGENDA_MAX_ROWS) return;
     const nowMs = clock();
@@ -262,7 +266,7 @@ export function createAgendaService(opts: {
     const evictable = (r: AgendaRow) =>
       finished(r) && (r.sourceRef === null || nowMs - (Date.parse(r.updatedAt) || 0) > STALE_PRUNE_MS);
     const candidates = rows
-      .filter((r) => r.parentId === null && evictable(r) && store.childrenOf(r.id).every(evictable))
+      .filter((r) => r.parentId === null && r.id !== keepId && evictable(r) && store.childrenOf(r.id).every(evictable))
       .sort((a, b) => (a.updatedAt < b.updatedAt ? -1 : 1));
     const victim = candidates[0];
     if (!victim) {
@@ -277,7 +281,7 @@ export function createAgendaService(opts: {
       if (changes.title === undefined) throw new AgendaInputError(400, "Title is required to create an item.");
       const parentId = changes.parentId ?? null;
       assertHierarchy(null, parentId);
-      ensureCapacity();
+      ensureCapacity(parentId);
       const parent = parentId ? store.get(parentId) : null;
       const row: AgendaRow = {
         id: `agd-${crypto.randomBytes(6).toString("hex")}`,
@@ -313,7 +317,7 @@ export function createAgendaService(opts: {
       if (value === undefined || sameValue(existing[key as keyof AgendaRow], value)) continue;
       const lowersLocal = key === "localFlag" && value === false;
       if (blocked && (AGENDA_PROTECTED_FIELDS.has(key) || lowersLocal)) {
-        protectedFields.push(key);
+        protectedFields.push(PUBLIC_FIELD_NAMES[key] ?? key);
         continue;
       }
       next[key] = value;
@@ -587,7 +591,9 @@ export function createAgendaService(opts: {
     },
     reviewQueueItems: (ctx, rqOpts = {}) =>
       projectAgendaToReviewQueue(store.list(), viewOf(ctx), clock(), rqOpts.includeDismissed === true),
-    hasItem: (id) => store.get(id) !== null,
+    isBridgedItem: (id, ctx) =>
+      store.get(id) !== null &&
+      projectAgendaToReviewQueue(store.list(), viewOf(ctx), clock(), true).some((i) => i.id === id),
     importLegacyManualItem,
   };
 }

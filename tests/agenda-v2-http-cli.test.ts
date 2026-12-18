@@ -629,6 +629,18 @@ describe("desk-agenda CLI", () => {
       const r = makeIo({ env: { DESK_PORT: "8765" }, fetch: (async () => new Response("{}")) as typeof fetch });
       expect(await runDeskAgenda(argv, r.io)).toBe(2);
     }
+    for (const argv of [
+      ["upsert", "--title", "x", "--detials", "typo"],
+      ["upsert", "--title", "x", "--local=false"],
+      ["list", "--hard"],
+      ["done", "a", "--source-ref", "b"],
+    ]) {
+      const r = makeIo({ env: { DESK_PORT: "8765" }, fetch: (async () => new Response("{}")) as typeof fetch });
+      expect(await runDeskAgenda(argv, r.io)).toBe(2);
+    }
+    const help = makeIo({ env: {} });
+    expect(await runDeskAgenda(["upsert", "--help"], help.io)).toBe(0);
+    expect(help.out[0]).toMatch(/^Usage: desk-agenda/);
     const badPort = makeIo({ env: { DESK_PORT: "http://evil" } });
     expect(await runDeskAgenda(["list"], badPort.io)).toBe(2);
 
