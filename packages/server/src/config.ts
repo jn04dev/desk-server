@@ -103,6 +103,7 @@ export interface PrivacyConfig {
 export interface FeaturesConfig {
   readonly vaultBackup: boolean;
   readonly athenaIndexer: boolean;
+  readonly autoScanScratchArtifacts?: boolean;
 }
 
 export interface PathsConfig {
@@ -707,6 +708,7 @@ export function loadConfig(overrides: Partial<DeskConfig> = {}): Effect.Effect<D
             envAthenaIdx === "true" ||
             fRaw.athenaIndexer === true ||
             fRaw.athena_indexer === true,
+      autoScanScratchArtifacts: fRaw.autoScanScratchArtifacts === true,
     };
 
     const pathsRaw =

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# cost: one short-lived node process per call, no daemon or background work; review_by: 2027-05-18
+# desk-agenda: stateless Chief-of-Staff CLI for Desk Agenda v2 (JND-125); talks only to
+# http://127.0.0.1:${DESK_PORT:-8765}/api/agenda. Safe to symlink into ~/.local/bin.
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "${SOURCE}" ]]; do
+  DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+  SOURCE="$(readlink "${SOURCE}")"
+  [[ "${SOURCE}" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+ROOT="$(cd -P "$(dirname "${SOURCE}")/.." && pwd)"
+ENTRY="${ROOT}/packages/server/dist/cli/deskAgenda.js"
+
+if [[ ! -f "${ENTRY}" ]]; then
+  echo "desk-agenda: CLI build missing at ${ENTRY}; run 'pnpm build' first." >&2
+  exit 1
+fi
+
+exec node "${ENTRY}" "$@"

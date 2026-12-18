@@ -452,6 +452,10 @@ export function computeSnapshotDelta(
     delta.reviewQueue = next.reviewQueue ?? null;
     hasChanges = true;
   }
+  if (!jsonValueEqual(prev.agenda ?? null, next.agenda ?? null)) {
+    delta.agenda = next.agenda ?? null;
+    hasChanges = true;
+  }
   if (!jsonValueEqual(prev.security ?? null, next.security ?? null)) {
     hasChanges = true;
     if (next.security === undefined) {
@@ -678,6 +682,11 @@ export function applySnapshotDelta(base: DeskSnapshot, delta: WsSnapshotDeltaMes
       ? { reviewQueue: delta.reviewQueue }
       : base.reviewQueue !== undefined
       ? { reviewQueue: base.reviewQueue }
+      : {}),
+    ...(delta.agenda !== undefined
+      ? { agenda: delta.agenda }
+      : base.agenda !== undefined
+      ? { agenda: base.agenda }
       : {}),
     ...(delta.security !== undefined
       ? { security: delta.security }
