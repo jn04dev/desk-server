@@ -4,9 +4,9 @@ import type { AgentKind, PaneStatus } from "@desk-v2/schema";
 import {
   detectPermissionPromptStyle,
   normalizePermissionPromptFingerprint,
-  parseAgentGetInfo,
   readVisiblePaneScreen,
 } from "./permissionKeys.js";
+import { parseAgentGetInfo } from "./herdrAgentInfo.js";
 
 const execFileAsync = promisify(execFile);
 

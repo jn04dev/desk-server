@@ -53,7 +53,7 @@ import { createHerdrPermissionProber } from "./herdrPermissionProbe.js";
 import { makeHerdrSpaceLifecycle, type SpaceLifecycleResult } from "./herdrSpaceLifecycle.js";
 import { resolveStablePaneUpdatedAt, resolveStableSpaceUpdatedAt } from "./herdrStability.js";
 import { makeHerdrTerminalActions, type HerdrRuntimeState } from "./herdrTerminal.js";
-import { parseAgentListEntries } from "./permissionKeys.js";
+import { parseAgentListEntries } from "./herdrAgentInfo.js";
 import type { PermissionAuthCheckResult } from "./permissionResponder.js";
 import {
   createPaneMetadataResolver,

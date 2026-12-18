@@ -4,7 +4,6 @@ import { promisify } from "node:util";
 import {
   TERMINAL_ALLOWED_KEYS,
   type AgentKind,
-  type PaneStatus,
   type TerminalAllowedKey,
 } from "@desk-v2/schema";
 import { hasRemoteShellEscape, refuseControlChars, sanitizeForDisplay, stripAnsi } from "../privacy.js";
@@ -172,72 +171,6 @@ export type PermissionInputPlan =
       readonly error: string;
       readonly reason?: string;
     };
-
-/**
- * Parses `herdr agent list` JSON output across current (`{ result: { agents: [...] } }`)
- * and fallback array shapes.
- */
-export function parseAgentListEntries(stdout: string): ReadonlyArray<Record<string, unknown>> {
-  const raw = JSON.parse(stdout) as {
-    result?: { agents?: unknown } | unknown[];
-    agents?: unknown;
-  } | unknown[];
-  const list = Array.isArray(raw)
-    ? raw
-    : Array.isArray(raw?.result)
-    ? raw.result
-    : Array.isArray((raw?.result as { agents?: unknown } | undefined)?.agents)
-    ? ((raw.result as { agents: unknown[] }).agents)
-    : Array.isArray(raw?.agents)
-    ? raw.agents
-    : [];
-  return list.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"));
-}
-
-function normalizeAgentStatusString(raw: unknown): PaneStatus | null {
-  if (typeof raw !== "string" || !raw.trim()) return null;
-  const v = raw.trim().toLowerCase();
-  if (v === "working" || v === "running" || v === "busy" || v === "thinking") return "working";
-  if (v === "waiting" || v === "needs_input" || v === "approval" || v === "permission") return "waiting";
-  if (v === "blocked" || v === "error" || v === "failed") return "blocked";
-  if (v === "idle" || v === "ready" || v === "done") return "idle";
-  if (v === "stopped" || v === "exited") return "stopped";
-  return "unknown";
-}
-
-/**
- * Parses `herdr agent get <paneId>` JSON output across `{ result: { agent: {...} } }`
- * and fallback shapes, returning both the normalized `PaneStatus` and live `state_change_seq`.
- */
-export function parseAgentGetInfo(stdout: string): {
-  readonly status: PaneStatus | null;
-  readonly stateSeq: string | null;
-} {
-  try {
-    const raw = JSON.parse(stdout) as Record<string, unknown> | null;
-    if (!raw || typeof raw !== "object") return { status: null, stateSeq: null };
-    const result = raw.result && typeof raw.result === "object" ? (raw.result as Record<string, unknown>) : null;
-    const agentObj =
-      result?.agent && typeof result.agent === "object"
-        ? (result.agent as Record<string, unknown>)
-        : raw.agent && typeof raw.agent === "object"
-        ? (raw.agent as Record<string, unknown>)
-        : result ?? raw;
-    const status = normalizeAgentStatusString(agentObj.agent_status ?? agentObj.status ?? agentObj.state);
-    const rawSeq = agentObj.state_change_seq ?? agentObj.stateChangeSeq;
-    const stateSeq =
-      rawSeq !== undefined && rawSeq !== null && String(rawSeq).trim() !== ""
-        ? String(rawSeq).trim()
-        : null;
-    return { status, stateSeq };
-  } catch {
-    return { status: null, stateSeq: null };
-  }
-}
-
-export function parseAgentGetStatus(stdout: string): PaneStatus | null {
-  return parseAgentGetInfo(stdout).status;
-}
 
 /**
  * Builds an exact Herdr key sequence for selecting a numbered menu option:
@@ -437,9 +370,10 @@ function visibleTailLines(visibleText: string, count = 18): string[] {
 }
 
 /**
- * Stricter than `hasVisiblePrompt`, for panes Herdr does NOT report blocked (JND-122): an
- * active menu or [y/N] prompt counts only with a recognized approval header ("approval") or a
- * menu footer hint ("input"), so a normal `>` prompt line or numbered prose stays `null`.
+ * Stricter than `hasVisiblePrompt`, for panes Herdr does NOT report blocked (JND-122). A menu
+ * counts only when it is live (a highlighted option or a menu footer hint), then as "approval"
+ * with a recognized approval header or "input" with a footer hint; a [y/N] prompt counts only on
+ * the last line. A normal `>` prompt line, numbered prose or old command output stays `null`.
  */
 export function classifyVisibleDialog(
   visibleText: string,
@@ -447,12 +381,15 @@ export function classifyVisibleDialog(
 ): "approval" | "input" | null {
   const detected = detectPermissionPromptStyle(visibleText, agent);
   if (!detected.hasVisiblePrompt) return null;
-  const tailJoined = visibleTailLines(visibleText).join("\n");
-  const hasMenu = detected.numberedOptions.length >= 2 || detected.cursorOptions.length >= 2;
-  if (YN_PROMPT_RE.test(tailJoined)) return "approval";
-  if (!hasMenu) return null;
-  if (PROMPT_HEADER_RE.test(tailJoined)) return "approval";
-  return FOOTER_HINT_RE.test(tailJoined) ? "input" : null;
+  const tail = visibleTailLines(visibleText);
+  const tailJoined = tail.join("\n");
+  const hasFooter = FOOTER_HINT_RE.test(tailJoined);
+  const menu = detected.numberedOptions.length >= 2 ? detected.numberedOptions : detected.cursorOptions;
+  if (menu.length >= 2 && (hasFooter || menu.some((o) => o.highlighted))) {
+    if (PROMPT_HEADER_RE.test(tailJoined)) return "approval";
+    return hasFooter ? "input" : null;
+  }
+  return YN_PROMPT_RE.test(tail[tail.length - 1] ?? "") ? "approval" : null;
 }
 
 export function detectPermissionPromptStyle(
@@ -588,7 +525,13 @@ export function resolveEscDisabledRejectKeys(
   detected: DetectedPromptStyle
 ): PermissionInputPlan | null {
   if (detected.numberedOptions.length < 2) return null;
-  if (!ESC_DISABLED_FILE_REVIEW_RE.test(visibleTailLines(visibleText).join("\n"))) return null;
+  // The active dialog's question: first line above the options at or left of their indent.
+  const tail = visibleTailLines(visibleText);
+  const first = detected.numberedOptions[0]!;
+  const indentOf = (l: string) => l.length - l.trimStart().length;
+  const optIndent = indentOf(tail[first.lineIndex] ?? "");
+  const question = tail.slice(0, first.lineIndex).reverse().find((l) => indentOf(l) <= optIndent) ?? "";
+  if (!ESC_DISABLED_FILE_REVIEW_RE.test(question)) return null;
   const reject = detected.numberedOptions.find((o) => DENY_OPTION_RE.test(o.label));
   if (!reject?.num) {
     return { ok: false, error: "Could not identify the reject option on this file review. Answer in the Terminal view." };

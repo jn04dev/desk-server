@@ -34,12 +34,13 @@ type DialogKind = "approval" | "input" | null;
 /**
  * Fail-closed privacy for agy approval dialogs (JND-122): the diff or tool context above an
  * agy approval question (for example a file edit of `~/.ssh/config`) never reaches the snippet,
- * but if it names a sealed path the card is still kept local so remote views redact it.
+ * but if anything on the visible screen names a sealed path the card stays local so remote
+ * views redact it. The whole screen is scanned: a long diff can push its file header far up.
  */
 function agyDialogContextHasSealedPath(visibleText: string): boolean {
-  const tail = stripAnsi(visibleText).split(/\r?\n/).slice(-48);
-  const hasAgyQuestion = tail.some((l) => AGY_APPROVAL_QUESTION_LINE_RE.test(stripBoxBorder(l).trim()));
-  return hasAgyQuestion && containsSealedPathText(tail.join("\n"));
+  const lines = stripAnsi(visibleText).split(/\r?\n/);
+  const hasAgyQuestion = lines.some((l) => AGY_APPROVAL_QUESTION_LINE_RE.test(stripBoxBorder(l).trim()));
+  return hasAgyQuestion && containsSealedPathText(lines.join("\n"));
 }
 
 export interface HerdrPermissionProberApi {

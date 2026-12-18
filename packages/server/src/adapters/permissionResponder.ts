@@ -20,10 +20,10 @@ import {
   hashPermissionPromptFingerprint,
   isDigitFallbackEnterSafe,
   normalizePermissionPromptFingerprint,
-  parseAgentGetInfo,
   readVisiblePaneScreen,
   resolvePermissionInput,
 } from "./permissionKeys.js";
+import { parseAgentGetInfo } from "./herdrAgentInfo.js";
 import { planSelectsAlwaysOption, resolveOptionSelection } from "./permissionOptions.js";
 import {
   createConsumedPromptLedger,

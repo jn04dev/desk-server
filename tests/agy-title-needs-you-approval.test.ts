@@ -570,3 +570,67 @@ describe("JND-122 e2e: Herdr reports idle while agy shows 'Accept this file edit
     expect(JSON.stringify(remote.permissions)).not.toMatch(/\.ssh|\.env|whsec_/);
   });
 });
+
+describe("JND-122 review round 1 hardening", () => {
+  it("keeps the card local when a sealed path sits at the top of a long diff with trailing blank rows", async () => {
+    const longDiff = ["● Edit ~/.ssh/config", ...Array.from({ length: 60 }, (_, i) => `  + line ${i} of the new config`)];
+    const screen = `${fileEditScreen(longDiff, 3)}\n\n\n\n\n`;
+    const { srv } = await startScenario({ status: "idle", title: NEEDS_YOU_TITLE, screens: [screen], readIndex: 0 });
+    const perm = srv.getSnapshot().permissions[0]!;
+    expect(perm.local).toBe(true);
+    expect(perm.promptText).not.toContain(".ssh");
+  });
+
+  it.each([
+    [
+      "approval phrase in prose above a numbered list",
+      ["● Do you want to proceed with these two fixes?", "1. Tighten the parser", "2. Add the test", ">"],
+    ],
+    ["[y/N] in earlier command output", ["● Ran installer: Continue? [y/N] y", "● Installed 3 packages.", ">"]],
+  ])("does not classify %s as a dialog", (_label, lines) => {
+    expect(classifyVisibleDialog(lines.join("\n"), "agy")).toBeNull();
+  });
+
+  it("still classifies a bare [y/N] prompt on the last line as an approval", () => {
+    expect(classifyVisibleDialog("● Overwrite generated file?\nProceed? [y/N]", "agy")).toBe("approval");
+  });
+
+  it("scopes the Esc-disabled reject plan to the active dialog, not older scrollback", () => {
+    const screen = [
+      "● Earlier: Accept this file edit? (answered)",
+      ...ASK_QUESTION_SCREEN.split("\n"),
+    ].join("\n");
+    expect(resolvePermissionInput({ responseText: "deny", visibleText: screen, agent: "agy" })).toMatchObject({
+      ok: true,
+      keys: ["esc"],
+    });
+  });
+
+  it("never lets an agy question inside an indented command hide the real command context", () => {
+    const screen = [
+      "Bash command",
+      "  curl -X DELETE https://api.example.com/prod",
+      "  Allow access to this URL?",
+      "Do you want to proceed?",
+      "❯ 1. Yes",
+      "  2. No",
+      "Enter to confirm · Esc to cancel",
+    ].join("\n");
+    const snippet = extractActiveDialogFallbackText(screen, "fallback") ?? "";
+    expect(snippet.split("\n")[0]).toBe("Bash command");
+    expect(snippet).toContain("curl -X DELETE");
+  });
+
+  it("cuts at an agy question rendered with indentation directly above its options", () => {
+    const screen = [
+      "  + secret diff line",
+      "  Accept this file edit?",
+      "  > 1. Yes, accept this change",
+      "    2. No, reject this change",
+      "  ↑/↓ Navigate · f full diff · ctrl+r Review",
+    ].join("\n");
+    const snippet = extractActiveDialogFallbackText(screen, "fallback") ?? "";
+    expect(snippet.split("\n")[0]).toBe("Accept this file edit?");
+    expect(snippet).not.toContain("secret diff line");
+  });
+});
