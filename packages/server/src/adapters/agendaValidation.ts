@@ -191,11 +191,6 @@ export function validateLinks(
   return links;
 }
 
-/** True when a link points at a live Space that is private (sealed) for remote callers. */
-export function linkTouchesPrivateSpace(link: AgendaLink, privateWorkspaceIds: ReadonlySet<string>): boolean {
-  return link.kind === "space" && privateWorkspaceIds.has(link.target);
-}
-
 export function privateWorkspaceIdsOf(spaces: ReadonlyArray<Space>): Set<string> {
   const ids = new Set<string>();
   for (const s of spaces) if (isSpacePrivateForRemote(s)) ids.add(s.workspaceId);

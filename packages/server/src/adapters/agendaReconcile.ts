@@ -1,5 +1,6 @@
 import { AGENDA_MAX_RECONCILE_ITEMS, type AgendaReconcileRequest } from "@desk-v2/schema";
 import type { AgendaChanges, AgendaEngine, AgendaLiveContext } from "./agendaService.js";
+import type { AgendaRow } from "./agendaStore.js";
 import { AgendaInputError, cleanCurator, cleanSourceRef } from "./agendaValidation.js";
 
 export interface AgendaReconcileCounts {
@@ -67,13 +68,10 @@ export function reconcileAgenda(
       if (payloadParents.get(p.parentSourceRef) !== null) {
         throw new AgendaInputError(400, `'${p.sourceRef}': parent '${p.parentSourceRef}' is itself a sub-task (maximum depth is 1).`);
       }
-    } else {
-      const stored = store.getBySourceRef(p.parentSourceRef);
-      if (!stored) throw new AgendaInputError(400, `'${p.sourceRef}': parent '${p.parentSourceRef}' not found.`);
-      if (stored.parentId !== null) {
-        throw new AgendaInputError(400, `'${p.sourceRef}': parent '${p.parentSourceRef}' is a sub-task (maximum depth is 1).`);
-      }
+    } else if (!store.getBySourceRef(p.parentSourceRef)) {
+      throw new AgendaInputError(400, `'${p.sourceRef}': parent '${p.parentSourceRef}' not found.`);
     }
+    // A stored parent that is now a sub-task (a human reshaped it) is skipped below as a conflict.
   }
 
   const counts = {
@@ -91,6 +89,7 @@ export function reconcileAgenda(
     ...planned.filter((p) => p.parentSourceRef !== null),
   ];
 
+  const conflicted = new Set<string>();
   store.transaction(() => {
     for (const p of ordered) {
       const existing = store.getBySourceRef(p.sourceRef);
@@ -101,6 +100,10 @@ export function reconcileAgenda(
       let parentId: string | null = null;
       if (p.parentSourceRef !== null) {
         const parent = store.getBySourceRef(p.parentSourceRef);
+        if (conflicted.has(p.parentSourceRef)) {
+          counts.skippedConflicts++;
+          continue;
+        }
         if (!parent || parent.dismissedAt !== null) {
           counts.skippedTombstoned++;
           continue;
@@ -114,11 +117,12 @@ export function reconcileAgenda(
       }
       let res: ReturnType<AgendaEngine["applyUpsert"]>;
       try {
-        res = engine.applyUpsert(existing, { ...p.changes, parentId }, caller, { sourceRef: p.sourceRef });
+        res = engine.applyUpsert(existing, { ...p.changes, parentId }, caller, { sourceRef: p.sourceRef }, ctx);
       } catch (err) {
         // A hierarchy conflict (objective with sub-tasks cannot be demoted) or a full agenda: applyUpsert
         // throws before writing, so skip this item rather than abort the whole batch.
         if (err instanceof AgendaInputError && err.status === 409) {
+          conflicted.add(p.sourceRef);
           counts.skippedConflicts++;
           continue;
         }
@@ -133,19 +137,23 @@ export function reconcileAgenda(
     if (req.pruneMissingAgentItems === true) {
       const seen = new Set(planned.map((p) => p.sourceRef));
       const ts = engine.now();
-      for (const row of store.list()) {
-        if (
-          row.owner === "agent" &&
-          row.curator === curator &&
-          row.sourceRef !== null &&
-          !seen.has(row.sourceRef) &&
-          row.userEditedAt === null &&
-          row.dismissedAt === null &&
-          row.status !== "done"
-        ) {
-          store.put({ ...row, status: "done", updatedAt: ts });
-          counts.pruned++;
-        }
+      const prunable = (row: AgendaRow) =>
+        row.owner === "agent" &&
+        row.curator === curator &&
+        row.sourceRef !== null &&
+        !seen.has(row.sourceRef) &&
+        row.userEditedAt === null &&
+        row.dismissedAt === null &&
+        row.status !== "done";
+      const finished = (row: AgendaRow) => row.dismissedAt !== null || row.status === "done";
+      // An objective is only closed when every still-active sub-task would be pruned with it, so pruning never
+      // hides a user's, another curator's, or a still-listed sub-task under a done objective.
+      const victims = store
+        .list()
+        .filter((row) => prunable(row) && (row.parentId !== null || store.childrenOf(row.id).every((c) => finished(c) || prunable(c))));
+      for (const row of victims) {
+        store.put({ ...row, status: "done", updatedAt: ts });
+        counts.pruned++;
       }
     }
   });

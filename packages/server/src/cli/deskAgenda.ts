@@ -240,7 +240,7 @@ export async function runDeskAgenda(argv: ReadonlyArray<string>, io: DeskAgendaI
       if (!asJson) io.err(`desk-agenda: ${j.error ?? `request failed (HTTP ${r.status})`}`);
       if (j.skippedByUserOverride) io.err("desk-agenda: skipped, the user edited this item (use --force to override).");
       if (j.skippedTombstoned) io.err("desk-agenda: skipped, the user dismissed this item.");
-      return r.status === 409 ? 3 : 1;
+      return r.status === 409 && (j.skippedByUserOverride || j.skippedTombstoned) ? 3 : 1;
     }
     if (!asJson) {
       if (j.item) io.out(`${j.created ? "created" : j.changed ? "updated" : "unchanged"} ${j.item.id}  ${j.item.title}`);
@@ -262,6 +262,9 @@ export async function runDeskAgenda(argv: ReadonlyArray<string>, io: DeskAgendaI
       return 0;
     }
     if (extra.length > 0) throw new UsageError(`unexpected argument '${extra[0]}'.`);
+    if ((command === "list" || command === "reconcile") && ref !== undefined) {
+      throw new UsageError(`unexpected argument '${ref}'.`);
+    }
     const allowed = command ? COMMAND_FLAGS[command] : undefined;
     if (allowed) {
       for (const name of a.flags.keys()) {

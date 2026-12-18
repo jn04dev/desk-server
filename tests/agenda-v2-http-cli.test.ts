@@ -593,6 +593,9 @@ describe("desk-agenda CLI", () => {
     const removed = await run(["remove", subId]);
     expect(removed.code).toBe(0);
     expect(removed.out[0]).toBe(`removed ${subId}`);
+    const liveSubId = p.agenda.getSummary({ spaces: [] }, { includeDone: true }).items.find((i) => i.title === "From stdin")!.id;
+    const tooDeep = await run(["upsert", "--title", "Too deep", "--parent", liveSubId]);
+    expect(tooDeep.code).toBe(1); // a hierarchy 409 is not a user-override refusal
     const refused = await run(["remove", "linear:JND-125"]);
     expect(refused.code).toBe(3);
     expect(refused.err.join("\n")).toMatch(/user edited/);
@@ -634,6 +637,8 @@ describe("desk-agenda CLI", () => {
       ["upsert", "--title", "x", "--local=false"],
       ["list", "--hard"],
       ["done", "a", "--source-ref", "b"],
+      ["list", "stray"],
+      ["reconcile", "stray", "--file", "x.json"],
     ]) {
       const r = makeIo({ env: { DESK_PORT: "8765" }, fetch: (async () => new Response("{}")) as typeof fetch });
       expect(await runDeskAgenda(argv, r.io)).toBe(2);

@@ -65,13 +65,14 @@ Every change is published at once to both listeners' snapshots and over the WebS
 }
 ```
 
-The whole payload is validated first (at most 300 items, unique `sourceRef`s, parents in the payload or already stored, depth 1); an invalid payload writes nothing. Objectives are then upserted before sub-tasks in one SQLite transaction. With `pruneMissingAgentItems`, this curator's agent-owned, never-user-edited, non-tombstoned items missing from the payload are marked `done` (never deleted). Response: `{ ok, created, updated, unchanged, skippedUserEdited, skippedTombstoned, skippedConflicts, pruned }`. An item whose hierarchy a human reshaped (its parent is now a sub-task, or it would demote an objective that has sub-tasks) is skipped and counted in `skippedConflicts` rather than aborting the batch. Running the same payload twice reports everything `unchanged`.
+The whole payload is validated first (at most 300 items, unique `sourceRef`s, parents in the payload or already stored, depth 1); an invalid payload writes nothing. Objectives are then upserted before sub-tasks in one SQLite transaction. With `pruneMissingAgentItems`, this curator's agent-owned, never-user-edited, non-tombstoned items missing from the payload are marked `done` (never deleted); an objective is only closed when every active sub-task under it would be pruned too. Response: `{ ok, created, updated, unchanged, skippedUserEdited, skippedTombstoned, skippedConflicts, pruned }`. An item whose hierarchy a human reshaped (its parent is now a sub-task, or it would demote an objective that has sub-tasks) is skipped and counted in `skippedConflicts` rather than aborting the batch. Running the same payload twice reports everything `unchanged`.
 
 ## Privacy model
 
 - `file` links pass `normalizePreviewInputPath` and `isDenylistedPreviewPath`: sealed paths (`.ssh`, `Health`, `Tax`, `.env*`, private keys, ...) and `..` traversal are refused with 403. Files matching user `privacy.privatePathPatterns` are accepted but make the item `local`.
 - `url` links, and `linear` links that are not a bare issue key (`JND-125`), must be `http://` or `https://` after `sanitizeExternalUrl`; `javascript:`, `file:`, `data:` and the rest are refused.
-- `local` is computed live from Spaces. A sealed Space that briefly disappears from Herdr keeps its items local until it is seen non-sealed again.
+- `local` is computed live from Spaces and fails closed, like `isSpacePrivateForRemote`: an item tied to or linking a Space that is sealed, or not live right now (closed, Herdr offline, just after a restart), counts as local until that Space is seen live and unsealed.
+- An agent writing to a user-edited private item may refresh its `space` and `links` only while the item stays private; a change that would un-hide it is kept back and reported in `protectedFields` (unless `force`).
 - `local` is also recomputed live for file links matching `privacy.privatePathPatterns`, so `local: false` can never un-hide such an item.
 - A **locked remote caller** (`redactAgendaForRemote`, `redactAgendaItemLinksForRemote`): never sees `local` items, items tied to or linking a private Space, or sub-tasks of hidden objectives; gets file links stripped from every response (lists, single items, mutation results); cannot read (404) or mutate (403 `locked`) hidden items, with the upsert target resolved exactly as the write resolves it; cannot add file links, set `local`, target a private Space (including a sealed Space that is briefly absent), parent under a hidden objective, or dismiss, restore or delete an objective whose cascade would reach a hidden sub-task (in the 1.5.x bridge such an objective counts as local); and cannot call `reconcile`. Remote callers are always treated as humans.
 
@@ -97,7 +98,7 @@ desk-agenda remove linear:JND-125#cli [--as-user] [--hard]
 desk-agenda reconcile --file today.json     # or --file - for stdin
 ```
 
-Exit codes: 0 success (protected fields kept are reported on stderr), 1 request failed or server unreachable, 2 usage error, 3 refused because the user edited or dismissed the item.
+Exit codes: 0 success (protected fields kept are reported on stderr), 1 request failed or server unreachable, 2 usage error (including unknown flags), 3 refused because the user edited or dismissed the item.
 
 ## Curation profiles
 

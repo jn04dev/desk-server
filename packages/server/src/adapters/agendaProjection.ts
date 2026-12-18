@@ -6,7 +6,6 @@ import type {
   Space,
 } from "@desk-v2/schema";
 import type { AgendaRow } from "./agendaStore.js";
-import { linkTouchesPrivateSpace } from "./agendaValidation.js";
 
 /** Snapshot budget for `DeskSnapshot.agenda` (the whole WS snapshot is capped at ~380 KB). */
 export const AGENDA_SNAPSHOT_MAX_BYTES = 96 * 1024;
@@ -20,38 +19,43 @@ export function isActiveStatus(status: AgendaItemStatus): boolean {
 }
 
 export interface AgendaPrivacyView {
+  /** Labels of the live Spaces, by workspace id. */
   readonly labels: ReadonlyMap<string, string>;
-  /** Live private workspace ids, plus ids last seen private while their Space is temporarily absent. */
+  /** Live Spaces that are sealed (`isSpacePrivateForRemote`). */
   readonly privateIds: ReadonlySet<string>;
   /** True when a file link target matches the user's `privacy.privatePathPatterns`. */
   readonly filePrivate?: (target: string) => boolean;
 }
 
-/**
- * Remembers which workspace ids were last seen private, so an item tied to a sealed Space stays local
- * while that Space is briefly missing from Herdr (fail closed), without permanently tainting a Space
- * that is no longer sealed.
- */
-export function createAgendaPrivacyTracker(
+export function buildAgendaPrivacyView(
+  spaces: ReadonlyArray<Space>,
+  privateLive: ReadonlySet<string>,
   filePrivate?: (target: string) => boolean
-): (spaces: ReadonlyArray<Space>, privateLive: ReadonlySet<string>) => AgendaPrivacyView {
-  const lastSeenPrivate = new Set<string>();
-  return (spaces, privateLive) => {
-    const labels = new Map<string, string>();
-    for (const s of spaces) {
-      labels.set(s.workspaceId, s.label);
-      if (privateLive.has(s.workspaceId)) lastSeenPrivate.add(s.workspaceId);
-      else lastSeenPrivate.delete(s.workspaceId);
-    }
-    return { labels, privateIds: new Set([...privateLive, ...lastSeenPrivate]), filePrivate };
-  };
+): AgendaPrivacyView {
+  return { labels: new Map(spaces.map((s) => [s.workspaceId, s.label])), privateIds: privateLive, filePrivate };
+}
+
+/**
+ * Fail closed like `isSpacePrivateForRemote(undefined)`: a workspace that is sealed, or not live right now
+ * (closed, Herdr offline, or just after a restart), counts as private, so its items never reach a locked
+ * remote caller until the Space is seen live and unsealed.
+ */
+export function isWorkspacePrivate(view: AgendaPrivacyView, workspaceId: string): boolean {
+  return view.privateIds.has(workspaceId) || !view.labels.has(workspaceId);
+}
+
+/** Live privacy of a stored row: explicit flag, private/absent Space, private/absent Space link, private file path. */
+export function isRowLocal(row: Pick<AgendaRow, "localFlag" | "spaceId" | "links">, view: AgendaPrivacyView): boolean {
+  if (row.localFlag) return true;
+  if (row.spaceId !== null && isWorkspacePrivate(view, row.spaceId)) return true;
+  return row.links.some(
+    (l) =>
+      (l.kind === "space" && isWorkspacePrivate(view, l.target)) ||
+      (l.kind === "file" && view.filePrivate?.(l.target) === true)
+  );
 }
 
 export function toAgendaItem(row: AgendaRow, view: AgendaPrivacyView, compact: boolean): AgendaItem {
-  const spacePrivate = Boolean(row.spaceId && view.privateIds.has(row.spaceId));
-  const linkPrivate = row.links.some(
-    (l) => linkTouchesPrivateSpace(l, view.privateIds) || (l.kind === "file" && view.filePrivate?.(l.target) === true)
-  );
   return {
     id: row.id,
     parentId: row.parentId,
@@ -74,7 +78,7 @@ export function toAgendaItem(row: AgendaRow, view: AgendaPrivacyView, compact: b
     sourceRef: row.sourceRef,
     userEditedAt: row.userEditedAt,
     dismissedAt: row.dismissedAt,
-    local: row.localFlag || spacePrivate || linkPrivate,
+    local: isRowLocal(row, view),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };

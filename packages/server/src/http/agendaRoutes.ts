@@ -99,7 +99,7 @@ export function registerAgendaRoutes(
       const isPrivateRef = (ref: string | null | undefined) => {
         try {
           const id = resolveSpaceRef(ref, spaces);
-          return id !== null && privateIds.has(id);
+          return id !== null && agenda.isWorkspacePrivate(id, liveCtx());
         } catch {
           return false;
         }

@@ -17,7 +17,9 @@ import { isPrivatePath } from "../privacy.js";
 import { isDenylistedPreviewPath } from "./filePreview.js";
 import {
   buildAgendaSummary,
-  createAgendaPrivacyTracker,
+  buildAgendaPrivacyView,
+  isRowLocal,
+  isWorkspacePrivate,
   projectAgendaToReviewQueue,
   toAgendaItem,
   type AgendaPrivacyView,
@@ -112,8 +114,10 @@ export interface AgendaServiceApi {
   ) =>
     | { readonly ok: true; readonly item: AgendaItem | null }
     | { readonly ok: false; readonly status: 400 | 403 | 404 | 409; readonly error: string };
-  /** Private workspace ids including sealed Spaces that are briefly absent (fail closed). */
+  /** Live sealed workspace ids. */
   readonly privateWorkspaceIds: (ctx: AgendaLiveContext) => ReadonlySet<string>;
+  /** Fail closed: sealed, or not a live Space right now. */
+  readonly isWorkspacePrivate: (workspaceId: string, ctx: AgendaLiveContext) => boolean;
   /** The item plus its sub-tasks (what a dismiss or delete cascades to). */
   readonly getFamily: (ref: string, ctx: AgendaLiveContext) => AgendaItem[];
   readonly upsert: (req: AgendaUpsertRequest, ctx: AgendaLiveContext, caller: AgendaCaller) => AgendaMutationResult;
@@ -153,12 +157,17 @@ export interface AgendaEngine {
     existing: AgendaRow | null,
     changes: AgendaChanges,
     caller: AgendaCaller,
-    meta: { readonly sourceRef: string | null }
+    meta: { readonly sourceRef: string | null },
+    ctx: AgendaLiveContext
   ) => { row: AgendaRow; created: boolean; changed: boolean; protectedFields: string[] };
 }
 
 /** Report protected fields by their API names. */
-const PUBLIC_FIELD_NAMES: Partial<Record<keyof AgendaChanges, string>> = { localFlag: "local", parentId: "parent" };
+const PUBLIC_FIELD_NAMES: Partial<Record<keyof AgendaChanges, string>> = {
+  localFlag: "local",
+  parentId: "parent",
+  spaceId: "space",
+};
 
 function legacySubtitle(raw: string | null | undefined): string | null {
   try {
@@ -194,10 +203,10 @@ export function createAgendaService(opts: {
     filePrivateCache.set(target, result);
     return result;
   };
-  const trackPrivacy = createAgendaPrivacyTracker(patterns.length > 0 ? filePrivate : undefined);
+  const filePrivateOrNone = patterns.length > 0 ? filePrivate : undefined;
   const now = () => new Date(clock()).toISOString();
   const viewOf = (ctx: AgendaLiveContext): AgendaPrivacyView =>
-    trackPrivacy(ctx.spaces, privateWorkspaceIdsOf(ctx.spaces));
+    buildAgendaPrivacyView(ctx.spaces, privateWorkspaceIdsOf(ctx.spaces), filePrivateOrNone);
 
   const resolveRow = (ref: string): AgendaRow | null => {
     const key = ref.trim();
@@ -275,7 +284,7 @@ export function createAgendaService(opts: {
     store.remove([victim.id, ...store.childrenOf(victim.id).map((c) => c.id)]);
   };
 
-  const applyUpsert: AgendaEngine["applyUpsert"] = (existing, changes, caller, meta) => {
+  const applyUpsert: AgendaEngine["applyUpsert"] = (existing, changes, caller, meta, ctx) => {
     const ts = now();
     if (!existing) {
       if (changes.title === undefined) throw new AgendaInputError(400, "Title is required to create an item.");
@@ -329,6 +338,21 @@ export function createAgendaService(opts: {
       if (owner && owner.id !== existing.id) throw new AgendaInputError(409, "sourceRef already belongs to another item.");
       next.sourceRef = meta.sourceRef;
       changed = true;
+    }
+    // An agent may refresh space/links on a user-edited item, but never in a way that un-hides it.
+    if (blocked && changed) {
+      const view = viewOf(ctx);
+      if (isRowLocal(existing, view) && !isRowLocal(next as unknown as AgendaRow, view)) {
+        for (const key of ["spaceId", "links"] as const) {
+          if (!sameValue(next[key], existing[key])) {
+            next[key] = existing[key];
+            protectedFields.push(PUBLIC_FIELD_NAMES[key] ?? key);
+          }
+        }
+        changed = Object.keys(next).some(
+          (k) => k !== "updatedAt" && !sameValue(next[k], existing[k as keyof AgendaRow])
+        );
+      }
     }
     if (!changed) return { row: existing, created: false, changed: false, protectedFields };
     const parentId = (next.parentId as string | null) ?? null;
@@ -421,7 +445,7 @@ export function createAgendaService(opts: {
       }
       const res = store.transaction(() => {
         if (existing && existing.dismissedAt !== null) setDismissed(existing, false, ctx);
-        return applyUpsert(existing ? store.get(existing.id) : null, changes, caller, { sourceRef });
+        return applyUpsert(existing ? store.get(existing.id) : null, changes, caller, { sourceRef }, ctx);
       });
       return ok(res.row, ctx, {
         created: res.created,
@@ -452,7 +476,7 @@ export function createAgendaService(opts: {
           setDismissed(row, false, ctx);
           restored = true;
         }
-        const res = applyUpsert(store.get(row.id), changes, caller, { sourceRef: null });
+        const res = applyUpsert(store.get(row.id), changes, caller, { sourceRef: null }, ctx);
         if (req.dismissed === true) setDismissed(store.get(row.id)!, true, ctx);
         return ok(store.get(row.id), ctx, {
           changed: res.changed || restored || req.dismissed === true,
@@ -572,6 +596,7 @@ export function createAgendaService(opts: {
       }
     },
     privateWorkspaceIds: (ctx) => viewOf(ctx).privateIds,
+    isWorkspacePrivate: (workspaceId, ctx) => isWorkspacePrivate(viewOf(ctx), workspaceId),
     getFamily: (ref, ctx) => {
       const row = resolveRow(ref);
       if (!row) return [];

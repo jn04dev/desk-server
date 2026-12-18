@@ -352,6 +352,35 @@ describe("Agenda v2 hierarchy, validation and sanitization", () => {
     expect(svc.getItem(privItem.id, withoutAurora)!.local).toBe(true);
     const auroraOpen = { spaces: fixture.spaces };
     expect(svc.getItem(privItem.id, auroraOpen)!.local).toBe(false);
+
+    // Neon R3: fail closed for any Space that is not live (closed, Herdr offline, right after a restart)
+    const normal = svc.getSummary(ctx).items.find((i) => i.title === "Normal")!;
+    expect(svc.getItem(normal.id, { spaces: [] })!.local).toBe(true);
+    expect(svc.getItem(normal.id, ctx)!.local).toBe(false);
+  });
+
+  it("never lets an agent un-hide a user-edited private item by rewriting its space or links (Neon R3)", () => {
+    const svc = makeService();
+    const item = upsertOk(svc, { title: "Sealed by user", sourceRef: "vault:sealed", space: "w2B" }, USER);
+    expect(item.local).toBe(true);
+    const res = mustOk(
+      svc.upsert(
+        { sourceRef: "vault:sealed", title: "Sealed by user", space: "w3A", links: [{ kind: "url", target: "https://e.x/a" }] },
+        ctx,
+        AGENT
+      )
+    );
+    expect(res.skippedByUserOverride).toBe(true);
+    expect([...res.protectedFields!].sort()).toEqual(["links", "space"]);
+    expect(svc.getItem("vault:sealed", ctx)).toMatchObject({ spaceId: "w2B", local: true, links: [] });
+    // Changes that keep it private still apply
+    const ok2 = mustOk(
+      svc.upsert({ sourceRef: "vault:sealed", title: "Sealed by user", links: [{ kind: "url", target: "https://e.x/b" }] }, ctx, AGENT)
+    );
+    expect(ok2.changed).toBe(true);
+    expect(svc.getItem("vault:sealed", ctx)!.links).toHaveLength(1);
+    // With force, the agent may move it
+    expect(mustOk(svc.patch("vault:sealed", { space: "w3A" }, ctx, { actor: "agent", force: true })).item!.local).toBe(false);
   });
 });
 
@@ -553,6 +582,51 @@ describe("Agenda v2 reconcile", () => {
     expect(svc.getItem("p#1", ctx)).toBeNull();
     expect(svc.getItem("q", ctx)!.parentId).toBeNull();
     expect(svc.getItem("new", ctx)).not.toBeNull();
+  });
+
+  it("prunes an objective only when every active sub-task would be pruned with it (Neon R3)", () => {
+    const svc = makeService();
+    mustOk(
+      svc.reconcile(
+        {
+          curator: "athena",
+          items: [
+            { sourceRef: "keep-me", title: "Has user sub-task" },
+            { sourceRef: "close-me", title: "Only agent sub-tasks" },
+            { sourceRef: "close-me#1", parentSourceRef: "close-me", title: "Agent sub" },
+          ],
+        },
+        ctx
+      )
+    );
+    upsertOk(svc, { title: "User sub-task", parent: "keep-me" }, USER);
+    const res = mustOk(svc.reconcile({ curator: "athena", pruneMissingAgentItems: true, items: [] }, ctx));
+    expect(res.pruned).toBe(2);
+    expect(svc.getItem("keep-me", ctx)!.status).toBe("open");
+    expect(svc.getItem("close-me", ctx)!.status).toBe("done");
+    expect(svc.getItem("close-me#1", ctx)!.status).toBe("done");
+    expect(svc.getSummary(ctx).items.map((i) => i.title)).toEqual(["Has user sub-task", "User sub-task"]);
+  });
+
+  it("skips (not aborts) a partial reconcile whose stored parent a human demoted, and children of conflicted parents", () => {
+    const svc = makeService();
+    mustOk(svc.reconcile({ curator: "athena", items: [{ sourceRef: "p", title: "P" }] }, ctx));
+    const x = upsertOk(svc, { title: "X" }, USER);
+    mustOk(svc.patch("p", { parent: x.id }, ctx, USER));
+    const partial = mustOk(
+      svc.reconcile({ curator: "athena", items: [{ sourceRef: "p#1", parentSourceRef: "p", title: "Child" }] }, ctx)
+    );
+    expect(partial).toMatchObject({ created: 0, skippedConflicts: 1 });
+
+    const full = makeService();
+    for (let i = 0; i < 1000; i++) upsertOk(full, { title: `Open ${i}` });
+    const res = mustOk(
+      full.reconcile(
+        { curator: "athena", items: [{ sourceRef: "n", title: "N" }, { sourceRef: "n#1", parentSourceRef: "n", title: "N1" }] },
+        ctx
+      )
+    );
+    expect(res).toMatchObject({ created: 0, skippedConflicts: 2, skippedTombstoned: 0 });
   });
 
   it("validates the whole payload first: invalid items, duplicates, depth-2 parents or missing parents write nothing", () => {
