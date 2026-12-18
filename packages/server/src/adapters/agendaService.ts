@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
 import os from "node:os";
-import path from "node:path";
 import type {
   AgendaActor,
   AgendaItem,
@@ -14,7 +13,6 @@ import type {
   Space,
 } from "@desk-v2/schema";
 import { isPrivatePath } from "../privacy.js";
-import { isDenylistedPreviewPath } from "./filePreview.js";
 import {
   buildAgendaSummary,
   buildAgendaPrivacyView,
@@ -477,9 +475,10 @@ export function createAgendaService(opts: {
           restored = true;
         }
         const res = applyUpsert(store.get(row.id), changes, caller, { sourceRef: null }, ctx);
-        if (req.dismissed === true) setDismissed(store.get(row.id)!, true, ctx);
+        const dismissing = req.dismissed === true && store.get(row.id)!.dismissedAt === null;
+        if (dismissing) setDismissed(store.get(row.id)!, true, ctx);
         return ok(store.get(row.id), ctx, {
-          changed: res.changed || restored || req.dismissed === true,
+          changed: res.changed || restored || dismissing,
           ...(res.protectedFields.length > 0
             ? { skippedByUserOverride: true, protectedFields: res.protectedFields }
             : {}),
@@ -545,7 +544,13 @@ export function createAgendaService(opts: {
   const importLegacyManualItem: AgendaServiceApi["importLegacyManualItem"] = (item) => {
     if (store.get(item.id)) return false;
     const ts = Number.isFinite(Date.parse(item.updatedAt)) ? item.updatedAt : now();
-    const linkPath = item.linkPath && !isDenylistedPreviewPath(item.linkPath) ? item.linkPath : null;
+    let links: AgendaLink[] = [];
+    try {
+      // Same normalization + sealed-path check as any agenda file link; a bad legacy path is dropped.
+      if (item.linkPath) links = validateLinks([{ kind: "file", target: item.linkPath }], policy, []);
+    } catch {
+      links = [];
+    }
     let title: string;
     try {
       title = cleanTitle(item.title);
@@ -566,9 +571,7 @@ export function createAgendaService(opts: {
       owner: "user",
       curator: "user",
       spaceId: item.spaceId ?? null,
-      links: linkPath
-        ? [{ id: "lnk-legacy", label: path.basename(linkPath) || linkPath, kind: "file", target: linkPath }]
-        : [],
+      links,
       sourceRef: null,
       userEditedAt: ts,
       dismissedAt: item.status === "dismissed" ? ts : null,

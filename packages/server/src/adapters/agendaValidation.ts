@@ -76,10 +76,12 @@ export function cleanDetails(raw: string | null | undefined): string | null {
   if (!normalized) return null;
   const bad = refuseControlChars(normalized);
   if (bad) throw new AgendaInputError(400, `Details contain ${bad}.`);
-  if (Buffer.byteLength(normalized, "utf8") > AGENDA_MAX_DETAILS_BYTES) {
+  // Checked after redaction too: redaction markers can make the stored text longer than the input.
+  const sanitized = sanitizeForDisplay(normalized);
+  if (Math.max(Buffer.byteLength(normalized, "utf8"), Buffer.byteLength(sanitized, "utf8")) > AGENDA_MAX_DETAILS_BYTES) {
     throw new AgendaInputError(400, `Details must be at most ${AGENDA_MAX_DETAILS_BYTES} bytes.`);
   }
-  return sanitizeForDisplay(normalized);
+  return sanitized;
 }
 
 export function cleanSourceRef(raw: string | null | undefined): string | null {

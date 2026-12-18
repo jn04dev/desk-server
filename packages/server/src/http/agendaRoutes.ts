@@ -157,12 +157,14 @@ export function registerAgendaRoutes(
   });
 
   app.post("/api/agenda/items", async (c) => {
-    const a = access(c);
     const body = await readJsonBounded(c.req.raw, MAX_ITEM_BODY_BYTES);
     if (!body.ok) return c.json({ ok: false, error: "Valid JSON agenda item body is required." }, body.status);
     const decoded = Schema.decodeUnknownEither(AgendaUpsertRequest)(body.value);
     if (decoded._tag === "Left") return c.json({ ok: false, error: "Invalid agenda item payload." }, 400);
     const req = decoded.right;
+    // Access is evaluated only after the body has arrived, in the same event-loop turn as the write,
+    // so a slow body cannot carry an expired unlock or a stale sealed-Space list into the mutation.
+    const a = access(c);
     if (a.locked) {
       // Resolve the target exactly as the service will, so the gate and the write can never disagree.
       const target = agenda.findUpsertTarget(req, liveCtx());
@@ -175,13 +177,13 @@ export function registerAgendaRoutes(
   });
 
   app.patch("/api/agenda/items/:ref", async (c) => {
-    const a = access(c);
     const ref = itemRef(c);
     const body = await readJsonBounded(c.req.raw, MAX_ITEM_BODY_BYTES);
     if (!body.ok) return c.json({ ok: false, error: "Valid JSON patch body is required." }, body.status);
     const decoded = Schema.decodeUnknownEither(AgendaPatchRequest)(body.value);
     if (decoded._tag === "Left") return c.json({ ok: false, error: "Invalid agenda patch payload." }, 400);
     const req = decoded.right;
+    const a = access(c); // after the body: see POST above
     if (a.locked) {
       const existing = agenda.getItem(ref, liveCtx());
       if (!existing) return c.json({ ok: false, error: "Agenda item not found." }, 404);

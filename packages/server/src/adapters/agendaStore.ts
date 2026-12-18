@@ -184,6 +184,11 @@ export function createAgendaStore(db: DatabaseSync | null): AgendaStoreApi {
   const bySourceRef = new Map<string, string>();
   let revision = 0;
   let inTransaction = false;
+  let wroteInTransaction = false;
+  const bump = () => {
+    if (inTransaction) wroteInTransaction = true;
+    else revision++;
+  };
 
   let upsertStmt: StatementSync | null = null;
   let deleteStmt: StatementSync | null = null;
@@ -225,7 +230,7 @@ export function createAgendaStore(db: DatabaseSync | null): AgendaStoreApi {
     upsertStmt?.run(...rowParams(row));
     if (prev?.sourceRef && prev.sourceRef !== row.sourceRef) bySourceRef.delete(prev.sourceRef);
     indexRow(row);
-    if (!inTransaction) revision++;
+    bump();
   };
 
   const remove = (ids: ReadonlyArray<string>) => {
@@ -236,7 +241,7 @@ export function createAgendaStore(db: DatabaseSync | null): AgendaStoreApi {
       cache.delete(id);
       if (prev.sourceRef) bySourceRef.delete(prev.sourceRef);
     }
-    if (!inTransaction) revision++;
+    bump();
   };
 
   const transaction = <T>(fn: () => T): T => {
@@ -260,7 +265,9 @@ export function createAgendaStore(db: DatabaseSync | null): AgendaStoreApi {
       throw err;
     } finally {
       inTransaction = false;
-      revision++;
+      // Only a transaction that wrote invalidates the memoized summary.
+      if (wroteInTransaction) revision++;
+      wroteInTransaction = false;
     }
   };
 

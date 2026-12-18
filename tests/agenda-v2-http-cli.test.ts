@@ -510,6 +510,47 @@ describe("Agenda v2 HTTP API (remote port privacy)", () => {
   });
 });
 
+describe("Agenda v2 HTTP API (remote access is checked after the body arrives)", () => {
+  it("refuses a remote write whose local unlock was revoked while the request body was still streaming (Neon R4)", async () => {
+    const p = await startPair();
+    const created = await fetch(`${p.localUrl}/api/agenda/items`, {
+      method: "POST",
+      headers: p.localHeaders,
+      body: JSON.stringify({ title: "Sealed objective", space: "w2B", actor: "agent" }),
+    });
+    const priv = (await json(created)).item;
+    const unlock = await fetch(`${p.remoteUrl}/api/local-unlock`, {
+      method: "POST",
+      headers: p.remoteHeaders,
+      body: JSON.stringify({ localUnlockSecret: p.unlockSecret }),
+    });
+    const { localUnlockToken } = await json(unlock);
+    const body = JSON.stringify({ status: "waiting" });
+    let sendRest!: () => void;
+    const stream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        ctrl.enqueue(new TextEncoder().encode(body.slice(0, 5)));
+        sendRest = () => {
+          ctrl.enqueue(new TextEncoder().encode(body.slice(5)));
+          ctrl.close();
+        };
+      },
+    });
+    const pending = fetch(`${p.remoteUrl}/api/agenda/items/${priv.id}`, {
+      method: "PATCH",
+      headers: { ...p.remoteHeaders, "X-Desk-Local-Unlock": localUnlockToken },
+      body: stream,
+      duplex: "half",
+    } as RequestInit);
+    await new Promise((r) => setTimeout(r, 150));
+    p.remote.sweepRevokedSessions("dev-agenda-1");
+    sendRest();
+    const res = await pending;
+    expect([401, 403]).toContain(res.status);
+    expect(p.agenda.getItem(priv.id, { spaces: p.local.getSnapshot().spaces, decisions: [], permissions: [] })!.status).toBe("open");
+  });
+});
+
 function makeIo(overrides: Partial<DeskAgendaIo> = {}) {
   const out: string[] = [];
   const err: string[] = [];

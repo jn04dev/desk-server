@@ -463,6 +463,10 @@ describe("Agenda v2 idempotent upserts, user overrides and tombstones", () => {
     expect(svc.getItem(sub.id, ctx)!.dismissedAt).not.toBeNull();
     expect(svc.getSummary(ctx).items).toHaveLength(0);
     expect(svc.getSummary(ctx, { includeDismissed: true }).items).toHaveLength(2);
+    // Re-dismissing a dismissed item is a no-op: no change reported, so nothing is published (Neon R4)
+    const rev = svc.revision();
+    expect(mustOk(svc.patch(obj.id, { dismissed: true }, ctx, USER)).changed).toBe(false);
+    expect(svc.revision()).toBe(rev);
 
     for (const caller of [AGENT, { actor: "agent" as const, force: true }]) {
       const res = mustOk(svc.upsert({ title: "Resurrected?", sourceRef: "vault:old", status: "open" }, ctx, caller));
@@ -752,6 +756,8 @@ describe("Agenda v2 <-> Desk 1.5.x review queue bridge", () => {
           { id: "task-legacy1", title: "Legacy task", status: "open", priority: "high", updatedAt: "2026-12-17T10:00:00.000Z", local: false },
           { id: "task-legacy2", title: "Legacy done", status: "done", updatedAt: "2026-12-17T10:00:00.000Z", local: false },
           { id: "task-legacy3", title: "Bad subtitle", subtitle: "bell\u0007", status: "open", updatedAt: "2026-12-17T10:00:00.000Z", local: true },
+          { id: "task-legacy4", title: "Sealed link", linkPath: "~/notes/../.ssh/id_rsa", status: "open", updatedAt: "2026-12-17T10:00:00.000Z", local: false },
+          { id: "task-legacy5", title: "Home link", linkPath: "~/notes/plan.md", status: "open", updatedAt: "2026-12-17T10:00:00.000Z", local: false },
         ],
         overrides: {},
       }),
@@ -769,6 +775,9 @@ describe("Agenda v2 <-> Desk 1.5.x review queue bridge", () => {
     expect(legacy).toMatchObject({ kind: "objective", owner: "user", horizon: "today", priority: "high" });
     expect(legacy.userEditedAt).not.toBeNull();
     expect(agenda.getItem("task-legacy3", ctx)).toMatchObject({ subtitle: null, local: true });
+    // Legacy file links get the same normalization and sealed-path check as any agenda link.
+    expect(agenda.getItem("task-legacy4", ctx)!.links).toEqual([]);
+    expect(agenda.getItem("task-legacy5", ctx)!.links).toMatchObject([{ kind: "file", target: path.join(dir, "notes", "plan.md") }]);
 
     // Recreating the service (restart) does not duplicate anything
     const rq2 = createReviewQueueService({ stateDir, agenda, weeklyReportsDir: "", clock: () => now, homeDir: dir });
