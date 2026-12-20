@@ -43,7 +43,7 @@ import {
 } from "./nativeCliAudio.js";
 import { createNativeCliController, type NativeCliController } from "./nativeCliController.js";
 import type { VoiceDiagnosticsLogger } from "./voiceDiagnostics.js";
-import { formatStaleAgyVoiceError } from "./staleAgyGuard.js";
+import { AUDIO_ROUTE_BUSY_ERROR, formatStaleAgyVoiceError, voiceRejection } from "./voiceErrors.js";
 
 export { createNativeCliController, type NativeCliController };
 
@@ -66,7 +66,6 @@ export {
   recoverStaleAudioStateDetailed,
   resamplePcm16Mono,
   restoreMacAudioRoute,
-  ROUTER_AGY_VOICE_ERROR,
   validateNativeCliTarget,
   withAudioRouteFileLock,
   writeAudioInputSticky,
@@ -324,9 +323,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
             payload: { sessionId: ctx.sessionId, targetPaneId: target.paneId, privateMacCall: true },
             level: "warn",
           });
-          throw new Error(
-            "Live Voice is already active on your Mac in a private Space. Hang up on the Mac first."
-          );
+          throw new Error(voiceRejection.privateMacVoiceActive().error);
         }
         if (ctx.takeover !== true) {
           this.logger?.log({
@@ -341,9 +338,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
             },
             level: "warn",
           });
-          throw new Error(
-            `Live Voice is already active on your Mac in ${existingMacVoice.label}. Hang up on the Mac first, or tap Take Over to move it to this device.`
-          );
+          throw new Error(voiceRejection.macVoiceActive(existingMacVoice.label).error);
         }
         this.logger?.log({
           kind: "voice_takeover_mac",
@@ -357,7 +352,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
         const stopped = await this.waitForVoiceStopped(existingMacVoice.paneId);
         if (!stopped) {
           throw new Error(
-            `Could not stop the active Mac voice session in ${existingMacVoice.label} before transferring. Hang up on the Mac and retry.`
+            `Couldn't move the call from ${existingMacVoice.label} on your Mac. Hang up there, then start Live Voice again.`
           );
         }
       }
@@ -379,7 +374,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       finishOpenBody();
       const msg = err instanceof Error ? err.message : String(err);
       const isExpectedRefusal =
-        msg === "Voice session closed" || msg.includes("already active on your Mac");
+        msg === "Voice session closed" || msg.includes("already running on your Mac");
       if (!isExpectedRefusal) {
         this.logger?.log({
           kind: "voice_engine_open_failed",
@@ -390,6 +385,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
             paneId: target.paneId,
             audioSwitched: this.audioSwitched,
             f6Sent: this.f6Sent,
+            ...(err instanceof Error && typeof err.cause === "string" ? { detail: err.cause } : {}),
           },
           level: "error",
         });
@@ -415,9 +411,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
           isLiveSession: this.controller.isLiveSession,
         })
       ) {
-        throw new Error(
-          "Native Live Voice audio route is already owned by another active Desk process or session."
-        );
+        throw new Error(AUDIO_ROUTE_BUSY_ERROR);
       }
       // 1) Capture FULL pre-session macOS audio state (output + input + lock-audio-input sticky)
       const [inRes, outRes] = await Promise.all([
@@ -528,7 +522,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
         });
         void this.closeAsync();
         this.emit({ type: "error", code, message });
-        this.emit({ type: "state", state: "idle_reset", detail: "Audio bridge stopped; desk audio restored." });
+        this.emit({ type: "state", state: "idle_reset", detail: "Live Voice ended. Your Mac's sound is back to normal." });
       },
     });
   }
@@ -563,7 +557,6 @@ export class NativeCliVoiceEngine implements VoiceEngine {
         nextTarget.label
       );
       if (staleCheck?.stale) {
-        const msg = formatStaleAgyVoiceError(nextTarget.label);
         this.logger?.log({
           kind: "voice_stale_agy_blocked",
           spaceKey: nextTarget.spaceKey,
@@ -576,7 +569,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
           },
           level: "warn",
         });
-        result = { ok: false, error: msg };
+        result = voiceRejection.staleAgy(nextTarget.label, nextTarget.local);
         return;
       }
       const prevPane = this.activePaneId;

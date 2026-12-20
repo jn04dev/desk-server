@@ -26,7 +26,6 @@ import {
   readMacAudioRoute,
   recoverStaleAudioStateDetailed,
   restoreMacAudioRoute,
-  ROUTER_AGY_VOICE_ERROR,
   validateNativeCliTarget,
   withAudioRouteFileLock,
   type NativeCliController,
@@ -47,7 +46,8 @@ import {
   type AttachedVoiceSessionHandle,
   type VoiceTicketRecord,
 } from "./voiceSession.js";
-import { formatStaleAgyVoiceError, type StaleAgyGuardApi } from "./staleAgyGuard.js";
+import type { StaleAgyGuardApi } from "./staleAgyGuard.js";
+import { voiceRejection } from "./voiceErrors.js";
 import type { SpeakerGateController } from "./speakerVerifier.js";
 
 const TICKET_TTL_MS = 30_000;
@@ -281,7 +281,7 @@ export function makeVoiceService(opts: {
             payload: { portKind, engine: opts.cfg.engine, reason: "disabled_or_stopping" },
             level: "warn",
           });
-          return { ok: false, error: "Voice mode is unavailable" };
+          return { ...voiceRejection.voiceUnavailable() };
         }
         prune();
         if (tickets.size >= MAX_TICKETS) {
@@ -309,17 +309,17 @@ export function makeVoiceService(opts: {
               payload: {
                 portKind,
                 reqPaneId,
-                reason: validated.error === ROUTER_AGY_VOICE_ERROR ? "router_agy_unsupported" : "invalid_target",
+                reason: validated.errorCode,
+                ...(validated.foundAgent ? { foundAgent: validated.foundAgent } : {}),
               },
               level: "warn",
             });
-            return { ok: false, error: validated.error };
+            return { ...validated };
           }
           target = validated.target;
           if (staleAgyGuard) {
             const staleCheck = await staleAgyGuard.checkPaneForVoice(target.paneId, target.label);
             if (staleCheck.stale) {
-              const errMsg = formatStaleAgyVoiceError(target.label);
               logger.log({
                 kind: "voice_session_rejected",
                 spaceKey: target.spaceKey,
@@ -332,7 +332,7 @@ export function makeVoiceService(opts: {
                 },
                 level: "warn",
               });
-              return { ok: false, staleAgyBinary: true, error: errMsg };
+              return { ...voiceRejection.staleAgy(target.label, target.local) };
             }
           }
           const activeMac = await findActiveAgyVoicePane({
@@ -349,10 +349,7 @@ export function makeVoiceService(opts: {
               payload: { portKind, targetPaneId: target.paneId, reason: "private_mac_voice_active" },
               level: "warn",
             });
-            return {
-              ok: false,
-              error: "Live Voice is already active on your Mac in a private Space. Hang up on the Mac first.",
-            };
+            return { ...voiceRejection.privateMacVoiceActive() };
           }
           const hasExistingNative = sessions.size > 0 || nativeController.getActiveSession() !== null;
           if (hasExistingNative) {
@@ -369,12 +366,7 @@ export function makeVoiceService(opts: {
                 payload: { portKind, targetPaneId: target.paneId, reason: "desk_session_active" },
                 level: "warn",
               });
-              return {
-                ok: false,
-                busy: true,
-                error:
-                  "Native Live Voice is already active on another device. Stop it first or pass takeover: true.",
-              };
+              return { ...voiceRejection.deskSessionActive() };
             }
           } else if (activeMac && !takeover) {
             logger.log({
@@ -390,28 +382,19 @@ export function makeVoiceService(opts: {
               },
               level: "warn",
             });
-            return {
-              ok: false,
-              busy: true,
-              error: `Live Voice is already active on your Mac in ${activeMac.label}. Hang up on the Mac first, or tap Take Over to move it to this device.`,
-            };
+            return { ...voiceRejection.macVoiceActive(activeMac.label) };
           }
         } else {
           const rawTarget = resolveSpaceTarget(opts.getSnapshot().spaces, reqSpaceKey, reqPaneId, false);
           if (explicitTarget && !rawTarget) {
-            return { ok: false, error: "That Space is not live." };
+            return { ...voiceRejection.paneNotLive() };
           }
           if (rawTarget) {
             const rawSpace = opts.getSnapshot().spaces.find((s) => s.spaceKey === rawTarget.spaceKey);
             const isPrivate = rawTarget.local || isSpacePrivateForRemote(rawSpace);
             if (isPrivate && blockLocal) {
               if (explicitTarget || !resolveSpaceTarget(opts.getSnapshot().spaces, null, null, true)) {
-                return {
-                  ok: false,
-                  error: isCloudVoiceConfigured()
-                    ? "Private local Spaces are blocked from cloud voice (Gemini Live)."
-                    : "Private local Spaces are unavailable on remote voice.",
-                };
+                return { ...voiceRejection.privateSpace() };
               }
             }
           }

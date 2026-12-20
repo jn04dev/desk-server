@@ -84,11 +84,6 @@ export interface StaleAgyGuardApi {
   readonly getCachedResult: (paneId: string) => StaleAgyCheckResult | null;
 }
 
-export function formatStaleAgyVoiceError(spaceLabel: string): string {
-  const cleanLabel = sanitizeForDisplay(spaceLabel).trim() || "This Space";
-  return `${cleanLabel} is still running a pre-update agy binary replaced on disk; roll over the tab to restore Live Voice.`;
-}
-
 function defaultStatBinary(filePath: string): AgyBinaryStat | null {
   try {
     const st = fs.statSync(filePath, { bigint: true });

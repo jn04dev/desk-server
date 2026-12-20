@@ -345,7 +345,7 @@ export class GeminiLiveEngine implements VoiceEngine {
         } catch {
           // ignore
         }
-        reject(new Error("Engine A setup timed out"));
+        reject(new Error("Gemini Live took too long to connect. Please wait a second and try starting Live Voice again."));
       }, 15000);
 
       ws.on("message", (raw) => {
@@ -374,8 +374,8 @@ export class GeminiLiveEngine implements VoiceEngine {
           reject(
             new Error(
               cleanReason
-                ? `Engine A rejected setup (${code}): ${cleanReason}`
-                : `Engine A closed before setup completed (code ${code})`
+                ? `Gemini Live couldn't start the call (${code}): ${cleanReason}`
+                : `Gemini Live hung up before the call started (code ${code}). Please try again in a moment.`
             )
           );
           return;
@@ -386,14 +386,14 @@ export class GeminiLiveEngine implements VoiceEngine {
               type: "error",
               code: "engine_a_closed",
               message: cleanReason
-                ? `Engine A disconnected (${code}): ${cleanReason}`
-                : `Engine A disconnected (code ${code})`,
+                ? `Gemini Live disconnected (${code}): ${cleanReason}`
+                : `Gemini Live disconnected (code ${code}). Start Live Voice again to reconnect.`,
             });
           }
           this.emit({
             type: "state",
             state: "idle_reset",
-            detail: cleanReason ? `Disconnected (${code}): ${cleanReason}` : "Engine A disconnected",
+            detail: cleanReason ? `Disconnected (${code}): ${cleanReason}` : "Gemini Live disconnected",
           });
         }
       });
@@ -404,14 +404,14 @@ export class GeminiLiveEngine implements VoiceEngine {
           setupSettled = true;
           clearTimeout(timer);
           this.closed = true;
-          reject(new Error(cleanErr || "Engine A connection failed"));
+          reject(new Error(cleanErr || "Couldn't reach Gemini Live. Check your connection and try again."));
           return;
         }
         if (!this.closed) {
           this.emit({
             type: "error",
             code: "engine_a_ws_error",
-            message: cleanErr || "Engine A stream error",
+            message: cleanErr || "The Gemini Live connection dropped. Start Live Voice again to reconnect.",
           });
         }
       });

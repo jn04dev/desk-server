@@ -316,17 +316,21 @@ describe("Phase 2 Engine C (native_cli), Interactive Terminal API, Bearer Auth, 
     // Refuses claude-only pane
     const badClaude = validateNativeCliTarget(spaces, CLAUDE_ONLY_KEY, null, true);
     expect(badClaude.ok).toBe(false);
-    if (!badClaude.ok) expect(badClaude.error).toMatch(/no live agy pane/i);
+    expect(badClaude).toMatchObject({ errorCode: "unsupported_agent", foundAgent: "claude", spaceLabel: "CLAUDE-ONLY" });
+    if (!badClaude.ok) expect(badClaude.error).toMatch(/because it runs Claude, not Gemini/);
 
     // Refuses explicit shell pane
     const badShell = validateNativeCliTarget(spaces, null, "w4D:p1", true);
     expect(badShell.ok).toBe(false);
-    if (!badShell.ok) expect(badShell.error).toMatch(/live agy pane/i);
+    expect(badShell).toMatchObject({ errorCode: "unsupported_agent", foundAgent: "shell" });
+    if (!badShell.ok) expect(badShell.error).toMatch(/isn't available in terminal sessions/);
 
     // Refuses private local:true Space
     const badPrivate = validateNativeCliTarget(spaces, PERSONAL_TAX_KEY, null, true);
     expect(badPrivate.ok).toBe(false);
     if (!badPrivate.ok) expect(badPrivate.error).toMatch(/private local/i);
+    expect(badPrivate).toMatchObject({ errorCode: "private_space" });
+    expect(badPrivate).not.toHaveProperty("spaceLabel");
 
     // normalizeRestoreOutput guards against BlackHole or unsafe device names
     expect(normalizeRestoreOutput("External Headphones", "External Headphones")).toBe("External Headphones");

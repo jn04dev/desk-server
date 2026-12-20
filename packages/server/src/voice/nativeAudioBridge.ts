@@ -3,6 +3,12 @@ import type { NativeCliVoiceConfig } from "../config.js";
 import { hideCredentials, sanitizeForDisplay } from "../privacy.js";
 import type { NativeCliExecDeps } from "./nativeCliAudio.js";
 import { resamplePcm16Mono } from "./nativeCliAudio.js";
+import { AUDIO_BRIDGE_CRASHED_ERROR, AUDIO_BRIDGE_START_ERROR, AUDIO_BRIDGE_TIMEOUT_ERROR } from "./voiceErrors.js";
+
+/** A start failure a person can read; the technical reason rides along as `cause` for the diagnostics log. */
+function bridgeStartError(detail: string): Error {
+  return new Error(AUDIO_BRIDGE_START_ERROR, { cause: detail });
+}
 
 const BRIDGE_READY_TIMEOUT_MS = 6_000;
 const SPEAK_END_DEBOUNCE_MS = 650;
@@ -147,7 +153,7 @@ export function startNativeAudioBridge(opts: {
       if (settled) return;
       settled = true;
       void stopAsync();
-      reject(new Error("desk-audio-bridge timed out waiting for CoreAudio ready"));
+      reject(new Error(AUDIO_BRIDGE_TIMEOUT_ERROR));
     }, BRIDGE_READY_TIMEOUT_MS);
 
     child.stdin?.on("error", () => {
@@ -174,7 +180,7 @@ export function startNativeAudioBridge(opts: {
         clearTimeout(readyTimer);
         void stopAsync();
         const message = typeof parsed.message === "string" ? parsed.message : "Audio bridge error";
-        reject(new Error(sanitizeForDisplay(hideCredentials(message))));
+        reject(bridgeStartError(sanitizeForDisplay(hideCredentials(message))));
       } else if (parsed.event === "gain_restored" && !stopped && !opts.isClosed()) {
         const phase =
           typeof parsed.phase === "string" && parsed.phase.trim()
@@ -286,13 +292,13 @@ export function startNativeAudioBridge(opts: {
         settled = true;
         clearTimeout(readyTimer);
         void stopAsync();
-        reject(new Error(msg || "desk-audio-bridge failed to spawn"));
+        reject(bridgeStartError(msg || "desk-audio-bridge failed to spawn"));
         return;
       }
       if (!stopped && !opts.isClosed()) {
         stopped = true;
         clearSpeakTimer();
-        opts.onRuntimeError("native_bridge_error", `Audio bridge error: ${msg}`, { error: msg });
+        opts.onRuntimeError("native_bridge_error", AUDIO_BRIDGE_CRASHED_ERROR, { error: msg });
       }
     });
 
@@ -302,7 +308,7 @@ export function startNativeAudioBridge(opts: {
         clearTimeout(readyTimer);
         const detail = sanitizeForDisplay(hideCredentials(stderrBuf.trim())).slice(-180);
         reject(
-          new Error(
+          bridgeStartError(
             `desk-audio-bridge exited early (code=${code ?? "null"}, signal=${signal ?? "none"})${
               detail ? `: ${detail}` : ""
             }`
@@ -313,7 +319,7 @@ export function startNativeAudioBridge(opts: {
       if (!stopped && !opts.isClosed()) {
         stopped = true;
         clearSpeakTimer();
-        opts.onRuntimeError("native_bridge_crashed", "Audio bridge exited unexpectedly; desk audio restored.", {
+        opts.onRuntimeError("native_bridge_crashed", AUDIO_BRIDGE_CRASHED_ERROR, {
           code,
           signal,
         });
