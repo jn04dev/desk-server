@@ -291,6 +291,20 @@ describe("Live Voice rejections read as plain English with additive errorCode me
       error: "Live Voice is already running on another device. Hang up there first, or tap Take Over to move the call here.",
       errorCode: "desk_session_active",
     });
+    // A stale private Space is never named, in the copy or the metadata.
+    const stalePrivate = voiceRejection.staleAgy("PERSONAL TAX SECRET", true);
+    expect(stalePrivate).toEqual({
+      ok: false,
+      staleAgyBinary: true,
+      error: formatStaleAgyVoiceError(null),
+      errorCode: "stale_agy_binary",
+    });
+    expect(JSON.stringify(stalePrivate)).not.toContain("PERSONAL TAX SECRET");
+    expect(formatStaleAgyVoiceError(null)).toMatch(/^This Space is running an older Gemini session/);
+    // Blank labels fall back to wording that names no Space, without dropping the agent.
+    expect(voiceRejection.spaceRunsOtherAgent("claude", "  ")).toEqual(voiceRejection.unsupportedAgent("claude", null));
+    expect(voiceRejection.macVoiceActive("another Space")).toMatchObject({ spaceLabel: "another Space" });
+    expect(voiceRejection.macVoiceActive(" ")).not.toHaveProperty("spaceLabel");
     expect(AUDIO_BRIDGE_TIMEOUT_ERROR).toBe(
       "Your Mac's audio bridge took too long to connect. Please wait a second and try starting Live Voice again."
     );
@@ -366,6 +380,16 @@ describe("Live Voice rejections read as plain English with additive errorCode me
       errorCode: "stale_agy_binary",
       spaceLabel: "ATHENA",
     });
+
+    // On the local Mac port a private Space can be targeted; a stale one must still not be named.
+    const stalePriv = await makeHub(voiceSpaces(), { stale: true }).voice.handlePost(
+      { action: "session", spaceKey: spaceKey("PERSONAL TAX SECRET") },
+      "local",
+      "local"
+    );
+    expect(stalePriv).toMatchObject({ ok: false, errorCode: "stale_agy_binary", staleAgyBinary: true });
+    expect(stalePriv).not.toHaveProperty("spaceLabel");
+    expect(JSON.stringify(stalePriv)).not.toContain("PERSONAL TAX SECRET");
 
     const busy = await makeHub(voiceSpaces(), { deps: macDeps([basePane.paneId]) }).voice.handlePost(
       { action: "session", spaceKey: athena.spaceKey },

@@ -100,7 +100,8 @@ export const voiceRejection = {
   spaceRunsOtherAgent(agent: VoiceFoundAgent, label: string | null): VoiceRejection {
     const runs = RUNS_NAME[agent];
     const where = cleanLabel(label);
-    if (!runs || !where) return { ...voiceRejection.noAgyPane(where), foundAgent: agent };
+    if (!where) return voiceRejection.unsupportedAgent(agent, null);
+    if (!runs) return { ...voiceRejection.noAgyPane(where), foundAgent: agent };
     return reject(
       "unsupported_agent",
       `Live Voice isn't available in ${where} because it runs ${runs}, not Gemini (Antigravity). Switch to a Gemini Space to start Live Voice.`,
@@ -127,17 +128,15 @@ export const voiceRejection = {
       "Live Voice is turned off in private local Spaces to keep sensitive files on your Mac. Switch to a regular Gemini Space to start Live Voice."
     );
   },
-  /** `label` is null when the stale Space is private. */
+  /** A private Space is never named, in the copy or in `spaceLabel`. */
   staleAgy(label: string | null, isPrivate: boolean): VoiceRejection {
-    return reject("stale_agy_binary", formatStaleAgyVoiceError(label), {
-      label: isPrivate ? null : label,
-      staleAgyBinary: true,
-    });
+    const visible = isPrivate ? null : label;
+    return reject("stale_agy_binary", formatStaleAgyVoiceError(visible), { label: visible, staleAgyBinary: true });
   },
   macVoiceActive(label: string): VoiceRejection {
-    const where = cleanLabel(label) ?? "another Space";
-    return reject("mac_voice_active", `Live Voice is already running on your Mac in ${where}. ${TAKE_OVER_HINT}`, {
-      label: where === "another Space" ? null : where,
+    const where = cleanLabel(label);
+    return reject("mac_voice_active", `Live Voice is already running on your Mac in ${where ?? "another Space"}. ${TAKE_OVER_HINT}`, {
+      label: where,
       busy: true,
     });
   },
