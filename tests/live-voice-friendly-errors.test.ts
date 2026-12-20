@@ -381,14 +381,13 @@ describe("Live Voice rejections read as plain English with additive errorCode me
       spaceLabel: "ATHENA",
     });
 
-    // On the local Mac port a private Space can be targeted; a stale one must still not be named.
+    // Engine C counts as cloud voice, so even the local Mac port refuses a private Space before the stale check.
     const stalePriv = await makeHub(voiceSpaces(), { stale: true }).voice.handlePost(
       { action: "session", spaceKey: spaceKey("PERSONAL TAX SECRET") },
       "local",
       "local"
     );
-    expect(stalePriv).toMatchObject({ ok: false, errorCode: "stale_agy_binary", staleAgyBinary: true });
-    expect(stalePriv).not.toHaveProperty("spaceLabel");
+    expect(stalePriv).toEqual(voiceRejection.privateSpace());
     expect(JSON.stringify(stalePriv)).not.toContain("PERSONAL TAX SECRET");
 
     const busy = await makeHub(voiceSpaces(), { deps: macDeps([basePane.paneId]) }).voice.handlePost(
