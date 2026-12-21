@@ -748,11 +748,16 @@ describe("Fix 2: Engine C atg-pane (router) guard", () => {
 
     // Router-only Space rejected by spaceKey with clear plain-English error
     const badRouterSpace = validateNativeCliTarget(spaces, routerKey, null, true);
-    expect(badRouterSpace).toEqual({ ok: false, error: ROUTER_AGY_VOICE_ERROR });
+    expect(badRouterSpace).toEqual({
+      ok: false,
+      error: ROUTER_AGY_VOICE_ERROR,
+      errorCode: "router_agy_unsupported",
+      spaceLabel: "CORE ROUTER",
+    });
 
     // Explicit router paneId rejected with the exact same error
     const badRouterPane = validateNativeCliTarget(spaces, null, "wR1:p1", true);
-    expect(badRouterPane).toEqual({ ok: false, error: ROUTER_AGY_VOICE_ERROR });
+    expect(badRouterPane).toEqual(badRouterSpace);
 
     // Mixed Space prefers the non-router direct agy pane over the router primary pane
     const okMixed = validateNativeCliTarget(spaces, mixedKey, null, true);
@@ -766,12 +771,14 @@ describe("Fix 2: Engine C atg-pane (router) guard", () => {
 
     // When ONLY router agy Spaces exist, default target surfaces the clear atg error
     const onlyRouterDefault = validateNativeCliTarget([spaces[1]!], null, null, true);
-    expect(onlyRouterDefault).toEqual({ ok: false, error: ROUTER_AGY_VOICE_ERROR });
+    expect(onlyRouterDefault).toEqual({ ok: false, error: ROUTER_AGY_VOICE_ERROR, errorCode: "router_agy_unsupported" });
 
     // Private router Space still fails closed with privacy error (never leaks atg status)
     const privRes = validateNativeCliTarget(spaces, privRouterKey, null, true);
     expect(privRes.ok).toBe(false);
     if (!privRes.ok) expect(privRes.error).toMatch(/private local/i);
+    expect(privRes).toMatchObject({ errorCode: "private_space" });
+    expect(JSON.stringify(privRes)).not.toContain("PERSONAL ROUTER");
   });
 
   it("excludes router-only atg Spaces from VoiceService Engine C targets and rejects session starts against them while keeping ATHENA working", async () => {
@@ -876,7 +883,12 @@ describe("Fix 2: Engine C atg-pane (router) guard", () => {
       "http://127.0.0.1:8765",
       "local"
     );
-    expect(rejected).toEqual({ ok: false, error: ROUTER_AGY_VOICE_ERROR });
+    expect(rejected).toEqual({
+      ok: false,
+      error: ROUTER_AGY_VOICE_ERROR,
+      errorCode: "router_agy_unsupported",
+      spaceLabel: "CORE ROUTER",
+    });
 
     // Session start against ATHENA succeeds cleanly
     const accepted = await voice.handlePost(

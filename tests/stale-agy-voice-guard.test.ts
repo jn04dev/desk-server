@@ -679,8 +679,9 @@ describe("Engine C pre-flight stale-agy guard", () => {
 
     const expectedError = formatStaleAgyVoiceError("ATHENA");
     expect(expectedError).toContain("ATHENA");
-    expect(expectedError).toContain("pre-update agy binary replaced on disk");
-    expect(expectedError).toContain("roll over the tab to restore Live Voice");
+    expect(expectedError).toBe(
+      "ATHENA is running an older Gemini session after an update. Restart that Space (or roll it over) to use Live Voice."
+    );
 
     // 1) POST /api/voice action=session rejects immediately
     const postRes = await voice.handlePost({ action: "session", spaceKey: athena.spaceKey }, "local", "local");
@@ -688,6 +689,8 @@ describe("Engine C pre-flight stale-agy guard", () => {
       ok: false,
       staleAgyBinary: true,
       error: expectedError,
+      errorCode: "stale_agy_binary",
+      spaceLabel: "ATHENA",
     });
     expect(audioOrKeyCalls).toEqual([]);
 
@@ -877,7 +880,10 @@ describe("Engine C pre-flight stale-agy guard", () => {
     });
     expect(switchRes).toEqual({
       ok: false,
+      staleAgyBinary: true,
       error: formatStaleAgyVoiceError("RESEARCH"),
+      errorCode: "stale_agy_binary",
+      spaceLabel: "RESEARCH",
     });
     expect(sentKeys).toEqual([{ paneId: "w2D:p9T", key: "f6" }]);
   });

@@ -294,7 +294,8 @@ describe("Engine C Mac <-> iPhone Seamless Handoff, Collision Guards & Diagnosti
     const busyJson = (await busyRes.json()) as { ok: boolean; busy?: boolean; error?: string };
     expect(busyJson.ok).toBe(false);
     expect(busyJson.busy).toBe(true);
-    expect(busyJson.error).toMatch(/already active on your Mac in ATHENA/i);
+    expect(busyJson.error).toMatch(/already running on your Mac in ATHENA/i);
+    expect(busyJson).toMatchObject({ errorCode: "mac_voice_active", spaceLabel: "ATHENA" });
     expect(currentInput).toBe("MDR-1000X");
     expect(currentOutput).toBe("MDR-1000X");
     expect(execCalls.some((c) => c.args[0] === "roam" || c.args[0] === "-s" || c.args[3] === "f6" || c.args[3] === "f7")).toBe(false);
@@ -813,6 +814,8 @@ describe("Engine C Mac <-> iPhone Seamless Handoff, Collision Guards & Diagnosti
     expect(resp.busy).toBeUndefined();
     expect(resp.error).toMatch(/private Space/i);
     expect(resp.error).not.toContain("PERSONAL TAX SECRET");
+    expect(resp).toMatchObject({ errorCode: "private_mac_voice_active" });
+    expect(resp).not.toHaveProperty("spaceLabel");
     // Must NEVER send f7, f6, mic roam, or SwitchAudioSource when private Mac call is active
     expect(execCalls.some((a) => a.includes("f7") || a.includes("f6") || a[0] === "roam" || a[0] === "-s")).toBe(false);
     expect(JSON.stringify(store.recentEvents(5))).not.toContain("PERSONAL TAX SECRET");

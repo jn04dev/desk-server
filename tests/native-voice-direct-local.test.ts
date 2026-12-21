@@ -234,7 +234,7 @@ describe("Engine C direct local transport (same-Mac F6 passthrough)", () => {
 
     const spaces = buildDemoFixture().spaces.map((s) => (s.label === "ATHENA" ? { ...s, local: true } : s));
     const sealed = new NativeCliVoiceEngine(voiceConfig(), stateDir, () => snapshot(true, spaces), controller, mac.deps, "direct");
-    await expect(sealed.open(ctx(ATHENA_PANE, spaceKey("ATHENA")), () => {})).rejects.toThrow(/Private/);
+    await expect(sealed.open(ctx(ATHENA_PANE, spaceKey("ATHENA")), () => {})).rejects.toThrow(/private local Spaces/);
 
     expect(mac.keys()).toEqual([]);
     expect(controller.getActiveSession()).toBeNull();
@@ -258,7 +258,7 @@ describe("Engine C direct local transport (same-Mac F6 passthrough)", () => {
     expect(mac.audioCalls()).toEqual([]);
 
     const busy = await voice.handlePost({ action: "session", spaceKey: ATHENA }, "dev-iphone", "remote");
-    expect(busy).toMatchObject({ ok: false, busy: true });
+    expect(busy).toMatchObject({ ok: false, busy: true, errorCode: "desk_session_active" });
     const remote = await voice.handlePost({ action: "session", spaceKey: ATHENA, takeover: true }, "dev-iphone", "remote", undefined, DIRECT);
     expect(remote).toMatchObject({ ok: true, audioTransport: "tunnel" });
     expect(mac.keys()).toEqual([`${ATHENA_PANE} f6`, `${ATHENA_PANE} f7`]);

@@ -5,6 +5,7 @@ import {
   defaultExec,
   type NativeCliExecDeps,
 } from "./nativeCliAudio.js";
+import { voiceRejection } from "./voiceErrors.js";
 
 const DEVICE_CACHE_TTL_MS = 15_000;
 
@@ -90,10 +91,7 @@ export function createNativeCliController(opts: {
     acquire(sessionId, origin, closeFn) {
       return serialize(async () => {
         if (active && active.sessionId !== sessionId) {
-          return {
-            ok: false as const,
-            error: "Native Live Voice is already active on another device. Close it first or pass takeover: true.",
-          };
+          return { ...voiceRejection.deskSessionActive() };
         }
         active = { sessionId, origin, close: closeFn };
         return { ok: true as const };

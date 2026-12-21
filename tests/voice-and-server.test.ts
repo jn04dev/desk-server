@@ -508,7 +508,8 @@ describe("Desk v2 server integration & Voice security invariants", () => {
       })
     ).json()) as { ok: boolean; error?: string };
     expect(blockedSess.ok).toBe(false);
-    expect(blockedSess.error).toContain("blocked from cloud voice");
+    expect(blockedSess.error).toMatch(/turned off in private local Spaces/);
+    expect(blockedSess).toMatchObject({ errorCode: "private_space" });
 
     // 3) Start session on non-local ATHENA, then try WS set_target to local:true Space -> MUST return local_space_blocked
     const okSess = (await (

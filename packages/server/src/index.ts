@@ -121,6 +121,7 @@ export * from "./voice/nativeAudioBridge.js";
 export * from "./voice/nativeCliEngine.js";
 export * from "./voice/voiceSession.js";
 export * from "./voice/staleAgyGuard.js";
+export * from "./voice/voiceErrors.js";
 export * from "./voice/hub.js";
 export * from "./releases/macRelease.js";
 export * from "./memoryGuard.js";

@@ -25,6 +25,7 @@ import {
 import type { VoiceDiagnosticsLogger } from "./voiceDiagnostics.js";
 import type { SpeakerVerifier } from "./micGate.js";
 import type { StaleAgyGuardApi } from "./staleAgyGuard.js";
+import { asFoundAgent, voiceRejection, type VoiceRejection } from "./voiceErrors.js";
 
 export {
   clearAudioRestoreState,
@@ -44,8 +45,6 @@ export {
 const execFileAsync = promisify(execFile);
 
 export const DEFAULT_WIRED_MIC = "External Microphone";
-export const ROUTER_AGY_VOICE_ERROR =
-  "This Space runs on atg (Gemini API key mode), where agy disables native F6 Live Voice. Switch Live Voice to ATHENA instead.";
 const ROUTER_MODEL_RE = /\(router\)/i;
 const STICKY_BACKDATE_SEC = 30;
 
@@ -223,8 +222,12 @@ export function clearAudioInputSticky(stickyPath = defaultStickyFilePath()): voi
   }
 }
 
+function isLivePane(pane: Pane | undefined): pane is Pane {
+  return Boolean(pane && pane.role !== "retired" && pane.status !== "stopped");
+}
+
 function isLiveAgyPane(pane: Pane | undefined): pane is Pane {
-  return Boolean(pane && pane.agent === "agy" && pane.role !== "retired" && pane.status !== "stopped");
+  return isLivePane(pane) && pane.agent === "agy";
 }
 
 function selectDirectAgyPane(space: Space): {
@@ -242,50 +245,49 @@ function selectDirectAgyPane(space: Space): {
   return { direct, hasRouterOnly: !direct && liveAgy.length > 0 };
 }
 
+/** Why a Space with no usable Gemini pane was refused: name its agent when every live pane runs the same one. */
+function noDirectAgyRejection(space: Space): VoiceRejection {
+  const agents = new Set(space.panes.filter(isLivePane).map((p) => p.agent));
+  const [only] = [...agents];
+  if (agents.size === 1 && only && only !== "agy") {
+    return voiceRejection.spaceRunsOtherAgent(asFoundAgent(only), space.label);
+  }
+  return voiceRejection.noAgyPane(space.label);
+}
+
 export function validateNativeCliTarget(
   spaces: ReadonlyArray<Space>,
   spaceKey: string | null | undefined,
   paneId: string | null | undefined,
   blockLocal: boolean
-): { ok: true; target: NativeCliTargetMatch } | { ok: false; error: string } {
+): { ok: true; target: NativeCliTargetMatch } | VoiceRejection {
   if (paneId) {
     for (const s of spaces) {
       const match = s.panes.find((p) => p.paneId === paneId);
       if (!match) continue;
-      if (match.role === "retired" || match.status === "stopped") {
-        return { ok: false, error: "Target pane is retired or stopped." };
-      }
-      if (match.agent !== "agy") {
-        return { ok: false, error: `Native CLI Voice requires a live agy pane (found ${match.agent}).` };
-      }
+      if (match.role === "retired" || match.status === "stopped") return voiceRejection.paneStopped();
       const isPrivate = isSpacePrivateForRemote(s) || match.local;
-      if (blockLocal && isPrivate) {
-        return { ok: false, error: "Private local Spaces are blocked from Native CLI Voice." };
-      }
-      if (isRouterAgyPane(match)) {
-        return { ok: false, error: ROUTER_AGY_VOICE_ERROR };
-      }
+      // Never name a private Space, even in a wrong-agent refusal.
+      if (match.agent !== "agy") return voiceRejection.unsupportedAgent(asFoundAgent(match.agent), isPrivate ? null : s.label);
+      if (blockLocal && isPrivate) return voiceRejection.privateSpace();
+      if (isRouterAgyPane(match)) return voiceRejection.routerAgy(isPrivate ? null : s.label);
       return {
         ok: true,
         target: { spaceKey: s.spaceKey, label: s.label, paneId: match.paneId, isAthena: s.isAthena, local: isPrivate },
       };
     }
-    return { ok: false, error: "Target pane is not live." };
+    return voiceRejection.paneNotLive();
   }
 
   if (spaceKey) {
     const space = spaces.find((s) => s.spaceKey === spaceKey);
-    if (!space) return { ok: false, error: "That Space is not live." };
+    if (!space) return voiceRejection.paneNotLive();
     const isPrivate = isSpacePrivateForRemote(space);
-    if (blockLocal && isPrivate) {
-      return { ok: false, error: "Private local Spaces are blocked from Native CLI Voice." };
-    }
+    if (blockLocal && isPrivate) return voiceRejection.privateSpace();
     const { direct, hasRouterOnly } = selectDirectAgyPane(space);
     if (!direct) {
-      if (hasRouterOnly) {
-        return { ok: false, error: ROUTER_AGY_VOICE_ERROR };
-      }
-      return { ok: false, error: `${space.label} has no live agy pane for Native CLI Voice.` };
+      if (isPrivate) return hasRouterOnly ? voiceRejection.routerAgy(null) : voiceRejection.noAgyPane(null);
+      return hasRouterOnly ? voiceRejection.routerAgy(space.label) : noDirectAgyRejection(space);
     }
     return {
       ok: true,
@@ -321,10 +323,7 @@ export function validateNativeCliTarget(
     }
     if (hasRouterOnly) sawRouterOnly = true;
   }
-  if (sawRouterOnly) {
-    return { ok: false, error: ROUTER_AGY_VOICE_ERROR };
-  }
-  return { ok: false, error: "No live non-private agy Space is available for Native CLI Voice." };
+  return sawRouterOnly ? voiceRejection.routerAgy(null) : voiceRejection.noAgyPane(null);
 }
 
 /**

@@ -2824,7 +2824,7 @@ describe("Round 5 Review Hardening: Astra R5 HIGH #1-#4 + Opus R5 MEDIUM #4", ()
         },
         () => {}
       )
-    ).rejects.toThrow(/already owned by another active Desk process or session/i);
+    ).rejects.toThrow(/already in use by another Live Voice call/i);
 
     // Zero BlackHole switch calls occurred, sibling record untouched, and controller released!
     expect(execCalls.some((c) => c.args.includes("roam") || c.args.includes(nativeCfg.speakerDevice))).toBe(false);
