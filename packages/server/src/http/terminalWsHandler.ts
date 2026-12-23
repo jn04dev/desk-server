@@ -19,6 +19,7 @@ import {
   splitTerminalLines,
 } from "./terminalLineDiff.js";
 import { checkRemoteTerminalInputPolicy, PANE_ID_RE } from "./terminalRoutes.js";
+import type { WsLiveCheck } from "../security/wsLiveCheck.js";
 
 export const MAX_TERMINAL_WS = 8;
 export const TERMINAL_WS_ACTIVE_POLL_MS = 80;
@@ -29,7 +30,7 @@ export const TERMINAL_WS_POST_INPUT_REFRESH_MS = 500;
 
 export interface TerminalClientMeta {
   readonly deviceId: string | null;
-  readonly liveCheck: () => boolean;
+  readonly liveCheck: WsLiveCheck;
   readonly localUnlocked: boolean;
   readonly localUnlockCheck: (() => boolean) | null;
   readonly close: (code: number, reason: string) => void;
@@ -79,7 +80,7 @@ export async function handleTerminalWsUpgrade(args: {
   readonly makeLiveCheck: (
     hdrs: Record<string, string | string[] | undefined>,
     deviceId: string | null
-  ) => () => boolean;
+  ) => WsLiveCheck;
   readonly rejectUpgrade: (socket: Duplex, status: number, reason: string) => void;
   readonly clock: () => number;
 }): Promise<void> {
@@ -291,8 +292,9 @@ export async function handleTerminalWsUpgrade(args: {
         closeClient(1001, "Desk Server stopping");
         return;
       }
-      if (!liveCheck()) {
-        closeClient(4401, "device revoked or expired");
+      const ended = liveCheck();
+      if (ended) {
+        closeClient(ended.code, ended.reason);
         return;
       }
       if (!checkPrivacyStillAllowed()) {
@@ -308,8 +310,9 @@ export async function handleTerminalWsUpgrade(args: {
       try {
         const rawRes = await Effect.runPromise(herdr.readPaneTerminal(paneId, { format, source, lines }));
         if (closed || ws.readyState !== WebSocket.OPEN) return;
-        if (!liveCheck()) {
-          closeClient(4401, "device revoked or expired");
+        const ended = liveCheck();
+        if (ended) {
+          closeClient(ended.code, ended.reason);
           return;
         }
         if (!checkPrivacyStillAllowed()) {
@@ -438,8 +441,9 @@ export async function handleTerminalWsUpgrade(args: {
         closeClient(1001, "Desk Server stopping");
         return;
       }
-      if (!liveCheck()) {
-        closeClient(4401, "device revoked or expired");
+      const ended = liveCheck();
+      if (ended) {
+        closeClient(ended.code, ended.reason);
         return;
       }
       if (!checkPrivacyStillAllowed()) {

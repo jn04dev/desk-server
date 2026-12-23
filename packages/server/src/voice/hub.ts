@@ -11,6 +11,7 @@ import {
   type VoiceMode,
 } from "@desk-v2/schema";
 import { defaultNativeCliConfig, type VoiceConfig } from "../config.js";
+import { WS_DEVICE_REVOKED, type WsLiveCheck } from "../security/wsLiveCheck.js";
 import { isSpacePrivateForRemote } from "../remotePrivacy.js";
 import { timingSafeEqualHex, type PortKind } from "../security/guard.js";
 import type { EventStoreApi } from "../store/sqlite.js";
@@ -72,7 +73,7 @@ export interface VoiceServiceApi {
   readonly attachSession: (
     ws: WebSocket,
     ticket: VoiceTicketRecord,
-    liveCheck?: () => boolean,
+    liveCheck?: WsLiveCheck,
     wsClientMeta?: VoiceClientMetadata,
     wsRequestedCapabilities?: ReadonlyArray<string>
   ) => void;
@@ -670,7 +671,7 @@ export function makeVoiceService(opts: {
       confirmBook.revokeOrigin(origin);
       for (const s of Array.from(sessions.values())) {
         if (s.origin === origin) {
-          s.close(1008, "device revoked");
+          s.close(WS_DEVICE_REVOKED.code, WS_DEVICE_REVOKED.reason);
         }
       }
     },
