@@ -704,6 +704,8 @@ export class NativeCliVoiceEngine implements VoiceEngine {
   bargeIn(): void {
     this.dtxPaused = false;
     this.micGate.onDtxStateChanged(false);
+    this.bridge?.dropCurrentReply();
+    this.micGate.onSpeakingChanged(false); // no longer heard, so no reason to shut the mic
     this.micGate.bargeIn();
     this.emit({ type: "barge_in_ack" });
     this.emit({ type: "state", state: "listening" });
