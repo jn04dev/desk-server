@@ -51,6 +51,19 @@ export function normalizeVoiceTurnText(text: string): string {
     .trim();
 }
 
+// Rows read from disk keep their identity between feed rebuilds, which come every second or so
+// during a voice call. Weak keys, so a row's normalised text goes away with the row itself.
+const storedTurnTextCache = new WeakMap<FeedItem, string>();
+
+function normalizedStoredTurnText(item: FeedItem): string {
+  let norm = storedTurnTextCache.get(item);
+  if (norm === undefined) {
+    norm = normalizeVoiceTurnText(item.text);
+    storedTurnTextCache.set(item, norm);
+  }
+  return norm;
+}
+
 function liveVoiceTextMatches(lvNorm: string, authNorm: string): boolean {
   if (!lvNorm || !authNorm) return false;
   if (lvNorm === authNorm) return true;
@@ -275,7 +288,7 @@ export function orderAndCoalesceFeed(
       const e = entries[i]!;
       if (e.meta?.kind === "lv") continue;
       if (e.item.role !== "user" && e.item.role !== "assistant") continue;
-      const norm = normalizeVoiceTurnText(e.item.text);
+      const norm = normalizedStoredTurnText(e.item);
       if (norm) authIndices.push({ idx: i, norm });
     }
     const consumedAuth = new Set<number>();
