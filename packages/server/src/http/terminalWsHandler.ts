@@ -9,6 +9,7 @@ import {
   type TerminalSource,
 } from "@desk-v2/schema";
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
+import { MAX_SNAPSHOT_AGE_MS } from "../adapters/herdrTerminal.js";
 import { isSpacePrivateForRemote, redactTerminalForRemote } from "../remotePrivacy.js";
 import type { DeviceLookup, PortKind, SecurityGuardApi } from "../security/guard.js";
 import type { LocalUnlockController } from "./deviceAuthRoutes.js";
@@ -231,12 +232,20 @@ export async function handleTerminalWsUpgrade(args: {
       termMeta.alive = true;
     });
 
-    const checkPrivacyStillAllowed = (): boolean => {
-      if (portKind !== "remote") return true;
+    // No known owner means Herdr could not be read or the pane is gone. Show and type nothing until a
+    // fresh read says whose pane this is, but do not end the stream over one failed read: the app takes
+    // a 4403 as "locked" and does not reconnect.
+    let ownerMissingSinceMs: number | null = null;
+    const remoteAccess = (): "allowed" | "paused" | "denied" => {
+      if (portKind !== "remote") return "allowed";
       const curOwner = findPaneOwner(paneId);
-      if (!curOwner) return false;
-      if (!isSpacePrivateForRemote(curOwner)) return true;
-      return Boolean(termUnlockCheck && termUnlockCheck());
+      if (!curOwner) {
+        ownerMissingSinceMs ??= clock();
+        return clock() - ownerMissingSinceMs > MAX_SNAPSHOT_AGE_MS ? "denied" : "paused";
+      }
+      ownerMissingSinceMs = null;
+      if (!isSpacePrivateForRemote(curOwner)) return "allowed";
+      return termUnlockCheck && termUnlockCheck() ? "allowed" : "denied";
     };
 
     const scheduleNextPoll = (delayMs: number) => {
@@ -297,8 +306,14 @@ export async function handleTerminalWsUpgrade(args: {
         closeClient(ended.code, ended.reason);
         return;
       }
-      if (!checkPrivacyStillAllowed()) {
+      const access = remoteAccess();
+      if (access === "denied") {
         closeClient(4403, "Space requires local unlock");
+        return;
+      }
+      if (access === "paused") {
+        forceOnNextTick = mustSendFull;
+        scheduleNextPoll(TERMINAL_WS_IDLE_POLL_MS);
         return;
       }
 
@@ -315,8 +330,13 @@ export async function handleTerminalWsUpgrade(args: {
           closeClient(ended.code, ended.reason);
           return;
         }
-        if (!checkPrivacyStillAllowed()) {
+        const accessNow = remoteAccess();
+        if (accessNow === "denied") {
           closeClient(4403, "Space requires local unlock");
+          return;
+        }
+        if (accessNow === "paused") {
+          forceOnNextTick = mustSendFull;
           return;
         }
         const curOwner = findPaneOwner(paneId);
@@ -446,7 +466,8 @@ export async function handleTerminalWsUpgrade(args: {
         closeClient(ended.code, ended.reason);
         return;
       }
-      if (!checkPrivacyStillAllowed()) {
+      const access = remoteAccess();
+      if (access === "denied") {
         closeClient(4403, "Space requires local unlock");
         return;
       }
@@ -466,6 +487,11 @@ export async function handleTerminalWsUpgrade(args: {
         return;
       }
       if (msg.type === "input") {
+        if (access === "paused") {
+          const error = "Herdr is not answering. Try again in a moment.";
+          ws.send(JSON.stringify({ type: "input_result", ok: false, paneId, error }));
+          return;
+        }
         const decoded = Schema.decodeUnknownEither(TerminalInputRequest)(msg);
         if (decoded._tag === "Left") {
           ws.send(

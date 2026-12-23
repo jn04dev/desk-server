@@ -53,6 +53,7 @@ import { registerSpaceRoutes } from "./http/spaceRoutes.js";
 import { registerTerminalRoutes } from "./http/terminalRoutes.js";
 import { registerVoiceSpeakerGateRoutes } from "./http/voiceSpeakerGateRoutes.js";
 import { attachDeskWebSockets, type DeskWebSocketsApi } from "./http/wsUpgrade.js";
+import { withoutHeldSpaces } from "./heldSpaces.js";
 import { createMemoryMonitor, readProcessMemoryStats } from "./memoryGuard.js";
 import {
   createMacReleaseService,
@@ -238,10 +239,19 @@ export function createDeskServer(
 
   let wsRef: DeskWebSocketsApi | null = null;
 
+  /** For everything but the display: Spaces held after a failed Herdr read are not in it. */
+  const liveSnapshot = () => withoutHeldSpaces(latestSnapshot);
   const findPaneOwner = (paneId: string) =>
-    latestSnapshot.spaces.find((s) => s.panes.some((p) => p.paneId === paneId));
+    liveSnapshot().spaces.find((s) => s.panes.some((p) => p.paneId === paneId));
 
   const clientSnapshot = createClientSnapshotView(portKind);
+
+  const publish = (snap: DeskSnapshot): DeskSnapshot => {
+    latestSnapshot = snap;
+    wsRef?.broadcastSnapshot(snap);
+    deps.onSnapshot?.(snap);
+    return snap;
+  };
 
   let refreshInFlight: Promise<DeskSnapshot> | null = null;
   const pendingFastFeedSpaces = new Set<string>();
@@ -252,7 +262,7 @@ export function createDeskServer(
   };
 
   const refreshFeedForSpaces = (spaceKeys: ReadonlyArray<string>): boolean => {
-    if (stopping || spaceKeys.length === 0 || latestSnapshot.spaces.length === 0) return false;
+    if (stopping || spaceKeys.length === 0 || liveSnapshot().spaces.length === 0) return false;
     if (refreshInFlight) {
       for (const key of spaceKeys) pendingFastFeedSpaces.add(key);
       return false;
@@ -267,13 +277,7 @@ export function createDeskServer(
       deps.liveVoiceTailer ? (key) => deps.liveVoiceTailer!.getItemsForSpace(key) : undefined
     );
     if (!patched.changed) return false;
-    latestSnapshot = {
-      ...latestSnapshot,
-      generatedAt: nowMs,
-      spaces: patched.spaces,
-    };
-    wsRef?.broadcastSnapshot(latestSnapshot);
-    deps.onSnapshot?.(latestSnapshot);
+    publish({ ...latestSnapshot, generatedAt: nowMs, spaces: patched.spaces });
     return true;
   };
 
@@ -310,17 +314,16 @@ export function createDeskServer(
   const refreshSnapshot = async (): Promise<DeskSnapshot> => {
     if (refreshInFlight) return refreshInFlight;
     refreshInFlight = (async () => {
-      latestSnapshot = builder.build(await builder.read());
-      wsRef?.broadcastSnapshot(latestSnapshot);
+      const read = await builder.read();
+      const snap = publish(builder.build(read, latestSnapshot));
       if (portKind === "local") {
         try {
-          deps.athenaIndex?.syncLiveState(latestSnapshot);
+          deps.athenaIndex?.syncLiveState(liveSnapshot());
         } catch {
           // non-fatal: never block or fail Desk snapshot refresh
         }
       }
-      deps.onSnapshot?.(latestSnapshot);
-      return latestSnapshot;
+      return snap;
     })().finally(() => {
       refreshInFlight = null;
       if (!stopping && pendingFastFeedSpaces.size > 0) {
@@ -443,7 +446,7 @@ export function createDeskServer(
   registerReviewQueueRoutes(app, {
     portKind,
     reviewQueue,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     getStaleAgyInodes: () => deps.staleAgyGuard?.getStaleInodeMap(),
     getLinearSnapshot: () => deps.linearRoadmap?.getSnapshot() ?? null,
     localUnlock,
@@ -455,7 +458,7 @@ export function createDeskServer(
     registerAgendaRoutes(app, {
       portKind,
       agenda,
-      getSnapshot: () => latestSnapshot,
+      getSnapshot: liveSnapshot,
       localUnlock,
       publish: () => {
         const snap = { ...latestSnapshot, generatedAt: Date.now(), ...builder.projectQueues(latestSnapshot) };
@@ -468,13 +471,13 @@ export function createDeskServer(
   registerAthenaRoutes(app, {
     portKind,
     athenaIndex: portKind === "local" ? deps.athenaIndex : undefined,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
   });
 
   registerAuditRoutes(app, {
     portKind,
     store: deps.store,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     findPaneOwner,
     localUnlock,
   });
@@ -522,7 +525,7 @@ export function createDeskServer(
   registerTerminalRoutes(app, {
     portKind,
     herdr: deps.herdr,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     findPaneOwner,
     localUnlock,
     hardwareAuth,
@@ -534,7 +537,7 @@ export function createDeskServer(
     portKind,
     herdr: deps.herdr,
     localUnlock,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
   });
 
   registerSpaceRoutes(app, {
@@ -546,7 +549,7 @@ export function createDeskServer(
     isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
       deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
     deskWorkspaceLabel: deps.cfg.deskWorkspaceLabel,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     refreshSnapshot,
     triggerRefresh,
   });
@@ -556,7 +559,7 @@ export function createDeskServer(
     herdr: deps.herdr,
     askJake: deps.askJake,
     localUnlock,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     triggerRefresh,
   });
 
@@ -568,7 +571,7 @@ export function createDeskServer(
     hardwareAuth,
     deskWorkspaceLabel: deps.cfg.deskWorkspaceLabel,
     herdr: deps.herdr,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     findPaneOwner,
     localUnlock,
     triggerRefresh,
@@ -577,7 +580,7 @@ export function createDeskServer(
   registerQueueRoutes(app, {
     portKind,
     queue: promptQueue,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     localUnlock,
     triggerRefresh,
   });
@@ -585,7 +588,7 @@ export function createDeskServer(
   registerRolloverRoutes(app, {
     portKind,
     rollover: deps.rollover,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     triggerRefresh,
   });
 
@@ -689,7 +692,7 @@ export function createDeskServer(
     },
     getWsClientCount: () => wsRef?.getClientCount() ?? 0,
     getMaxWsBufferedBytes: () => wsRef?.getMaxBufferedBytes() ?? 0,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     async close() {
       stopping = true;
       unsubscribeSecurityMode();

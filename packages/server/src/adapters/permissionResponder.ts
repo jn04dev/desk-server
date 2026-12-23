@@ -326,7 +326,7 @@ export function makePermissionResponder(ctx: {
             return res;
           }
 
-          if (Date.now() - state.lastSnapshotAt > 20000 || !state.livePaneIds.has(paneId)) {
+          if (Date.now() - state.lastLiveSnapshotAt > 20_000 || !state.livePaneIds.has(paneId)) {
             return {
               delivered: false,
               paneId,

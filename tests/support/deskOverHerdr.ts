@@ -1,0 +1,180 @@
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { Effect } from "effect";
+import type { DecisionCard, DeskSnapshot } from "@desk-v2/schema";
+import {
+  createAgendaService,
+  createAgendaStore,
+  createDeskServer,
+  createReviewQueueService,
+  createSqliteEventStore,
+  loadConfig,
+  makeAskJakeAdapter,
+  makeHerdrAdapter,
+  makeRolloverAdapter,
+  makeSecurityGuard,
+  makeVoiceService,
+  spaceKey,
+  type DeskServerHandle,
+  type VoiceConfig,
+} from "@desk-v2/server";
+
+export type Cleanup = Array<() => Promise<void> | void>;
+
+export function listen(server: http.Server, port = 0): Promise<number> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve(typeof addr === "object" && addr ? addr.port : 0);
+    });
+  });
+}
+
+export async function until(check: () => boolean, timeoutMs = 3000): Promise<boolean> {
+  for (let waited = 0; waited < timeoutMs; waited += 10) {
+    if (check()) return true;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  return check();
+}
+
+/** Both listeners over the real Herdr adapter, wired as in index.ts, with a stand-in `herdr` that can fail. */
+export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-over-herdr-"));
+  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = (name: string) => path.join(dir, name);
+  const cwd = file("project");
+  const sealed = file("health");
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(sealed);
+  fs.mkdirSync(file("feeds"));
+
+  const writeFleet = (o: { status?: string; cwd?: string } = {}) => {
+    const pane = { pane_id: "w1A:p1", workspace_id: "w1A", agent: "claude", agent_status: o.status ?? "working" };
+    fs.writeFileSync(
+      file("snap.json"),
+      JSON.stringify({
+        result: {
+          snapshot: {
+            workspaces: [{ workspace_id: "w1A", number: 1, label: "ALPHA", focused: true, tab_count: 1 }],
+            tabs: [{ tab_id: "w1A:t1", workspace_id: "w1A" }],
+            panes: [{ ...pane, tab_id: "w1A:t1", title: "Alpha lead", cwd: o.cwd ?? cwd, focused: true }],
+            agents: [pane],
+          },
+        },
+      })
+    );
+  };
+  const key = spaceKey("ALPHA");
+  const appendFeed = (id: string, text: string) =>
+    fs.appendFileSync(
+      file(`feeds/${key}.jsonl`),
+      `${JSON.stringify({ id, paneId: "w1A:p1", role: "assistant", text, at: new Date(1_796_500_000_000).toISOString(), local: false, _s: 1 })}\n`
+    );
+  writeFleet();
+  appendFeed("m1", "first");
+  fs.writeFileSync(file("screen.txt"), "screen one\n");
+  fs.writeFileSync(
+    file("herdr"),
+    `#!/bin/sh
+echo "$*" >> "${file("calls.log")}"
+case "$1 $2" in
+  "api snapshot") [ -e "${file("down")}" ] && { echo "herdr is busy" >&2; exit 1; }; cat "${file("snap.json")}" ;;
+  "pane read") cat "${file("screen.txt")}" ;;
+esac
+`,
+    { mode: 0o755 }
+  );
+  const calls = () => (fs.existsSync(file("calls.log")) ? fs.readFileSync(file("calls.log"), "utf8") : "");
+
+  const store = createSqliteEventStore(":memory:");
+  const base = { deskV1StateDir: dir, stateDir: dir, seatsDir: dir, scratchDir: dir };
+  const pre = http.createServer();
+  const localPort = await listen(pre);
+  await new Promise<void>((r) => pre.close(() => r()));
+  const loaded = await Effect.runPromise(
+    loadConfig({
+      ...base,
+      security: { localLockMode: "background" },
+      tailnet: { enabled: true, host: "desk.example.ts.net", port: 0, https: true, logins: ["alice@example.com"] },
+    })
+  );
+  const cfg = { ...loaded, port: localPort, voice: opts.voice ?? loaded.voice };
+  const guard = makeSecurityGuard({ localPort, devOrigins: [], tailnet: cfg.tailnet });
+  const herdr = makeHerdrAdapter({ ...base, userName: "Alice", store, herdrBin: file("herdr"), homeDir: dir });
+  const decisions: DecisionCard[] = [];
+  const askJake = makeAskJakeAdapter({ deskV1StateDir: dir, store, fixtureDecisions: decisions });
+  const rollover = makeRolloverAdapter({ seatsDir: dir, store, fixtureMode: true });
+  const agenda = createAgendaService({ store: createAgendaStore(store.db ?? null), homeDir: dir });
+  const reviewQueue = createReviewQueueService({ agenda, stateDir: dir, scratchDir: dir, weeklyReportsDir: "" });
+  let local!: DeskServerHandle;
+  let remote!: DeskServerHandle;
+  const voice = makeVoiceService({
+    cfg: cfg.voice,
+    userName: "Alice",
+    stateDir: dir,
+    getSnapshot: () => local.getSnapshot(),
+    herdr,
+    askJake,
+  });
+  const deps = { cfg, guard, store, herdr, askJake, rollover, voice, agenda, reviewQueue };
+  local = createDeskServer(
+    { ...deps, onSnapshot: (s) => remote.pushExternalSnapshot(s) },
+    { portKind: "local", pollMs: 0, wsHeartbeatMs: 0 }
+  );
+  remote = createDeskServer(deps, { portKind: "remote", pollMs: 0, wsHeartbeatMs: 0 });
+  await local.refreshSnapshot();
+  await listen(local.server, localPort);
+  const remotePort = await listen(remote.server);
+  const token = "test-device-token-0123456789abcdef";
+  store.upsertDevice("dev-1", "Phone", token, Date.now() + 86_400_000);
+  cleanup.push(async () => {
+    await remote.close();
+    await local.close();
+    store.close();
+  });
+
+  const baseUrl = { local: `http://127.0.0.1:${localPort}`, remote: `http://127.0.0.1:${remotePort}` };
+  const remoteHeaders = {
+    Host: "desk.example.ts.net",
+    "Tailscale-User-Login": "alice@example.com",
+    Authorization: `Bearer ${token}`,
+  };
+  const origins = { local: baseUrl.local, remote: "https://desk.example.ts.net" };
+  const headers = (port: "local" | "remote") => ({ ...(port === "remote" ? remoteHeaders : {}), Origin: origins[port] });
+  return {
+    key,
+    sealed,
+    writeFleet,
+    appendFeed,
+    calls,
+    /** What the ask-jake queue holds; change it in place. */
+    decisions,
+    herdr,
+    local,
+    remote,
+    headers,
+    wsUrl: (port: "local" | "remote", route: string) => `${baseUrl[port].replace("http", "ws")}${route}`,
+    /** A refresh that is sure to start now: the first call may only join one already in flight. */
+    async refresh() {
+      await local.refreshSnapshot();
+      return local.refreshSnapshot();
+    },
+    setDown: (down: boolean) => (down ? fs.writeFileSync(file("down"), "") : fs.rmSync(file("down"), { force: true })),
+    setScreen: (text: string) => fs.writeFileSync(file("screen.txt"), text),
+    post: (port: "local" | "remote", route: string, body: object) =>
+      fetch(`${baseUrl[port]}${route}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers(port) },
+        body: JSON.stringify(body),
+      }),
+    /** The snapshot as a locked client of that listener gets it. */
+    async shown(port: "local" | "remote"): Promise<DeskSnapshot> {
+      const res = await fetch(`${baseUrl[port]}/api/snapshot`, { headers: port === "remote" ? remoteHeaders : {} });
+      return (await res.json()) as DeskSnapshot;
+    },
+  };
+}

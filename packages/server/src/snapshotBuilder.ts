@@ -11,6 +11,7 @@ import type { ReviewQueueServiceApi } from "./adapters/reviewQueue.js";
 import type { SpaceStateTrackerApi } from "./adapters/spaceStateTracker.js";
 import { computeTechStats } from "./adapters/techStats.js";
 import type { DeskServerDeps } from "./app.js";
+import { holdLastGoodSpaces, withoutHeldSpaces } from "./heldSpaces.js";
 
 /** Everything one refresh reads before any of it takes effect. */
 export interface FleetRead {
@@ -23,12 +24,16 @@ export interface FleetRead {
 export interface SnapshotBuilder {
   /** Reads Herdr, the decisions and the voice engine. Changes nothing. */
   readonly read: () => Promise<FleetRead>;
-  /** Turns a read into the next snapshot. Moves the state tracker and the prompt queue on to it. */
-  readonly build: (read: FleetRead) => DeskSnapshot;
-  /** The parts of a snapshot that mix stored items with the live Spaces. */
-  readonly projectQueues: (
-    live: Pick<DeskSnapshot, "spaces" | "decisions" | "permissions">
-  ) => Pick<DeskSnapshot, "reviewQueue" | "agenda">;
+  /**
+   * Turns a read into the next snapshot. Moves the state tracker and the prompt queue on to it, unless
+   * Herdr failed: then the Spaces of `last` stay on screen for a while and nothing else moves.
+   */
+  readonly build: (read: FleetRead, last: DeskSnapshot) => DeskSnapshot;
+  /**
+   * The parts of a snapshot that mix stored items with the live Spaces. An item whose Space is not
+   * live counts as private, so held Spaces are left out here even while they are on screen.
+   */
+  readonly projectQueues: (snap: DeskSnapshot) => Pick<DeskSnapshot, "reviewQueue" | "agenda">;
 }
 
 export function createSnapshotBuilder(
@@ -56,16 +61,19 @@ export function createSnapshotBuilder(
     return { startedAtMs, decisions, voice, herdr };
   };
 
-  const projectQueues: SnapshotBuilder["projectQueues"] = ({ spaces, decisions, permissions }) => ({
-    reviewQueue: ctx.reviewQueue.getQueue({
-      spaces,
-      decisions,
-      permissions,
-      staleAgyInodes: deps.staleAgyGuard?.getStaleInodeMap(),
-      linearSnapshot: deps.linearRoadmap?.getSnapshot() ?? null,
-    }),
-    ...(deps.agenda ? { agenda: deps.agenda.getSummary({ spaces }, { compact: true }) } : {}),
-  });
+  const projectQueues: SnapshotBuilder["projectQueues"] = (snap) => {
+    const { spaces, decisions, permissions } = withoutHeldSpaces(snap);
+    return {
+      reviewQueue: ctx.reviewQueue.getQueue({
+        spaces,
+        decisions,
+        permissions,
+        staleAgyInodes: deps.staleAgyGuard?.getStaleInodeMap(),
+        linearSnapshot: deps.linearRoadmap?.getSnapshot() ?? null,
+      }),
+      ...(deps.agenda ? { agenda: deps.agenda.getSummary({ spaces }, { compact: true }) } : {}),
+    };
+  };
 
   const countPairedDevices = (nowMs: number): number => {
     try {
@@ -75,7 +83,11 @@ export function createSnapshotBuilder(
     }
   };
 
-  const build = ({ startedAtMs, decisions, voice, herdr }: FleetRead): DeskSnapshot => {
+  const build = ({ startedAtMs, decisions, voice, herdr }: FleetRead, last: DeskSnapshot): DeskSnapshot => {
+    if (herdr.keepLastGood && last.spaces.length > 0) {
+      const held = holdLastGoodSpaces(last, { herdrError: herdr.error, decisions, voice });
+      return { ...held, ...projectQueues(held) };
+    }
     const trackedSpaces = ctx.spaceState.applyToSpaces(herdr.spaces);
     const enrichedSpaces = deps.checklist
       ? deps.checklist.enrichSpaces(trackedSpaces, decisions)
@@ -89,7 +101,7 @@ export function createSnapshotBuilder(
                   decisions.filter((d) => d.spaceKey === s.spaceKey && d.status === "open")
                 ),
         }));
-    ctx.promptQueue.observeAndDrain(enrichedSpaces);
+    if (herdr.online) ctx.promptQueue.observeAndDrain(enrichedSpaces);
     const spaces = deps.staleAgyGuard ? deps.staleAgyGuard.applyToSpaces(enrichedSpaces) : enrichedSpaces;
     const rolloverCandidates = deps.rollover.computeCandidates(spaces);
     const baseTelemetry = deps.telemetry ? deps.telemetry.getTelemetry(spaces) : EMPTY_FLEET_TELEMETRY;
@@ -115,7 +127,7 @@ export function createSnapshotBuilder(
       voiceEngine: voice.engine,
       activeVoiceSessions: deps.voice.getActiveSessionCount?.() ?? 0,
     });
-    return {
+    const next: DeskSnapshot = {
       schemaVersion: "desk-v2-1",
       generatedAt: nowMs,
       port: deps.cfg.port,
@@ -133,9 +145,9 @@ export function createSnapshotBuilder(
         ...(tokenSummary30d !== undefined ? { tokenSummary30d } : {}),
         techStats,
       },
-      ...projectQueues({ spaces, decisions, permissions: herdr.permissions }),
       security: ctx.securityState(),
     };
+    return { ...next, ...projectQueues(next) };
   };
 
   return { read, build, projectQueues };

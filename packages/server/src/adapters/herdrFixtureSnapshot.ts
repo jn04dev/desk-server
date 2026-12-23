@@ -96,7 +96,7 @@ export function readFixtureHerdrSnapshot(args: {
   }
   runtimeState.livePaneIds = new Set(spaces.flatMap((s) => s.panes.map((p) => p.paneId)));
   runtimeState.blockedPermissionPaneIds = blockedIds;
-  runtimeState.lastSnapshotAt = Date.now();
+  runtimeState.lastLiveSnapshotAt = Date.now();
   return {
     online: true,
     error: null,
