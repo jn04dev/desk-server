@@ -300,13 +300,6 @@ export function createDeskServer(
     });
   };
 
-  const publish = (snap: DeskSnapshot): DeskSnapshot => {
-    latestSnapshot = snap;
-    wsRef?.broadcastSnapshot(snap);
-    deps.onSnapshot?.(snap);
-    return snap;
-  };
-
   const refreshFeedForSpaces = (spaceKeys: ReadonlyArray<string>): boolean => {
     if (stopping || spaceKeys.length === 0 || liveSnapshot().spaces.length === 0) return false;
     if (refreshInFlight) {
@@ -341,6 +334,13 @@ export function createDeskServer(
       herdr: deps.herdr,
       onDrained: triggerRefresh,
     });
+
+  const publish = (snap: DeskSnapshot): DeskSnapshot => {
+    latestSnapshot = snap;
+    wsRef?.broadcastSnapshot(snap);
+    deps.onSnapshot?.(snap);
+    return snap;
+  };
 
   const refreshSnapshot = async (): Promise<DeskSnapshot> => {
     if (refreshInFlight) return refreshInFlight;
