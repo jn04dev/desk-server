@@ -310,6 +310,13 @@ export function makeHerdrTerminalActions(ctx: {
       });
     },
 
+    async awaitAgentReaction(paneId: string): Promise<void> {
+      if (fixture || !PANE_ID_RE.test(paneId)) return;
+      const args = ["agent", "wait", paneId, "--until", "working", "--until", "blocked", "--timeout", "5000"];
+      // Any failure means "do not wait": an older Herdr without this command exits with a usage error.
+      await execFileAsync(herdrBin, args, { timeout: 8000 }).catch(() => {});
+    },
+
     respondPermission: permissionResponder.respondPermission,
 
     readTerminal(paneId: string, lines = 80): Effect.Effect<TerminalReadResponse> {

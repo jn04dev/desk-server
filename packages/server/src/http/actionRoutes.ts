@@ -17,9 +17,10 @@ export function registerActionRoutes(
     readonly localUnlock: LocalUnlockController;
     readonly getSnapshot: () => DeskSnapshot;
     readonly triggerRefresh: () => void;
+    readonly refreshAfterSend: (paneId: string) => void;
   }
 ): void {
-  const { portKind, herdr, askJake, localUnlock, getSnapshot, triggerRefresh } = ctx;
+  const { portKind, herdr, askJake, localUnlock, getSnapshot, triggerRefresh, refreshAfterSend } = ctx;
 
   const handleSendPrompt = async (c: Context) => {
     const body = await c.req.json().catch(() => null);
@@ -54,7 +55,8 @@ export function registerActionRoutes(
         isPrivate: ownerSpace ? isSpacePrivateForRemote(ownerSpace) : true,
       })
     );
-    triggerRefresh();
+    if (res.delivered) refreshAfterSend(res.paneId);
+    else triggerRefresh();
     const status = res.delivered
       ? 200
       : res.blockedByPermission || res.reason === "blocked_by_permission"

@@ -49,6 +49,7 @@ import { registerAgendaRoutes } from "./http/agendaRoutes.js";
 import type { AgendaServiceApi } from "./adapters/agendaService.js";
 import { registerRolloverRoutes } from "./http/rolloverRoutes.js";
 import { registerSecuritySettingsRoutes } from "./http/securitySettingsRoutes.js";
+import { makeSendRefresh } from "./http/sendRefresh.js";
 import { registerSpaceRoutes } from "./http/spaceRoutes.js";
 import { registerTerminalRoutes } from "./http/terminalRoutes.js";
 import { registerVoiceSpeakerGateRoutes } from "./http/voiceSpeakerGateRoutes.js";
@@ -302,6 +303,8 @@ export function createDeskServer(
       // keep background refresh non-fatal
     });
   };
+
+  const refreshAfterSend = makeSendRefresh(deps.herdr, () => refreshInFlight, triggerRefresh);
 
   const refreshFeedForSpaces = (spaceKeys: ReadonlyArray<string>): boolean => {
     if (stopping || spaceKeys.length === 0 || latestSnapshot.spaces.length === 0) return false;
@@ -696,6 +699,7 @@ export function createDeskServer(
     localUnlock,
     getSnapshot: () => latestSnapshot,
     triggerRefresh,
+    refreshAfterSend,
   });
 
   registerPermissionRoutes(app, {
@@ -718,6 +722,7 @@ export function createDeskServer(
     getSnapshot: () => latestSnapshot,
     localUnlock,
     triggerRefresh,
+    refreshAfterSend,
   });
 
   registerRolloverRoutes(app, {
