@@ -8,7 +8,10 @@ import {
   createAgendaService,
   createAgendaStore,
   createDeskServer,
+  createFleetRefresh,
+  createPromptQueueService,
   createReviewQueueService,
+  createSpaceStateTracker,
   createSqliteEventStore,
   loadConfig,
   makeAskJakeAdapter,
@@ -77,12 +80,15 @@ export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig } 
   writeFleet();
   appendFeed("m1", "first");
   fs.writeFileSync(file("screen.txt"), "screen one\n");
+  fs.writeFileSync(file("delay"), "0");
   fs.writeFileSync(
     file("herdr"),
     `#!/bin/sh
 echo "$*" >> "${file("calls.log")}"
 case "$1 $2" in
-  "api snapshot") [ -e "${file("down")}" ] && { echo "herdr is busy" >&2; exit 1; }; cat "${file("snap.json")}" ;;
+  "api snapshot") [ -e "${file("down")}" ] && { echo "herdr is busy" >&2; exit 1; }
+    seen=$(cat "${file("snap.json")}"); sleep $(cat "${file("delay")}"); echo "$seen" ;;
+  "agent wait") while [ ! -e "${file("reacted")}" ]; do sleep 0.02; done ;;
   "pane read") cat "${file("screen.txt")}" ;;
 esac
 `,
@@ -110,6 +116,9 @@ esac
   const rollover = makeRolloverAdapter({ seatsDir: dir, store, fixtureMode: true });
   const agenda = createAgendaService({ store: createAgendaStore(store.db ?? null), homeDir: dir });
   const reviewQueue = createReviewQueueService({ agenda, stateDir: dir, scratchDir: dir, weeklyReportsDir: "" });
+  const fleetRefresh = createFleetRefresh();
+  const spaceState = createSpaceStateTracker({ store, stateDir: dir });
+  const promptQueue = createPromptQueueService({ store, herdr, onDrained: () => void local.refreshSnapshot() });
   let local!: DeskServerHandle;
   let remote!: DeskServerHandle;
   const voice = makeVoiceService({
@@ -120,18 +129,19 @@ esac
     herdr,
     askJake,
   });
-  const deps = { cfg, guard, store, herdr, askJake, rollover, voice, agenda, reviewQueue };
+  const deps = { cfg, guard, store, herdr, askJake, rollover, voice, agenda, reviewQueue, fleetRefresh, spaceState, promptQueue };
   local = createDeskServer(
     { ...deps, onSnapshot: (s) => remote.pushExternalSnapshot(s) },
     { portKind: "local", pollMs: 0, wsHeartbeatMs: 0 }
   );
-  remote = createDeskServer(deps, { portKind: "remote", pollMs: 0, wsHeartbeatMs: 0 });
+  remote = createDeskServer({ ...deps, onSnapshot: (s) => local.pushExternalSnapshot(s) }, { portKind: "remote", pollMs: 0, wsHeartbeatMs: 0 });
   await local.refreshSnapshot();
   await listen(local.server, localPort);
   const remotePort = await listen(remote.server);
   const token = "test-device-token-0123456789abcdef";
   store.upsertDevice("dev-1", "Phone", token, Date.now() + 86_400_000);
   cleanup.push(async () => {
+    fs.writeFileSync(file("reacted"), "");
     await remote.close();
     await local.close();
     store.close();
@@ -164,6 +174,10 @@ esac
       return local.refreshSnapshot();
     },
     setDown: (down: boolean) => (down ? fs.writeFileSync(file("down"), "") : fs.rmSync(file("down"), { force: true })),
+    /** Every Herdr read from now on answers this much later, with the fleet as it was at the start. */
+    setReadDelay: (seconds: number) => fs.writeFileSync(file("delay"), String(seconds)),
+    /** Lets the waits on an agent that got a prompt end. */
+    agentReacts: () => fs.writeFileSync(file("reacted"), ""),
     setScreen: (text: string) => fs.writeFileSync(file("screen.txt"), text),
     post: (port: "local" | "remote", route: string, body: object) =>
       fetch(`${baseUrl[port]}${route}`, {

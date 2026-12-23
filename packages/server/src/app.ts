@@ -32,6 +32,7 @@ import {
   type DeskConfig,
   type SecuritySettingsController,
 } from "./config.js";
+import { createFleetRefresh, type FleetRefresh, type RefreshJob } from "./fleetRefresh.js";
 import { registerActionRoutes } from "./http/actionRoutes.js";
 import { registerAdminPageRoutes } from "./http/adminPage.js";
 import { registerArtifactRoutes } from "./http/artifactRoutes.js";
@@ -49,6 +50,7 @@ import { registerAgendaRoutes } from "./http/agendaRoutes.js";
 import type { AgendaServiceApi } from "./adapters/agendaService.js";
 import { registerRolloverRoutes } from "./http/rolloverRoutes.js";
 import { registerSecuritySettingsRoutes } from "./http/securitySettingsRoutes.js";
+import { makeSendRefresh } from "./http/sendRefresh.js";
 import { registerSpaceRoutes } from "./http/spaceRoutes.js";
 import { registerTerminalRoutes } from "./http/terminalRoutes.js";
 import { registerVoiceSpeakerGateRoutes } from "./http/voiceSpeakerGateRoutes.js";
@@ -101,6 +103,8 @@ export interface DeskServerDeps {
   readonly serverStartedAtMs?: number;
   readonly serverGitSha?: string | null;
   readonly spaceState?: SpaceStateTrackerApi;
+  /** Both listeners must get the same one whenever they share a state tracker or a prompt queue. */
+  readonly fleetRefresh?: FleetRefresh;
   readonly promptQueue?: PromptQueueServiceApi;
   readonly checklist?: ChecklistServiceApi;
   readonly macReleases?: MacReleaseServiceApi;
@@ -253,17 +257,31 @@ export function createDeskServer(
     return snap;
   };
 
-  let refreshInFlight: Promise<DeskSnapshot> | null = null;
+  const fleetRefresh = deps.fleetRefresh ?? createFleetRefresh();
   const pendingFastFeedSpaces = new Set<string>();
   const triggerRefresh = () => {
+    if (stopping) return;
     void refreshSnapshot().catch(() => {
       // keep background refresh non-fatal
     });
   };
+  const refreshAfterSend = makeSendRefresh(deps.herdr, fleetRefresh.waitingPanes, () => {
+    if (stopping) return;
+    void fleetRefresh.refreshFromNow(refreshJob).catch(() => {
+      // non-fatal: the next poll reads again
+    });
+  });
 
   const refreshFeedForSpaces = (spaceKeys: ReadonlyArray<string>): boolean => {
     if (stopping || spaceKeys.length === 0 || liveSnapshot().spaces.length === 0) return false;
-    if (refreshInFlight) {
+    if (fleetRefresh.isRunning()) {
+      if (pendingFastFeedSpaces.size === 0) {
+        fleetRefresh.afterCurrent(() => {
+          const queued = Array.from(pendingFastFeedSpaces);
+          pendingFastFeedSpaces.clear();
+          refreshFeedForSpaces(queued);
+        });
+      }
       for (const key of spaceKeys) pendingFastFeedSpaces.add(key);
       return false;
     }
@@ -311,10 +329,10 @@ export function createDeskServer(
     securityState: currentSecurityState,
   });
 
-  const refreshSnapshot = async (): Promise<DeskSnapshot> => {
-    if (refreshInFlight) return refreshInFlight;
-    refreshInFlight = (async () => {
-      const read = await builder.read();
+  const refreshJob: RefreshJob = {
+    read: builder.read,
+    publish: (read) => {
+      if (stopping) return latestSnapshot;
       const snap = publish(builder.build(read, latestSnapshot));
       if (portKind === "local") {
         try {
@@ -324,16 +342,10 @@ export function createDeskServer(
         }
       }
       return snap;
-    })().finally(() => {
-      refreshInFlight = null;
-      if (!stopping && pendingFastFeedSpaces.size > 0) {
-        const queued = Array.from(pendingFastFeedSpaces);
-        pendingFastFeedSpaces.clear();
-        refreshFeedForSpaces(queued);
-      }
-    });
-    return refreshInFlight;
+    },
   };
+  const refreshSnapshot = async (): Promise<DeskSnapshot> =>
+    stopping ? latestSnapshot : fleetRefresh.refresh(refreshJob);
 
   const pushExternalSnapshot = (snap: DeskSnapshot) => {
     const sec = currentSecurityState();
@@ -561,6 +573,7 @@ export function createDeskServer(
     localUnlock,
     getSnapshot: liveSnapshot,
     triggerRefresh,
+    refreshAfterSend,
   });
 
   registerPermissionRoutes(app, {
@@ -583,6 +596,7 @@ export function createDeskServer(
     getSnapshot: liveSnapshot,
     localUnlock,
     triggerRefresh,
+    refreshAfterSend,
   });
 
   registerRolloverRoutes(app, {

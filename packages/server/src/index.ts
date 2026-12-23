@@ -26,6 +26,7 @@ import { makeTokenLedger30dAdapter } from "./adapters/tokenLedger30d.js";
 import { startVaultBackupTimer } from "./adapters/vaultBackup.js";
 import { createAthenaIndexService } from "./athena/service.js";
 import { createDeskServer, type DeskServerHandle } from "./app.js";
+import { createFleetRefresh } from "./fleetRefresh.js";
 import {
   createSecuritySettingsController,
   DEFAULT_LOCAL_LOCK_MODE,
@@ -44,6 +45,7 @@ import { createSpeakerGateController } from "./voice/speakerVerifier.js";
 import { createStaleAgyGuard } from "./voice/staleAgyGuard.js";
 import { createVoiceDiagnosticsLogger } from "./voice/voiceDiagnostics.js";
 
+export * from "./fleetRefresh.js";
 export * from "./privacy.js";
 export * from "./remotePrivacy.js";
 export * from "./snapshotDelta.js";
@@ -237,6 +239,7 @@ export async function startDeskV2(
     herdr,
     onDrained: triggerLocalRefresh,
   });
+  const fleetRefresh = createFleetRefresh();
   const quotaBurn = useDemo
     ? undefined
     : createQuotaBurnService({
@@ -408,6 +411,7 @@ export async function startDeskV2(
       serverGitSha,
       spaceState,
       promptQueue,
+      fleetRefresh,
       checklist,
       onSnapshot: (snap) => {
         remoteHandle?.pushExternalSnapshot(snap);
@@ -492,6 +496,7 @@ export async function startDeskV2(
         serverGitSha,
         spaceState,
         promptQueue,
+        fleetRefresh,
         checklist,
         onSnapshot: (snap) => {
           handle.pushExternalSnapshot(snap);

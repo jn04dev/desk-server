@@ -117,6 +117,8 @@ export interface HerdrAdapterApi {
       readonly isPrivate?: boolean;
     }
   ) => Effect.Effect<SendPromptResponse>;
+  /** Resolves once the agent works or blocks, after 5 s without that, or at once if Herdr cannot tell. */
+  readonly awaitAgentReaction: (paneId: string) => Promise<void>;
   readonly respondPermission: (
     paneId: string,
     input: {
@@ -750,6 +752,7 @@ export function makeHerdrAdapter(opts: {
     },
 
     sendPrompt: terminalActions.sendPrompt,
+    awaitAgentReaction: terminalActions.awaitAgentReaction,
     respondPermission: terminalActions.respondPermission,
     permissionPostSendWaitMs,
     readTerminal: terminalActions.readTerminal,
