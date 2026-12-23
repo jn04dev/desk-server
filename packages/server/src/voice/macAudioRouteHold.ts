@@ -56,8 +56,11 @@ export class MacAudioRouteHold {
     return this.audioSwitched;
   }
 
-  /** Throws if another live call holds the sound, or once `isClosed`. Call `release` after a failure too. */
-  async acquire(target: AudioRouteTarget, isClosed: () => boolean): Promise<void> {
+  /**
+   * Throws if another live call holds the sound, or once `isClosed`. Call `release` after a failure too.
+   * `onInputSwitched` runs while the output is still switching, which may yet fail.
+   */
+  async acquire(target: AudioRouteTarget, isClosed: () => boolean, onInputSwitched: () => void): Promise<void> {
     const { stateDir, nativeCfg, controller, runExec, deps, logger } = this.opts;
     const assertOpen = () => {
       if (isClosed()) throw new Error("Voice session closed");
@@ -99,6 +102,7 @@ export class MacAudioRouteHold {
       this.audioSwitched = true;
       await runExec(nativeCfg.micScript, ["roam", nativeCfg.micDevice], { timeout: 4000 });
       assertOpen();
+      onInputSwitched();
       await runExec(nativeCfg.switchAudioBin, ["-s", nativeCfg.speakerDevice, "-t", "output"], { timeout: 4000 });
       invalidateMacAudioRouteCache();
     });

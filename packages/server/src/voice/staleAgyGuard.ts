@@ -711,11 +711,14 @@ export function createStaleAgyGuard(deps: StaleAgyGuardDeps = {}): StaleAgyGuard
       }
       const cached = paneCache.get(paneId);
       const now = clock();
+      // A process keeps the binary it started with: one that runs the file now on disk stays clean while both last.
+      const runsLiveBinary =
+        cached?.result.status === "clean" && liveInode !== null && cached.result.mappedInode === liveInode;
       if (
         cached &&
         cached.result.status !== "unknown" &&
         cached.observedLiveInode === liveInode &&
-        now - cached.result.checkedAt < VOICE_PREFLIGHT_CACHE_TTL_MS &&
+        (runsLiveBinary || now - cached.result.checkedAt < VOICE_PREFLIGHT_CACHE_TTL_MS) &&
         (cached.result.pid === null || isPidAlive(cached.result.pid))
       ) {
         return cached.result;

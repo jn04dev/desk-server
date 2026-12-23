@@ -293,6 +293,9 @@ export function makeVoiceService(opts: {
         const reqPaneId = typeof body.paneId === "string" ? body.paneId : null;
         const explicitTarget = Boolean(reqSpaceKey || reqPaneId);
         const takeover = body.takeover === true;
+        const audioTransport = transportFor(portKind, negotiatedCaps);
+        const readEngineStatus = () => engineFactory(opts.cfg, audioTransport).status(true);
+        let engineStatus: VoiceEngineStatus | null = null;
         let target: ReturnType<typeof resolveSpaceTarget> = null;
 
         if (isNativeCliConfigured()) {
@@ -318,30 +321,33 @@ export function makeVoiceService(opts: {
             return { ...validated };
           }
           target = validated.target;
-          if (staleAgyGuard) {
-            const staleCheck = await staleAgyGuard.checkPaneForVoice(target.paneId, target.label);
-            if (staleCheck.stale) {
-              logger.log({
-                kind: "voice_session_rejected",
-                spaceKey: target.spaceKey,
-                summary: `Native CLI voice blocked: stale agy binary on ${target.label} (${target.paneId})`,
-                payload: {
-                  portKind,
-                  targetPaneId: target.paneId,
-                  pid: staleCheck.pid,
-                  reason: staleCheck.reason ?? "stale_agy_binary",
-                },
-                level: "warn",
-              });
-              return { ...voiceRejection.staleAgy(target.label, target.local) };
-            }
+          // Three independent reads that change nothing, so they run together.
+          const [staleCheck, activeMac, status] = await Promise.all([
+            staleAgyGuard?.checkPaneForVoice(target.paneId, target.label),
+            findActiveAgyVoicePane({
+              spaces: opts.getSnapshot().spaces,
+              preferredPaneId: target.paneId,
+              herdrBin: nativeCfg.herdrBin,
+              execFile: nativeDeps.execFile,
+            }),
+            readEngineStatus(),
+          ]);
+          engineStatus = status;
+          if (staleCheck?.stale) {
+            logger.log({
+              kind: "voice_session_rejected",
+              spaceKey: target.spaceKey,
+              summary: `Native CLI voice blocked: stale agy binary on ${target.label} (${target.paneId})`,
+              payload: {
+                portKind,
+                targetPaneId: target.paneId,
+                pid: staleCheck.pid,
+                reason: staleCheck.reason ?? "stale_agy_binary",
+              },
+              level: "warn",
+            });
+            return { ...voiceRejection.staleAgy(target.label, target.local) };
           }
-          const activeMac = await findActiveAgyVoicePane({
-            spaces: opts.getSnapshot().spaces,
-            preferredPaneId: target.paneId,
-            herdrBin: nativeCfg.herdrBin,
-            execFile: nativeDeps.execFile,
-          });
           if (activeMac?.isPrivate) {
             logger.log({
               kind: "voice_session_rejected",
@@ -438,8 +444,8 @@ export function makeVoiceService(opts: {
           sessionId,
           subprotocol: VOICE_SUBPROTOCOL,
           ticketPrefix: TICKET_PREFIX,
-          engine: await engineFactory(opts.cfg, transportFor(portKind, negotiatedCaps)).status(true),
-          audioTransport: transportFor(portKind, negotiatedCaps),
+          engine: engineStatus ?? (await readEngineStatus()),
+          audioTransport,
           target,
           idleResetS: opts.cfg.idleResetS,
           ...(negotiatedCaps.length > 0 ? { capabilities: negotiatedCaps } : {}),

@@ -289,7 +289,9 @@ export class NativeCliVoiceEngine implements VoiceEngine {
     };
 
     try {
-      const readiness = await this.controller.checkStatus(true, this.audioTransport);
+      // The session request has just checked this; ask again only if that failed or is old.
+      let readiness = await this.controller.checkStatus(false, this.audioTransport);
+      if (!readiness.ready) readiness = await this.controller.checkStatus(true, this.audioTransport);
       if (!readiness.ready) throw new Error(readiness.hint);
       if (this.closed) throw new Error("Voice session closed");
 
@@ -384,12 +386,23 @@ export class NativeCliVoiceEngine implements VoiceEngine {
 
   /** Tunnel steps 1-4: BlackHole route, crash-safe restore file, audio bridge. */
   private async openTunnel(ctx: VoiceEngineContext, target: NativeCliTargetMatch): Promise<void> {
-    await this.route.acquire(
+    let bridgeReady: Promise<void> | undefined;
+    const routed = this.route.acquire(
       { sessionId: ctx.sessionId, spaceKey: target.spaceKey, paneId: target.paneId },
-      () => this.closed
+      () => this.closed,
+      () => {
+        // 4) The bridge opens its devices by name, so it need not wait for the output switch.
+        bridgeReady = this.startBridge(ctx, target);
+        bridgeReady.catch(() => {});
+      }
     );
-    if (this.closed) throw new Error("Voice session closed");
-    // 4) Launch Swift CoreAudio full-duplex helper and await ready handshake on stderr
+    // Teardown must find the bridge even if the switch failed.
+    await routed.finally(() => bridgeReady?.catch(() => {}));
+    await bridgeReady;
+  }
+
+  /** Launches the Swift CoreAudio full-duplex helper and awaits its ready handshake on stderr. */
+  private async startBridge(ctx: VoiceEngineContext, target: NativeCliTargetMatch): Promise<void> {
     this.bridge = await startNativeAudioBridge({
       nativeCfg: this.nativeCfg,
       sampleRateIn: this.cfg.sampleRateIn,
@@ -397,6 +410,9 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       spawnBridge: this.deps.spawnBridge,
       speakEndDebounceMs: this.speakEndDebounceMs,
       isClosed: () => this.closed,
+      // Until the bridge runs, the output is switched and `agy` has got F6, the bridge can hear whatever
+      // else the Mac plays. None of that belongs in the call.
+      isLive: () => this.f6Sent && !this.switching,
       onSpeakingChanged: (speaking) => {
         this.micGate.onSpeakingChanged(speaking);
         this.emit({ type: "state", state: speaking ? "speaking" : "listening" });
