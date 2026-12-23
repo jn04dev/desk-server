@@ -1,11 +1,13 @@
 import {
   CAP_FEED_PATCH_TAIL_V1,
+  CAP_FEED_SPLICE_V1,
   CAP_LAZY_FEEDS_V1,
   CAP_SNAPSHOT_DELTA_V1,
   DESK_CAPABILITIES_HEADER,
   LAZY_BACKGROUND_FEED_TAIL,
   type DeskSnapshot,
   type FeedItem,
+  type FeedSplice,
   type Space,
   type SpaceFeedDelta,
   type WsSnapshotDeltaMessage,
@@ -23,6 +25,7 @@ export interface DeskClientCapabilities {
   readonly snapshotDelta: boolean;
   readonly lazyFeeds: boolean;
   readonly feedPatchTail: boolean;
+  readonly feedSplice?: boolean;
 }
 
 export const NO_DESK_CAPABILITIES: DeskClientCapabilities = {
@@ -59,6 +62,7 @@ export function parseDeskCapabilities(
   let snapshotDelta = false;
   let lazyFeeds = false;
   let feedPatchTail = false;
+  let feedSplice: boolean | undefined;
   const tokens = parts.join(",").split(",");
   let seen = 0;
   for (const raw of tokens) {
@@ -69,8 +73,9 @@ export function parseDeskCapabilities(
     if (tok === CAP_SNAPSHOT_DELTA_V1) snapshotDelta = true;
     else if (tok === CAP_LAZY_FEEDS_V1) lazyFeeds = true;
     else if (tok === CAP_FEED_PATCH_TAIL_V1) feedPatchTail = true;
+    else if (tok === CAP_FEED_SPLICE_V1) feedSplice = true;
   }
-  return { snapshotDelta, lazyFeeds, feedPatchTail };
+  return { snapshotDelta, lazyFeeds, feedPatchTail, feedSplice };
 }
 
 export function parseActiveSpaceParam(searchParams?: URLSearchParams | null): string | null {
@@ -129,6 +134,37 @@ function feedArrayEqual(a: ReadonlyArray<FeedItem>, b: ReadonlyArray<FeedItem>):
     if (!feedItemEqual(a[i]!, b[i]!)) return false;
   }
   return true;
+}
+
+/**
+ * The rows that differ between two feeds, as splices of `prev`. A row is kept only when it is equal
+ * and still in order, and every other row of `next` is carried, so the result is always `next`.
+ */
+function computeFeedSplices(
+  prev: ReadonlyArray<FeedItem>,
+  next: ReadonlyArray<FeedItem>
+): FeedSplice[] {
+  const nextIndexById = new Map(next.map((item, i) => [item.id, i]));
+  const splices: FeedSplice[] = [];
+  let prevPos = 0;
+  let nextPos = 0;
+  const keepRow = (prevIndex: number, nextIndex: number): void => {
+    if (prevIndex > prevPos || nextIndex > nextPos) {
+      splices.push({
+        index: prevPos,
+        deleteCount: prevIndex - prevPos,
+        items: next.slice(nextPos, nextIndex),
+      });
+    }
+    prevPos = prevIndex + 1;
+    nextPos = nextIndex + 1;
+  };
+  prev.forEach((item, i) => {
+    const match = nextIndexById.get(item.id) ?? -1;
+    if (match >= nextPos && feedItemEqual(item, next[match]!)) keepRow(i, match);
+  });
+  keepRow(prev.length, next.length);
+  return splices;
 }
 
 export function resolveLazyActiveSpaceKey(
@@ -203,7 +239,7 @@ function hasDisappearedOptionalKey(prev: object, next: object): boolean {
 function computeSpaceDelta(
   prev: Space,
   next: Space,
-  opts: { readonly feedPatchTail?: boolean } = {}
+  opts: { readonly feedPatchTail?: boolean; readonly feedSplice?: boolean } = {}
 ): { readonly kind: "unchanged" } | { readonly kind: "delta"; readonly delta: SpaceFeedDelta } | { readonly kind: "full_required" } {
   if (prev === next) return { kind: "unchanged" };
 
@@ -327,6 +363,7 @@ function computeSpaceDelta(
   if (!feedArrayEqual(prev.feed, next.feed)) {
     changed = true;
     let encodedFeed = false;
+    let carriedRows = next.feed.length;
     if (prev.feed.length > 0 && next.feed.length > 0) {
       const firstNextId = next.feed[0]!.id;
       const dropHead = prev.feed.findIndex((item) => item.id === firstNextId);
@@ -353,12 +390,19 @@ function computeSpaceDelta(
               dropHead > 0
                 ? { dropCount, items: tailItems, windowCap: next.feed.length }
                 : { dropCount, items: tailItems };
+            carriedRows = tailItems.length;
             encodedFeed = true;
           }
         }
       }
     }
-    if (!encodedFeed) {
+    // The window sheds old tool rows from mid-feed, after which a tail patch carries every later row.
+    const splices =
+      opts.feedSplice && patch.feedAppend === undefined ? computeFeedSplices(prev.feed, next.feed) : null;
+    if (splices && splices.reduce((rows, splice) => rows + splice.items.length, 0) < carriedRows) {
+      delete patch.feedPatchTail;
+      patch.feedSplices = splices;
+    } else if (!encodedFeed) {
       patch.feedReplace = next.feed;
     }
   }
@@ -388,6 +432,7 @@ export function computeSnapshotDelta(
     readonly seq: number;
     readonly suppressLocalSpaceUpdates?: boolean;
     readonly feedPatchTail?: boolean;
+    readonly feedSplice?: boolean;
   }
 ): ComputeSnapshotDeltaResult {
   const delta: Record<string, unknown> = {
@@ -497,6 +542,7 @@ export function computeSnapshotDelta(
     }
     const spaceDeltaRes = computeSpaceDelta(prevSpace, nextSpace, {
       feedPatchTail: opts.feedPatchTail === true,
+      feedSplice: opts.feedSplice === true,
     });
     if (spaceDeltaRes.kind === "full_required") {
       requiresFullSnapshot = true;
@@ -563,6 +609,12 @@ export function applySnapshotDelta(base: DeskSnapshot, delta: WsSnapshotDeltaMes
     let nextFeed: ReadonlyArray<FeedItem> = cur.feed;
     if (sd.feedReplace !== undefined) {
       nextFeed = sd.feedReplace;
+    } else if (sd.feedSplices !== undefined) {
+      const merged = [...cur.feed];
+      for (const { index, deleteCount, items } of sd.feedSplices.toReversed()) {
+        merged.splice(index, deleteCount, ...items);
+      }
+      nextFeed = merged;
     } else if (sd.feedPatchTail !== undefined) {
       const keepCount = Math.max(0, cur.feed.length - Math.max(0, sd.feedPatchTail.dropCount));
       const merged = [...cur.feed.slice(0, keepCount), ...sd.feedPatchTail.items];
