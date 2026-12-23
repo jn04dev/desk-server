@@ -392,7 +392,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       () => this.closed,
       () => {
         // 4) The bridge opens its devices by name, so it need not wait for the output switch.
-        bridgeReady = this.startBridge(ctx, target);
+        bridgeReady = this.startBridge();
         bridgeReady.catch(() => {});
       }
     );
@@ -402,7 +402,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
   }
 
   /** Launches the Swift CoreAudio full-duplex helper and awaits its ready handshake on stderr. */
-  private async startBridge(ctx: VoiceEngineContext, target: NativeCliTargetMatch): Promise<void> {
+  private async startBridge(): Promise<void> {
     this.bridge = await startNativeAudioBridge({
       nativeCfg: this.nativeCfg,
       sampleRateIn: this.cfg.sampleRateIn,
@@ -412,7 +412,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       isClosed: () => this.closed,
       // Until the bridge runs, the output is switched and `agy` has got F6, the bridge can hear whatever
       // else the Mac plays. None of that belongs in the call.
-      isLive: () => this.f6Sent && !this.switching,
+      isLive: () => this.f6Sent,
       onSpeakingChanged: (speaking) => {
         this.micGate.onSpeakingChanged(speaking);
         this.emit({ type: "state", state: speaking ? "speaking" : "listening" });
@@ -426,11 +426,11 @@ export class NativeCliVoiceEngine implements VoiceEngine {
         const scalarLabel = diag.previousScalar !== null ? `scalar=${diag.previousScalar}` : "scalar=unknown";
         this.logger?.log({
           kind: "voice_audio_warning",
-          spaceKey: this.activeSpaceKey ?? target.spaceKey,
+          spaceKey: this.activeSpaceKey,
           summary: `Restored ${diag.device} (${diag.scope}) unity gain during ${diag.phase} (${scalarLabel}, muted=${diag.previousMuted})`,
           payload: {
-            sessionId: this.ctx?.sessionId ?? ctx.sessionId,
-            paneId: this.activePaneId ?? target.paneId,
+            sessionId: this.ctx?.sessionId ?? "",
+            paneId: this.activePaneId,
             event: diag.event,
             phase: diag.phase,
             device: diag.device,
@@ -441,19 +441,26 @@ export class NativeCliVoiceEngine implements VoiceEngine {
           level: "warn",
         });
       },
-      onRuntimeError: (code, message, detail) => {
-        this.logger?.log({
-          kind: code === "native_bridge_crashed" ? "voice_bridge_crashed" : "voice_bridge_error",
-          spaceKey: this.activeSpaceKey,
-          summary: message,
-          payload: { sessionId: this.ctx?.sessionId ?? "", paneId: this.activePaneId, ...detail },
-          level: "error",
-        });
-        void this.closeAsync();
-        this.emit({ type: "error", code, message });
-        this.emit({ type: "state", state: "idle_reset", detail: "Live Voice ended. Your Mac's sound is back to normal." });
-      },
+      onRuntimeError: (code, message, detail) => this.endWithoutBridge(code, message, detail),
     });
+  }
+
+  /** A call cannot go on without its bridge: hang up, put the sound back and tell the client. */
+  private endWithoutBridge(
+    code: "native_bridge_error" | "native_bridge_crashed",
+    message: string,
+    detail: Record<string, unknown>
+  ): void {
+    this.logger?.log({
+      kind: code === "native_bridge_crashed" ? "voice_bridge_crashed" : "voice_bridge_error",
+      spaceKey: this.activeSpaceKey,
+      summary: message,
+      payload: { sessionId: this.ctx?.sessionId ?? "", paneId: this.activePaneId, ...detail },
+      level: "error",
+    });
+    void this.closeAsync();
+    this.emit({ type: "error", code, message });
+    this.emit({ type: "state", state: "idle_reset", detail: "Live Voice ended. Your Mac's sound is back to normal." });
   }
 
   updateContext(patch: Partial<VoiceEngineContext>): void {
@@ -502,28 +509,36 @@ export class NativeCliVoiceEngine implements VoiceEngine {
         return;
       }
       const prevPane = this.activePaneId;
+      const prevBridge = this.bridge;
+      this.bridge = null;
       this.switching = true;
       this.dtxPaused = false;
       this.micGate.resetForSwitch();
+      const closedDuringSwitch = () => {
+        if (this.closed) result = { ok: false, error: "Voice session closed during Space switch." };
+        return this.closed;
+      };
       try {
-        if (prevPane && this.f6Sent && PANE_ID_RE.test(prevPane)) {
-          try {
-            await this.runExec(this.nativeCfg.herdrBin, ["pane", "send-keys", prevPane, "f7"], { timeout: 3000 });
-          } catch {
-            // previous pane may have closed
-          }
-          this.f6Sent = false;
-          if (this.switchDelayMs > 0) {
-            await new Promise((r) => setTimeout(r, this.switchDelayMs));
-          }
-        }
-        if (this.closed) {
-          result = { ok: false, error: "Voice session closed during Space switch." };
-          return;
-        }
+        const hangUp = this.f6Sent && prevPane && PANE_ID_RE.test(prevPane);
+        // The old bridge still holds speech meant for the old pane: in its pipe, its resampler and its
+        // playback buffer. It is gone before the next `agy` listens, and the new one starts empty.
+        await Promise.all([
+          hangUp &&
+            this.runExec(this.nativeCfg.herdrBin, ["pane", "send-keys", prevPane, "f7"], { timeout: 3000 }).catch(() => {
+              // previous pane may have closed
+            }),
+          prevBridge?.stopAsync(),
+        ]);
+        this.f6Sent = false;
+        if (closedDuringSwitch()) return;
         this.activePaneId = nextTarget.paneId;
         this.activeSpaceKey = nextTarget.spaceKey;
         this.route.retarget(nextTarget.paneId);
+        await Promise.all([
+          hangUp && this.switchDelayMs > 0 && new Promise((r) => setTimeout(r, this.switchDelayMs)),
+          prevBridge && this.startBridge(),
+        ]);
+        if (closedDuringSwitch()) return;
         await this.runExec(this.nativeCfg.herdrBin, ["pane", "send-keys", nextTarget.paneId, "f6"], { timeout: 4000 });
         this.f6Sent = true;
         if (this.ctx) {
@@ -538,10 +553,12 @@ export class NativeCliVoiceEngine implements VoiceEngine {
         this.emit({ type: "state", state: "listening", detail: `Native agy Voice live (${nextTarget.label})` });
         result = { ok: true };
       } catch (err) {
-        result = {
-          ok: false,
-          error: sanitizeForDisplay(err instanceof Error ? err.message : "Failed to switch Space voice"),
-        };
+        const error = sanitizeForDisplay(err instanceof Error ? err.message : "Failed to switch Space voice");
+        result = { ok: false, error };
+        if (prevBridge && !this.bridge && !this.closed) {
+          const cause = err instanceof Error && typeof err.cause === "string" ? { detail: err.cause } : {};
+          this.endWithoutBridge("native_bridge_error", error, { during: "space_switch", ...cause });
+        }
       } finally {
         this.switching = false;
       }

@@ -10,6 +10,7 @@ import {
   createNativeCliController,
   defaultNativeCliConfig,
   NativeCliVoiceEngine,
+  spaceKey,
   type EngineEvent,
   type NativeCliExecDeps,
 } from "../packages/server/src/index.js";
@@ -17,6 +18,7 @@ import { createStaleAgyGuard } from "../packages/server/src/voice/staleAgyGuard.
 import { makeVoiceService } from "../packages/server/src/voice/hub.js";
 
 const PANE = "w2D:p8S";
+const OTHER = { spaceKey: spaceKey("DESK V2"), paneId: "w3A:p1", label: "DESK V2" };
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
@@ -29,8 +31,22 @@ class FakeBridge extends EventEmitter {
   stderr = new PassThrough();
   exitCode: number | null = null;
   killed = false;
+  /** Mic audio the bridge has taken in but not played yet. */
+  readonly backlog: Buffer[] = [];
+  private readonly playing: ReturnType<typeof setInterval>;
+
+  constructor(play: (chunk: Buffer) => void) {
+    super();
+    this.stdin.on("data", (chunk: Buffer) => this.backlog.push(chunk));
+    this.playing = setInterval(() => {
+      const next = this.backlog.shift();
+      if (next) play(next);
+    }, 5);
+  }
+
   kill() {
     this.killed = true;
+    clearInterval(this.playing);
     this.exitCode = 0;
     queueMicrotask(() => this.emit("close", 0, null));
     return true;
@@ -46,14 +62,32 @@ function voicedPcm(): Buffer {
   return pcm;
 }
 
+/** 20 ms of mic speech at 16 kHz, at a level that tells one sentence from another. */
+function speech(level: number): Uint8Array {
+  const pcm = Buffer.alloc(640);
+  for (let i = 0; i < 320; i++) pcm.writeInt16LE(i % 2 ? -level : level, i * 2);
+  return new Uint8Array(pcm);
+}
+
 /** Runs the real voice service or engine and records every external command as it starts and ends. */
-function makeRig(opts: { failOutputSwitch?: boolean; devicesMissingOnce?: boolean; macVoiceActive?: () => boolean; during?: (command: string, bridges: FakeBridge[]) => Promise<void> } = {}) {
+function makeRig(
+  opts: {
+    failOutputSwitch?: boolean;
+    failBridge?: number;
+    devicesMissingOnce?: boolean;
+    macVoiceActive?: () => boolean;
+    during?: (command: string, bridges: FakeBridge[]) => Promise<void>;
+  } = {}
+) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-v2-call-start-"));
   cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   const spaces = buildDemoFixture().spaces;
   const log: string[] = [];
   const bridges: FakeBridge[] = [];
   const events: EngineEvent[] = [];
+  /** The pane whose `agy` is listening to the Mac's mic now, and what each pane has heard. */
+  let listening: string | null = null;
+  const micHeard: Array<{ pane: string; level: number }> = [];
   let devicesMissing = opts.devicesMissingOnce === true;
 
   const reply = (args: ReadonlyArray<string>): { name: string; stdout: string } => {
@@ -76,6 +110,7 @@ function makeRig(opts: { failOutputSwitch?: boolean; devicesMissingOnce?: boolea
     if (args[1] === "read") {
       return { name: "pane-read", stdout: opts.macVoiceActive?.() ? "● Live 00:12 · f6 mute · f7 hang up\n" : ">\n" };
     }
+    if (args[1] === "send-keys") listening = args[3] === "f6" ? String(args[2]) : null;
     if (args[1] === "send-keys") return { name: String(args[3]), stdout: "" };
     if (args[0] === "-c") return { name: "read-device", stdout: "External\n" };
     if (args[0] === "roam") return { name: "roam", stdout: "" };
@@ -114,9 +149,13 @@ function makeRig(opts: { failOutputSwitch?: boolean; devicesMissingOnce?: boolea
     staleAgyGuard,
     spawnBridge: () => {
       log.push("bridge");
-      const bridge = new FakeBridge();
+      const bridge = new FakeBridge((chunk) => {
+        if (listening) micHeard.push({ pane: listening, level: chunk.readInt16LE(0) });
+      });
+      cleanups.push(() => void bridge.kill());
       bridges.push(bridge);
-      setTimeout(() => bridge.stderr.write('{"event":"ready"}\n'), 5);
+      const answer = bridges.length === opts.failBridge ? '{"event":"error","message":"no device"}' : '{"event":"ready"}';
+      setTimeout(() => bridge.stderr.write(`${answer}\n`), 5);
       return bridge as unknown as ChildProcess;
     },
   };
@@ -150,6 +189,7 @@ function makeRig(opts: { failOutputSwitch?: boolean; devicesMissingOnce?: boolea
     log,
     bridges,
     events,
+    micHeard,
     heard: () => events.filter((e) => e.type === "audio" || (e.type === "state" && e.state === "speaking")),
     engine,
     controller,
@@ -284,5 +324,74 @@ describe("Live Voice call start", () => {
     rig.restartAgy();
     await rig.staleAgyGuard.checkPaneForVoice(PANE, "ATHENA");
     expect(rig.count("lsof")).toBe(2);
+  });
+});
+
+describe("moving a call to another Space", () => {
+  it("never plays speech still waiting in the bridge to the next Space", async () => {
+    const rig = makeRig();
+    await rig.open();
+    for (let i = 0; i < 60; i++) rig.engine.sendAudio(speech(5000), 16000);
+    await tick(30);
+    expect(rig.bridges[0]!.backlog.length).toBeGreaterThan(20);
+
+    expect(await rig.engine.switchTarget(OTHER)).toEqual({ ok: true });
+    expect(rig.bridges).toHaveLength(2);
+    expect(rig.bridges[0]!.killed).toBe(true);
+    await tick(60);
+    expect(rig.micHeard.length).toBeGreaterThan(0);
+    expect(rig.micHeard.filter((h) => h.pane === OTHER.paneId)).toEqual([]);
+
+    for (let i = 0; i < 5; i++) rig.engine.sendAudio(speech(7000), 16000);
+    await tick(60);
+    const next = rig.micHeard.filter((h) => h.pane === OTHER.paneId);
+    expect(next.length).toBeGreaterThan(0);
+    expect(next.every((h) => h.level === 7000)).toBe(true);
+    expect(rig.micHeard.filter((h) => h.pane === PANE).every((h) => h.level === 5000)).toBe(true);
+  });
+
+  it("starts the new bridge before F6, and lets nothing out until F6 has gone through", async () => {
+    let moving = false;
+    const rig = makeRig({
+      during: async (_command, bridges) => {
+        if (!moving) return;
+        for (const bridge of bridges) if (!bridge.killed) bridge.stdout.write(voicedPcm());
+        await tick(5);
+      },
+    });
+    await rig.open();
+    moving = true;
+    const before = rig.log.length;
+    expect(await rig.engine.switchTarget(OTHER)).toEqual({ ok: true });
+    const steps = rig.log.slice(before);
+    expect(steps.filter((l) => ["f7 done", "bridge", "f6"].includes(l))).toEqual(["f7 done", "bridge", "f6"]);
+    expect(rig.heard()).toEqual([]);
+
+    rig.bridges[1]!.stdout.write(voicedPcm());
+    await tick(5);
+    expect(rig.heard().map((e) => e.type)).toEqual(["state", "audio"]);
+  });
+
+  it("ends the call when the new bridge does not start", async () => {
+    const rig = makeRig({ failBridge: 2 });
+    await rig.open();
+    expect(await rig.engine.switchTarget(OTHER)).toMatchObject({ ok: false });
+    await rig.engine.closeAsync();
+    expect(rig.count("f6")).toBe(1);
+    expect(rig.events).toContainEqual(expect.objectContaining({ type: "error", code: "native_bridge_error" }));
+    expect(rig.events.at(-1)).toMatchObject({ type: "state", state: "idle_reset" });
+    expect(rig.controller.getActiveSession()).toBeNull();
+  });
+
+  it("leaves no bridge behind when the call is closed during the move", async () => {
+    const rig = makeRig();
+    await rig.open();
+    const moving = rig.engine.switchTarget(OTHER);
+    await tick(8);
+    await rig.engine.closeAsync();
+    expect(await moving).toMatchObject({ ok: false });
+    expect(rig.bridges.every((b) => b.killed)).toBe(true);
+    expect(rig.count("f6")).toBe(1);
+    expect(rig.controller.getActiveSession()).toBeNull();
   });
 });

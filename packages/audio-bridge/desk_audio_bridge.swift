@@ -131,17 +131,17 @@ final class FloatRingBuffer: @unchecked Sendable {
     private var storage: [Float]
     private let capacity: Int
     private let maxQueued: Int
-    private let trimTarget: Int
+    private let quietBlock: Int
     private var readIndex: Int = 0
     private var writeIndex: Int = 0
     private var count: Int = 0
     private var lock = os_unfair_lock()
     private var lastSample: Float = 0
 
-    init(capacity: Int, maxQueued: Int, trimTarget: Int) {
+    init(capacity: Int, maxQueued: Int, quietBlock: Int) {
         self.capacity = max(1024, capacity)
         self.maxQueued = min(self.capacity, max(512, maxQueued))
-        self.trimTarget = min(self.maxQueued, max(256, trimTarget))
+        self.quietBlock = min(self.maxQueued, max(1, quietBlock))
         self.storage = [Float](repeating: 0, count: self.capacity)
     }
 
@@ -149,17 +149,6 @@ final class FloatRingBuffer: @unchecked Sendable {
         guard !samples.isEmpty else { return }
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
-
-        // Keep latency bounded if upstream bursts ahead of playback clock
-        if count + samples.count > maxQueued {
-            let desiredAfterPush = trimTarget
-            let keepExisting = max(0, desiredAfterPush - samples.count)
-            if count > keepExisting {
-                let drop = count - keepExisting
-                readIndex = (readIndex + drop) % capacity
-                count -= drop
-            }
-        }
 
         let toWrite = min(samples.count, capacity)
         let startOffset = samples.count - toWrite
@@ -179,6 +168,12 @@ final class FloatRingBuffer: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
 
+        // A network stall delivers its speech in one burst. Catch up by skipping silence, never speech.
+        while count > maxQueued, nextBlockIsQuiet() {
+            readIndex = (readIndex + quietBlock) % capacity
+            count -= quietBlock
+        }
+
         let avail = min(count, frameCount)
         var last = lastSample
         for i in 0..<avail {
@@ -197,6 +192,16 @@ final class FloatRingBuffer: @unchecked Sendable {
             }
         }
         lastSample = last
+    }
+
+    /// Below RMS 0.0025, the level under which the app itself stops sending the mic as silence.
+    private func nextBlockIsQuiet() -> Bool {
+        var energy: Float = 0
+        for i in 0..<quietBlock {
+            let s = storage[(readIndex + i) % capacity]
+            energy += s * s
+        }
+        return energy < 0.0025 * 0.0025 * Float(quietBlock)
     }
 }
 
@@ -428,11 +433,11 @@ func runDuplex(
         throw NSError(domain: "DeskAudioBridge", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid output AVAudioFormat"])
     }
 
-    // Ring buffer: 500ms capacity, max 160ms queued before trimming to 40ms low-latency target
+    // Ring buffer: 1s capacity, silence skipped in 10ms blocks while more than 160ms is queued
     let ring = FloatRingBuffer(
-        capacity: Int(outDevRate * 0.5),
+        capacity: Int(outDevRate),
         maxQueued: Int(outDevRate * 0.16),
-        trimTarget: Int(outDevRate * 0.04)
+        quietBlock: Int(outDevRate * 0.01)
     )
     var scratchMono = [Float](repeating: 0, count: 4096)
     let sourceNode = AVAudioSourceNode(format: renderFmt) { _, _, frameCount, audioBufferList -> OSStatus in

@@ -666,9 +666,10 @@ describe("Phase 2 Engine C (native_cli), Interactive Terminal API, Bearer Auth, 
       });
     });
     expect(currentInput).toBe("BlackHole 2ch");
-    expect(bridges.length).toBe(2);
+    // Two for session 1, which got a new bridge when it moved to another Space, and one for session 2.
+    expect(bridges.length).toBe(3);
 
-    bridges[1]!.crash(1);
+    bridges[2]!.crash(1);
     const crashWaitDeadline = Date.now() + 1000;
     while (
       Date.now() < crashWaitDeadline &&
