@@ -589,7 +589,7 @@ export function scanDirectoryArtifacts(
   isSpaceLocal: boolean,
   maxCount = 8
 ): ReadonlyArray<IndexedArtifact> {
-  if (!dir || isPrivatePath(dir) || !fs.existsSync(dir)) return [];
+  if (!dir || !fs.existsSync(dir) || isPrivatePath(dir)) return [];
   let realRoot: string;
   try {
     realRoot = fs.realpathSync(dir);
@@ -603,31 +603,39 @@ export function scanDirectoryArtifacts(
   } catch {
     return [];
   }
-  const found: IndexedArtifact[] = [];
+  const candidates: Array<{ name: string; kind: ArtifactPreview["kind"]; realPath: string; st: fs.Stats }> = [];
   for (const entry of entries) {
     if (entry.name.startsWith(".")) continue;
     const kind = classifyArtifactExt(entry.name);
     if (!kind) continue;
-    const full = path.join(realRoot, entry.name);
-    let realPath: string;
-    let st: fs.Stats;
+    let realPath = path.join(realRoot, entry.name);
     try {
-      realPath = fs.realpathSync(full);
-      if (realPath !== realRoot && !realPath.startsWith(realRoot + path.sep)) continue;
-      if (isPrivatePath(realPath)) continue;
-      st = fs.statSync(realPath);
-      if (!st.isFile()) continue;
+      // A fresh lstat that is not a symlink proves this is already the real path inside realRoot.
+      // Do not cache it: a file can be swapped for a link to somewhere private between two scans.
+      let st = fs.lstatSync(realPath);
+      if (st.isSymbolicLink()) {
+        realPath = fs.realpathSync(realPath);
+        if (realPath !== realRoot && !realPath.startsWith(realRoot + path.sep)) continue;
+        st = fs.statSync(realPath);
+      }
+      if (st.isFile()) candidates.push({ name: entry.name, kind, realPath, st });
     } catch {
       continue;
     }
+  }
+  candidates.sort((a, b) => Math.round(b.st.mtimeMs) - Math.round(a.st.mtimeMs));
+  const found: IndexedArtifact[] = [];
+  for (const { name, kind, realPath, st } of candidates) {
+    if (found.length >= maxCount) break;
+    if (isPrivatePath(realPath)) continue;
     const id = crypto.createHash("sha256").update(`${sKey}:${realPath}`).digest("hex").slice(0, 16);
     found.push({
       preview: {
         id,
         spaceKey: sKey,
         kind,
-        title: sanitizeForDisplay(entry.name),
-        relativePath: entry.name,
+        title: sanitizeForDisplay(name),
+        relativePath: name,
         sizeBytes: st.size,
         updatedAt: Math.round(st.mtimeMs),
         local: isSpaceLocal,
@@ -636,8 +644,7 @@ export function scanDirectoryArtifacts(
       rootDir: realRoot,
     });
   }
-  found.sort((a, b) => b.preview.updatedAt - a.preview.updatedAt);
-  return found.slice(0, maxCount);
+  return found;
 }
 
 export function readIndexedArtifactContent(
