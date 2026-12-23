@@ -556,7 +556,7 @@ describe("Desk v2 server integration & Voice security invariants", () => {
     expect(stillHealthy.status).toBe(200);
   });
 
-  it("enforces local privacy on remote voice and closes remote WS with 1008 when device is forgotten", async () => {
+  it("enforces local privacy on remote voice and closes remote WS with 4401 when device is forgotten", async () => {
     const store = createSqliteEventStore(":memory:");
     const rawKey = crypto.randomBytes(24).toString("hex");
     store.upsertDevice("dev-phone-1", "iPhone", rawKey, Date.now() + 86_400_000);
@@ -663,11 +663,11 @@ describe("Desk v2 server integration & Voice security invariants", () => {
     expect(feedEv!.spokenText).toContain("New private reply from ATHENA is on screen.");
     expect(JSON.stringify(events)).not.toContain("999,999");
 
-    // Forget the paired device mid-session -> server MUST close WS with 1008
+    // Forget the paired device mid-session -> server MUST close WS with 4401
     store.forgetDevice("dev-phone-1");
     ws.send(JSON.stringify({ type: "ping" }));
     const closeCode = await closePromise;
-    expect(closeCode).toBe(1008);
+    expect(closeCode).toBe(4401);
   });
 
   it("runs Engine B LAN worker STT/TTS over loopback and refuses redirects", async () => {

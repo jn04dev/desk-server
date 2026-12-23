@@ -246,6 +246,7 @@ describe("BlackHole unity gain & zero-tx voice diagnostics", () => {
       sampleRateOut: 24000,
       speakEndDebounceMs: 30,
       isClosed: () => false,
+      isLive: () => true,
       spawnBridge: () => proc as unknown as ChildProcess,
       onSpeakingChanged: (s) => {
         speaking = s;
@@ -337,6 +338,7 @@ describe("BlackHole unity gain & zero-tx voice diagnostics", () => {
       sampleRateOut: 24000,
       speakEndDebounceMs: 30,
       isClosed: () => false,
+      isLive: () => true,
       spawnBridge: () => proc as unknown as ChildProcess,
       onSpeakingChanged: () => {},
       onAudio: (pcm16) => audioChunks.push(pcm16),

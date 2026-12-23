@@ -28,6 +28,7 @@ import {
   resolveSnapshotBroadcastKey,
   type SnapshotBroadcastKey,
 } from "./snapshotBroadcastDiff.js";
+import { createWsLiveCheck, WS_DEVICE_REVOKED, type WsLiveCheck } from "../security/wsLiveCheck.js";
 import { handleTerminalWsUpgrade, type TerminalClientMeta } from "./terminalWsHandler.js";
 import {
   sendFullSnapshotToPushClient,
@@ -229,28 +230,13 @@ export function attachDeskWebSockets(
   const makeLiveCheck = (
     hdrs: Record<string, string | string[] | undefined>,
     deviceId: string | null
-  ): (() => boolean) => {
-    const deviceRawKey = portKind === "remote" ? extractRemoteRawKey(hdrs) : null;
-    if (portKind === "remote" && deviceRawKey && deviceId) {
-      return () => {
-        if (ctx.isStopping()) return false;
-        const sess = deviceLookup.lookupSessionToken?.(deviceRawKey);
-        if (sess && sess.status === "valid") {
-          return sess.device.id === deviceId && sess.device.expiresAt > Date.now();
-        }
-        const found = deviceLookup.lookupByRawKey(deviceRawKey);
-        if (!found || found.id !== deviceId || found.expiresAt <= Date.now()) {
-          return false;
-        }
-        // S1: hardware-enrolled devices must keep an active session token (never static pairing token)
-        if (found.devicePublicKey) {
-          return false;
-        }
-        return true;
-      };
-    }
-    return () => !ctx.isStopping();
-  };
+  ): WsLiveCheck =>
+    createWsLiveCheck({
+      deviceLookup,
+      rawKey: portKind === "remote" ? extractRemoteRawKey(hdrs) : null,
+      deviceId: portKind === "remote" ? deviceId : null,
+      isStopping: ctx.isStopping,
+    });
 
   const closeUnlockedClientsForDevice = (deviceId: string) => {
     for (const [ws, meta] of Array.from(pushClients.entries())) {
@@ -314,11 +300,11 @@ export function attachDeskWebSockets(
         }
         continue;
       }
-      const revokedMatch = Boolean(revokedDeviceId && meta.deviceId === revokedDeviceId);
-      if (revokedMatch || !meta.liveCheck()) {
+      const ended = revokedDeviceId && meta.deviceId === revokedDeviceId ? WS_DEVICE_REVOKED : meta.liveCheck();
+      if (ended) {
         removePushClient(ws);
         try {
-          ws.close(4401, "device revoked or expired");
+          ws.close(ended.code, ended.reason);
         } catch {
           // ignore
         }
@@ -338,9 +324,9 @@ export function attachDeskWebSockets(
         meta.close(1001, "Desk Server stopping");
         continue;
       }
-      const revokedMatch = Boolean(revokedDeviceId && meta.deviceId === revokedDeviceId);
-      if (revokedMatch || !meta.liveCheck()) {
-        meta.close(4401, "device revoked or expired");
+      const ended = revokedDeviceId && meta.deviceId === revokedDeviceId ? WS_DEVICE_REVOKED : meta.liveCheck();
+      if (ended) {
+        meta.close(ended.code, ended.reason);
         continue;
       }
       if (meta.localUnlockCheck && !meta.localUnlockCheck()) {
@@ -406,10 +392,11 @@ export function attachDeskWebSockets(
       }
       return { ok: false };
     }
-    if (!meta.liveCheck()) {
+    const ended = meta.liveCheck();
+    if (ended) {
       removePushClient(ws);
       try {
-        ws.close(4401, "device revoked or expired");
+        ws.close(ended.code, ended.reason);
       } catch {
         // ignore
       }
@@ -491,10 +478,11 @@ export function attachDeskWebSockets(
     >();
 
     for (const [ws, meta] of Array.from(pushClients.entries())) {
-      if (!meta.liveCheck()) {
+      const ended = meta.liveCheck();
+      if (ended) {
         removePushClient(ws);
         try {
-          ws.close(4401, "device revoked or expired");
+          ws.close(ended.code, ended.reason);
         } catch {
           // ignore
         }
@@ -664,10 +652,11 @@ export function attachDeskWebSockets(
             }
             return;
           }
-          if (!liveCheck()) {
+          const ended = liveCheck();
+          if (ended) {
             removePushClient(ws);
             try {
-              ws.close(4401, "device revoked or expired");
+              ws.close(ended.code, ended.reason);
             } catch {
               // ignore
             }

@@ -21,9 +21,10 @@ export function registerQueueRoutes(
     readonly getSnapshot: () => DeskSnapshot;
     readonly localUnlock: LocalUnlockController;
     readonly triggerRefresh: () => void;
+    readonly refreshAfterSend: (paneId: string) => void;
   }
 ): void {
-  const { portKind, queue, getSnapshot, localUnlock, triggerRefresh } = ctx;
+  const { portKind, queue, getSnapshot, localUnlock, triggerRefresh, refreshAfterSend } = ctx;
 
   const authorizeSpace = (
     c: Context
@@ -79,7 +80,8 @@ export function registerQueueRoutes(
       dedupeScope: deviceId ?? "local",
       remotePort: portKind === "remote",
     });
-    if (res.body.ok) triggerRefresh();
+    if (res.deliveredPaneId) refreshAfterSend(res.deliveredPaneId);
+    else if (res.body.ok) triggerRefresh();
     return c.json(res.body, res.status as 200);
   });
 

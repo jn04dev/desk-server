@@ -51,6 +51,8 @@ const PANE_ID_RE = /^w[A-Za-z0-9]+:p[A-Za-z0-9]+$/;
 const TERMINAL_ALLOWED_KEYS_SET = new Set<string>(TERMINAL_ALLOWED_KEYS);
 const MAX_TERMINAL_INPUT_CHARS = 4000;
 const MAX_TERMINAL_INPUT_KEYS = 32;
+/** Past this age a Herdr read no longer counts, neither for sends nor to keep on screen. */
+export const MAX_SNAPSHOT_AGE_MS = 20_000;
 
 export const BLOCKED_BY_PERMISSION_ERROR =
   "This Space is waiting on a permission approval. Approve or deny the prompt above first.";
@@ -73,7 +75,10 @@ export interface HerdrRuntimeState {
   livePaneIds: Set<string>;
   blockedPermissionPaneIds: Set<string>;
   paneStateSeqs: Map<string, string>;
-  lastSnapshotAt: number;
+  /** When Herdr last confirmed `livePaneIds`; 0 after a failed read. Writes depend on this one. */
+  lastLiveSnapshotAt: number;
+  /** The last good read, however many have failed since. Only decides how long it stays on screen. */
+  lastDisplaySnapshotAt: number;
   readonly visiblePromptCache: Map<
     string,
     {
@@ -180,7 +185,7 @@ export function makeHerdrTerminalActions(ctx: {
             return { delivered: false, paneId, refused: true, error: `pane ${paneId} is not live` };
           }
           const isBlocked =
-            state.lastSnapshotAt > 0
+            state.lastLiveSnapshotAt > 0
               ? state.blockedPermissionPaneIds.has(paneId)
               : fixture.permissions.some((perm) => perm.paneId === paneId) ||
                 matchedPane.status === "blocked" ||
@@ -215,7 +220,7 @@ export function makeHerdrTerminalActions(ctx: {
           return res;
         }
 
-        if (Date.now() - state.lastSnapshotAt > 20000 || !state.livePaneIds.has(paneId)) {
+        if (Date.now() - state.lastLiveSnapshotAt > MAX_SNAPSHOT_AGE_MS || !state.livePaneIds.has(paneId)) {
           return {
             delivered: false,
             paneId,
@@ -308,6 +313,13 @@ export function makeHerdrTerminalActions(ctx: {
         );
         return res;
       });
+    },
+
+    async awaitAgentReaction(paneId: string): Promise<void> {
+      if (fixture || !PANE_ID_RE.test(paneId)) return;
+      const args = ["agent", "wait", paneId, "--until", "working", "--until", "blocked", "--timeout", "5000"];
+      // Any failure means "do not wait": an older Herdr without this command exits with a usage error.
+      await execFileAsync(herdrBin, args, { timeout: 8000 }).catch(() => {});
     },
 
     respondPermission: permissionResponder.respondPermission,
@@ -512,7 +524,7 @@ export function makeHerdrTerminalActions(ctx: {
           return res;
         }
 
-        if (Date.now() - state.lastSnapshotAt > 20000 || !state.livePaneIds.has(paneId)) {
+        if (Date.now() - state.lastLiveSnapshotAt > MAX_SNAPSHOT_AGE_MS || !state.livePaneIds.has(paneId)) {
           return {
             ok: false,
             paneId,

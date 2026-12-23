@@ -28,7 +28,7 @@ export interface PromptQueueServiceApi {
     readonly requestId?: string;
     readonly dedupeScope?: string;
     readonly remotePort?: boolean;
-  }) => Promise<{ readonly status: number; readonly body: PromptQueueAddResponse }>;
+  }) => Promise<{ readonly status: number; readonly body: PromptQueueAddResponse; readonly deliveredPaneId?: string }>;
 
   readonly updateItem: (
     spaceKey: string,
@@ -237,11 +237,10 @@ export function createPromptQueueService(opts: {
         );
         if (sendRes.delivered) {
           awaitingWorkStart.add(targetPane.paneId);
-          return finalize(
-            200,
-            { ok: true, delivered: true, queued: false, item: null },
-            true
-          );
+          return {
+            ...finalize(200, { ok: true, delivered: true, queued: false, item: null }, true),
+            deliveredPaneId: targetPane.paneId,
+          };
         }
         if (sendRes.blockedByPermission || sendRes.reason === "blocked_by_permission") {
           const persisted = persistQueuedItem(input.space, targetPane, checkedText.text, mode, remotePort);

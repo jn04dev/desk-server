@@ -52,7 +52,7 @@ import { readFixtureHerdrSnapshot } from "./herdrFixtureSnapshot.js";
 import { createHerdrPermissionProber } from "./herdrPermissionProbe.js";
 import { makeHerdrSpaceLifecycle, type SpaceLifecycleResult } from "./herdrSpaceLifecycle.js";
 import { resolveStablePaneUpdatedAt, resolveStableSpaceUpdatedAt } from "./herdrStability.js";
-import { makeHerdrTerminalActions, type HerdrRuntimeState } from "./herdrTerminal.js";
+import { makeHerdrTerminalActions, MAX_SNAPSHOT_AGE_MS, type HerdrRuntimeState } from "./herdrTerminal.js";
 import { parseAgentListEntries } from "./herdrAgentInfo.js";
 import type { PermissionAuthCheckResult } from "./permissionResponder.js";
 import {
@@ -98,6 +98,8 @@ export interface HerdrSnapshotResult {
   readonly spaces: ReadonlyArray<Space>;
   readonly permissions: ReadonlyArray<PermissionPrompt>;
   readonly paneSessionIds?: ReadonlyMap<string, string | null>;
+  /** Set on a failed read while the last good one is still recent enough to keep on screen. */
+  readonly keepLastGood?: boolean;
 }
 
 export interface HerdrAdapterApi {
@@ -115,6 +117,8 @@ export interface HerdrAdapterApi {
       readonly isPrivate?: boolean;
     }
   ) => Effect.Effect<SendPromptResponse>;
+  /** Resolves once the agent works or blocks, after 5 s without that, or at once if Herdr cannot tell. */
+  readonly awaitAgentReaction: (paneId: string) => Promise<void>;
   readonly respondPermission: (
     paneId: string,
     input: {
@@ -241,7 +245,8 @@ export function makeHerdrAdapter(opts: {
     livePaneIds: new Set<string>(),
     blockedPermissionPaneIds: new Set<string>(),
     paneStateSeqs: new Map<string, string>(),
-    lastSnapshotAt: 0,
+    lastLiveSnapshotAt: 0,
+    lastDisplaySnapshotAt: 0,
     visiblePromptCache: new Map(),
   };
   const permissionProber = createHerdrPermissionProber({
@@ -341,11 +346,15 @@ export function makeHerdrAdapter(opts: {
         }).pipe(Effect.either);
 
         if (raw._tag === "Left") {
+          // Nothing may be written to a pane until Herdr has confirmed again that it is there.
+          runtimeState.livePaneIds = new Set();
+          runtimeState.lastLiveSnapshotAt = 0;
           return {
             online: false,
             error: sanitizeForDisplay(raw.left),
             spaces: [],
             permissions: [],
+            keepLastGood: Date.now() - runtimeState.lastDisplaySnapshotAt <= MAX_SNAPSHOT_AGE_MS,
           };
         }
 
@@ -736,12 +745,14 @@ export function makeHerdrAdapter(opts: {
         runtimeState.livePaneIds = nextLivePanes;
         runtimeState.blockedPermissionPaneIds = activePermissionPaneIds;
         runtimeState.paneStateSeqs = paneStateSeqs;
-        runtimeState.lastSnapshotAt = Date.now();
+        runtimeState.lastLiveSnapshotAt = Date.now();
+        runtimeState.lastDisplaySnapshotAt = runtimeState.lastLiveSnapshotAt;
         return { online: true, error: null, spaces, permissions, paneSessionIds };
       });
     },
 
     sendPrompt: terminalActions.sendPrompt,
+    awaitAgentReaction: terminalActions.awaitAgentReaction,
     respondPermission: terminalActions.respondPermission,
     permissionPostSendWaitMs,
     readTerminal: terminalActions.readTerminal,

@@ -453,6 +453,7 @@ describe("Live Voice rejections read as plain English with additive errorCode me
       sampleRateOut: 24000,
       spawnBridge: () => proc as unknown as ChildProcess,
       isClosed: () => false,
+      isLive: () => true,
       onSpeakingChanged: () => {},
       onAudio: () => {},
       onRuntimeError: () => {},

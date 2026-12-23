@@ -53,6 +53,8 @@ export function startNativeAudioBridge(opts: {
   readonly spawnBridge?: NativeCliExecDeps["spawnBridge"];
   readonly speakEndDebounceMs?: number;
   readonly isClosed: () => boolean;
+  /** While false, everything the bridge hears is dropped: no audio goes out and nobody is "speaking". */
+  readonly isLive: () => boolean;
   readonly onSpeakingChanged: (speaking: boolean) => void;
   readonly onAudio: (pcm16: Uint8Array, sampleRate: number) => void;
   readonly onDiagnostic?: (diag: NativeAudioBridgeDiagnostic) => void;
@@ -273,7 +275,7 @@ export function startNativeAudioBridge(opts: {
         oddByteCarry = combined.slice(combined.byteLength - 1);
         combined = combined.subarray(0, combined.byteLength - 1);
       }
-      if (combined.byteLength < 2) return;
+      if (combined.byteLength < 2 || !opts.isLive()) return;
 
       const view = new DataView(combined.buffer, combined.byteOffset, combined.byteLength);
       let peak = 0;

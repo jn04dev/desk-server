@@ -583,13 +583,33 @@ function classifyArtifactExt(fileName: string): ArtifactPreview["kind"] | null {
   return null;
 }
 
+/**
+ * The real path and fresh stat of a listed file, or null when it may not be shown. Resolved in full every
+ * time: any folder above the root can be swapped for a link while the scan runs, and then a plain file at
+ * `full` is somewhere else entirely. The inode check ties what was listed to what was resolved.
+ */
+function resolveInsideRoot(
+  full: string,
+  realRoot: string,
+  listed: fs.Stats
+): { readonly realPath: string; readonly st: fs.Stats } | null {
+  try {
+    const realPath = fs.realpathSync(full);
+    if (!realPath.startsWith(realRoot + path.sep) || isPrivatePath(realPath)) return null;
+    const st = fs.lstatSync(realPath);
+    return st.isFile() && st.dev === listed.dev && st.ino === listed.ino ? { realPath, st } : null;
+  } catch {
+    return null;
+  }
+}
+
 export function scanDirectoryArtifacts(
   dir: string,
   sKey: string,
   isSpaceLocal: boolean,
   maxCount = 8
 ): ReadonlyArray<IndexedArtifact> {
-  if (!dir || isPrivatePath(dir) || !fs.existsSync(dir)) return [];
+  if (!dir || !fs.existsSync(dir) || isPrivatePath(dir)) return [];
   let realRoot: string;
   try {
     realRoot = fs.realpathSync(dir);
@@ -603,31 +623,36 @@ export function scanDirectoryArtifacts(
   } catch {
     return [];
   }
-  const found: IndexedArtifact[] = [];
+  // One stat per file is enough to pick the newest few. It proves nothing about where a file really is.
+  const candidates: Array<{ name: string; kind: ArtifactPreview["kind"]; full: string; st: fs.Stats }> = [];
   for (const entry of entries) {
     if (entry.name.startsWith(".")) continue;
     const kind = classifyArtifactExt(entry.name);
     if (!kind) continue;
     const full = path.join(realRoot, entry.name);
-    let realPath: string;
-    let st: fs.Stats;
     try {
-      realPath = fs.realpathSync(full);
-      if (realPath !== realRoot && !realPath.startsWith(realRoot + path.sep)) continue;
-      if (isPrivatePath(realPath)) continue;
-      st = fs.statSync(realPath);
-      if (!st.isFile()) continue;
+      const st = fs.statSync(full);
+      if (st.isFile()) candidates.push({ name: entry.name, kind, full, st });
     } catch {
       continue;
     }
+  }
+  candidates.sort((a, b) => Math.round(b.st.mtimeMs) - Math.round(a.st.mtimeMs));
+
+  const found: IndexedArtifact[] = [];
+  for (const { name, kind, full, st: listed } of candidates) {
+    if (found.length >= maxCount) break;
+    const checked = resolveInsideRoot(full, realRoot, listed);
+    if (!checked) continue;
+    const { realPath, st } = checked;
     const id = crypto.createHash("sha256").update(`${sKey}:${realPath}`).digest("hex").slice(0, 16);
     found.push({
       preview: {
         id,
         spaceKey: sKey,
         kind,
-        title: sanitizeForDisplay(entry.name),
-        relativePath: entry.name,
+        title: sanitizeForDisplay(name),
+        relativePath: name,
         sizeBytes: st.size,
         updatedAt: Math.round(st.mtimeMs),
         local: isSpaceLocal,
@@ -636,8 +661,7 @@ export function scanDirectoryArtifacts(
       rootDir: realRoot,
     });
   }
-  found.sort((a, b) => b.preview.updatedAt - a.preview.updatedAt);
-  return found.slice(0, maxCount);
+  return found;
 }
 
 export function readIndexedArtifactContent(

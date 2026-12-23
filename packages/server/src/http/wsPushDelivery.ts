@@ -8,6 +8,7 @@ import {
 } from "../snapshotDelta.js";
 import type { PortKind } from "../security/guard.js";
 import type { SnapshotBroadcastKey } from "./snapshotBroadcastDiff.js";
+import type { WsLiveCheck } from "../security/wsLiveCheck.js";
 
 const DELTA_FULL_COMPARE_THRESHOLD_BYTES = 32_768;
 
@@ -15,7 +16,7 @@ export interface PushClientMeta {
   readonly socket: Duplex;
   readonly deviceId: string | null;
   readonly authMethod: string | undefined;
-  readonly liveCheck: () => boolean;
+  readonly liveCheck: WsLiveCheck;
   readonly explicitUnlockCheck: (() => boolean) | null;
   readonly caps: DeskClientCapabilities;
   activeSpaceKey: string | null;

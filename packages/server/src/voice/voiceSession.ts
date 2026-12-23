@@ -14,6 +14,7 @@ import {
 } from "@desk-v2/schema";
 import type { VoiceConfig } from "../config.js";
 import { formatForSpeech, hideCredentials, isLocalRecord, refuseControlChars, sanitizeForDisplay } from "../privacy.js";
+import { WS_STOPPING, type WsLiveCheck } from "../security/wsLiveCheck.js";
 import { isSpacePrivateForRemote } from "../remotePrivacy.js";
 import type { PortKind } from "../security/guard.js";
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
@@ -67,7 +68,7 @@ export function attachVoiceWebSocketSession(opts: {
   readonly userName: string;
   readonly clock: () => number;
   readonly isStopping: () => boolean;
-  readonly liveCheck?: () => boolean;
+  readonly liveCheck?: WsLiveCheck;
   readonly getSnapshot: () => DeskSnapshot;
   readonly herdr: HerdrAdapterApi;
   readonly engineFactory: (cfg: VoiceConfig) => VoiceEngine;
@@ -246,7 +247,12 @@ export function attachVoiceWebSocketSession(opts: {
     }
   };
 
-  const stillLive = () => !closed && !opts.isStopping() && (!opts.liveCheck || opts.liveCheck());
+  /** Ends the session if its device or credential no longer allows it. True when it has ended. */
+  const endIfNotLive = (): boolean => {
+    const end = opts.isStopping() ? WS_STOPPING : opts.liveCheck?.();
+    if (end) cleanup(end.code, end.reason);
+    return closed;
+  };
 
   const onEngineEvent = (emittingEngine: VoiceEngine, ev: EngineEvent) => {
     if (closed) return;
@@ -288,10 +294,7 @@ export function attachVoiceWebSocketSession(opts: {
     ev: Extract<EngineEvent, { type: "tool_call" }>,
     emittingEngine: VoiceEngine
   ) => {
-    if (!stillLive()) {
-      cleanup(1008, "session revoked");
-      return;
-    }
+    if (endIfNotLive()) return;
     const isCloud = emittingEngine.isCloud || cfg.engine === "gemini_live";
     const result = await runVoiceToolCall(ev, { ...opts, isCloud, targetSpaceKey, targetPaneId, emit: emitJson });
     emittingEngine.sendToolResult(ev.callId, ev.name, result);
@@ -383,10 +386,7 @@ export function attachVoiceWebSocketSession(opts: {
   };
 
   const pollFeed = () => {
-    if (!stillLive()) {
-      cleanup(1008, "session revoked");
-      return;
-    }
+    if (endIfNotLive()) return;
     const idleMs = cfg.idleResetS * 1000;
     if (!idleResetSent && clock() - lastActivity >= idleMs) {
       idleResetSent = true;
@@ -585,10 +585,7 @@ export function attachVoiceWebSocketSession(opts: {
     });
 
   const handleWsMessage = async (raw: WebSocket.RawData, isBinary: boolean) => {
-    if (!stillLive()) {
-      cleanup(1008, "session revoked");
-      return;
-    }
+    if (endIfNotLive()) return;
     if (isBinary) {
       if (muted) return;
       const buf = Buffer.isBuffer(raw)
