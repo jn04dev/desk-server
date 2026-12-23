@@ -26,7 +26,7 @@ const GIT_BRANCH_TTL_MS = 15_000;
 const GIT_BRANCH_TIMEOUT_MS = 2_000;
 const MAX_LAST_LINE_CHARS = 120;
 const MAX_FILES_TOUCHED = 20;
-const MAX_RECENT_RECEIPTS_PER_SPACE = 10;
+const MAX_UNSAVED_RECEIPTS_PER_SPACE = 10;
 const MAX_BUFFERED_TOOL_EVENTS = 120;
 const MAX_GIT_CACHE_ENTRIES = 256;
 const MAX_TOOL_BUFFER_PANES = 256;
@@ -510,7 +510,8 @@ interface TrackedSpaceState {
   prevPrimaryPaneId: string | null;
   prevPrimaryStatus: PaneStatus | null;
   activeTurn: ActiveTurnState | null;
-  recentReceipts: FeedItem[];
+  /** Receipts whose write to the feed file failed (or has no stateDir); saved ones come back through readSpaceFeed. */
+  unsavedReceipts: FeedItem[];
 }
 
 export interface SpaceStateTrackerApi {
@@ -543,14 +544,15 @@ export function createSpaceStateTracker(opts: {
       prevPrimaryPaneId: null,
       prevPrimaryStatus: null,
       activeTurn: null,
-      recentReceipts: [],
+      unsavedReceipts: [],
     });
   }
 
   const toolBufferByPane = new Map<string, ExtractedTurnToolStats[]>();
 
-  const persistReceiptToFeed = (spaceKey: string, item: FeedItem): void => {
-    if (!opts.stateDir) return;
+  /** Append the receipt to the Space's feed file. Returns false when it was not saved. */
+  const persistReceiptToFeed = (spaceKey: string, item: FeedItem): boolean => {
+    if (!opts.stateDir) return false;
     try {
       const feedsDir = path.join(opts.stateDir, "feeds");
       fs.mkdirSync(feedsDir, { recursive: true, mode: 0o700 });
@@ -565,8 +567,10 @@ export function createSpaceStateTracker(opts: {
       } finally {
         fs.closeSync(fd);
       }
+      return true;
     } catch {
-      // non-fatal; in-memory receipt still surfaced
+      // non-fatal; the in-memory receipt is still surfaced
+      return false;
     }
   };
 
@@ -677,7 +681,7 @@ export function createSpaceStateTracker(opts: {
             prevPrimaryPaneId: null,
             prevPrimaryStatus: null,
             activeTurn: null,
-            recentReceipts: [],
+            unsavedReceipts: [],
           };
           tracked.set(space.spaceKey, state);
         }
@@ -693,6 +697,7 @@ export function createSpaceStateTracker(opts: {
 
         const prevFinishedAt = state.lastFinishedAt;
         const prevBlockedSince = state.blockedSince;
+        let newReceipt: FeedItem | null = null;
 
         // Track working turns & working -> idle transitions
         if (primaryStatus === "working") {
@@ -751,11 +756,13 @@ export function createSpaceStateTracker(opts: {
                 local: space.local || Boolean(primaryPane?.local) || toolSummary.hasPrivatePath,
                 turnReceipt: receipt,
               };
-              persistReceiptToFeed(space.spaceKey, receiptItem);
-              state.recentReceipts = [
-                ...state.recentReceipts.filter((r) => r.id !== receiptItem.id),
-                receiptItem,
-              ].slice(-MAX_RECENT_RECEIPTS_PER_SPACE);
+              newReceipt = receiptItem;
+              if (!persistReceiptToFeed(space.spaceKey, receiptItem)) {
+                state.unsavedReceipts = [
+                  ...state.unsavedReceipts.filter((r) => r.id !== receiptItem.id),
+                  receiptItem,
+                ].slice(-MAX_UNSAVED_RECEIPTS_PER_SPACE);
+              }
             }
           }
           state.activeTurn = null;
@@ -781,16 +788,17 @@ export function createSpaceStateTracker(opts: {
         state.prevPrimaryPaneId = primaryPaneId;
         state.prevPrimaryStatus = primaryStatus;
 
-        // Merge recent in-memory receipts without duplicating persisted feed items
+        // space.feed was read before this pass, so add the receipt written just now, plus any that never reached the
+        // feed file. Saved receipts must not be re-added: once the feed window has evicted one, putting it back here
+        // while the transcript fast path (patchSnapshotSpacesFeed) leaves it out makes the rows flap on every poll and
+        // resends most of the window. Both paths share one window limit for the same reason.
+        const pendingReceipts = newReceipt ? [...state.unsavedReceipts, newReceipt] : state.unsavedReceipts;
         let mergedFeed: ReadonlyArray<FeedItem> = space.feed;
-        if (state.recentReceipts.length > 0) {
+        if (pendingReceipts.length > 0) {
           const existingIds = new Set(space.feed.map((f) => f.id));
-          const missing = state.recentReceipts.filter((r) => !existingIds.has(r.id));
+          const missing = pendingReceipts.filter((r) => !existingIds.has(r.id));
           if (missing.length > 0) {
-            mergedFeed = orderAndCoalesceFeed(
-              [...space.feed, ...missing],
-              Math.max(space.feed.length + missing.length, DEFAULT_FEED_WINDOW_ITEMS)
-            );
+            mergedFeed = orderAndCoalesceFeed([...space.feed, ...missing], DEFAULT_FEED_WINDOW_ITEMS);
           }
         }
 
