@@ -7,6 +7,7 @@ import { makeChecklistService } from "./adapters/checklist.js";
 import { makeNativeFeedReader } from "./adapters/feedReader.js";
 import { createLiveVoicePaneTailer } from "./adapters/liveVoicePaneTailer.js";
 import { makeHerdrAdapter } from "./adapters/herdr.js";
+import { createHerdrEvents, type HerdrEventsApi } from "./adapters/herdrEvents.js";
 import { createHookApprovalWatcher } from "./adapters/hookApprovals.js";
 import { makeLicensePoolAdapter } from "./adapters/licensePool.js";
 import { makeLinearRoadmapAdapter } from "./adapters/linearRoadmap.js";
@@ -60,6 +61,7 @@ export * from "./adapters/liveVoicePaneTailer.js";
 export * from "./adapters/transcriptWatcher.js";
 export * from "./adapters/herdr.js";
 export * from "./adapters/herdrArtifacts.js";
+export * from "./adapters/herdrEvents.js";
 export * from "./adapters/herdrStability.js";
 export * from "./adapters/hookApprovals.js";
 export * from "./adapters/filePreview.js";
@@ -374,6 +376,7 @@ export async function startDeskV2(
           patchIssue: (issueId, patch) => Boolean(linearRoadmap?.patchIssue?.(issueId, patch)),
         });
 
+  let herdrEvents: HerdrEventsApi | null = null;
   const handle = createDeskServer(
     {
       cfg,
@@ -408,6 +411,7 @@ export async function startDeskV2(
       checklist,
       onSnapshot: (snap) => {
         remoteHandle?.pushExternalSnapshot(snap);
+        herdrEvents?.onSnapshot(snap);
       },
       onDeviceRevoked: (deviceId) => {
         remoteHandle?.sweepRevokedSessions(deviceId);
@@ -433,6 +437,9 @@ export async function startDeskV2(
     enabled: !useDemo && cfg.features?.vaultBackup === true && process.env.DESK_V2_DISABLE_VAULT_BACKUP !== "1",
   });
   await handle.refreshSnapshot();
+  if (!useDemo) {
+    herdrEvents = createHerdrEvents({ herdrBin: cfg.paths?.herdrBin ?? "herdr", refresh: handle.refreshSnapshot });
+  }
 
   const actualPort = await new Promise<number>((resolve, reject) => {
     handle.server.once("error", reject);
@@ -522,6 +529,7 @@ export async function startDeskV2(
       hookRetryTimer = null;
     }
     hookApprovalWatcher?.stop();
+    herdrEvents?.stop();
     vaultBackupTimer.stop();
     if (remoteHandle) {
       await remoteHandle.close();
