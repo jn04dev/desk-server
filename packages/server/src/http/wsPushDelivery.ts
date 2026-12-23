@@ -96,6 +96,7 @@ export function sendUpdateToCapablePushClient(args: {
     seq: nextSeq,
     suppressLocalSpaceUpdates: portKind === "remote" && !unlocked,
     feedPatchTail: meta.caps.feedPatchTail,
+    feedSplice: meta.caps.feedSplice,
   });
   if (!diff.hasChanges) {
     return;

@@ -41,6 +41,7 @@ export const DESK_CAPABILITIES_HEADER = "x-desk-capabilities" as const;
 export const CAP_SNAPSHOT_DELTA_V1 = "snapshot-delta-v1" as const;
 export const CAP_LAZY_FEEDS_V1 = "lazy-feeds-v1" as const;
 export const CAP_FEED_PATCH_TAIL_V1 = "feed-patch-tail-v1" as const;
+export const CAP_FEED_SPLICE_V1 = "feed-splice-v1" as const;
 export const LAZY_BACKGROUND_FEED_TAIL = 3;
 
 export const SendPromptRequest = Schema.Struct({
@@ -659,6 +660,14 @@ export const FeedPatchTail = Schema.Struct({
 });
 export type FeedPatchTail = typeof FeedPatchTail.Type;
 
+/** Replaces `deleteCount` rows at `index` with `items`. Indexes refer to the feed before the delta. */
+export const FeedSplice = Schema.Struct({
+  index: Schema.Number.pipe(Schema.int(), Schema.nonNegative()),
+  deleteCount: Schema.Number.pipe(Schema.int(), Schema.nonNegative()),
+  items: Schema.Array(FeedItem),
+});
+export type FeedSplice = typeof FeedSplice.Type;
+
 export const SpaceFeedDelta = Schema.Struct({
   spaceKey: Schema.String,
   space: Schema.optional(Space),
@@ -692,6 +701,8 @@ export const SpaceFeedDelta = Schema.Struct({
   feedAppend: Schema.optional(Schema.Array(FeedItem)),
   feedWindowCap: Schema.optional(Schema.Number),
   feedPatchTail: Schema.optional(FeedPatchTail),
+  /** Ascending and non-overlapping. */
+  feedSplices: Schema.optional(Schema.Array(FeedSplice)),
   feedReplace: Schema.optional(Schema.Array(FeedItem)),
 });
 export type SpaceFeedDelta = typeof SpaceFeedDelta.Type;
