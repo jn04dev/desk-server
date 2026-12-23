@@ -19,6 +19,7 @@ import {
 } from "../privacy.js";
 import type { EventStoreApi } from "../store/sqlite.js";
 import { DEFAULT_FEED_WINDOW_ITEMS, orderAndCoalesceFeed } from "./feedOrdering.js";
+import { readGitHeadBranch } from "./gitHeadBranch.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -426,12 +427,18 @@ export interface GitBranchCacheApi {
 
 async function defaultResolveGitBranch(cwd: string): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync(
-      "git",
-      ["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
-      { timeout: GIT_BRANCH_TIMEOUT_MS, maxBuffer: 64 * 1024 }
-    );
-    const branch = sanitizeForDisplay(stripAnsi(stdout)).trim();
+    // Spawning is synchronous on the main thread and every Space expires in the same tick, so git
+    // itself is only the fallback for layouts the file reader does not recognise.
+    let head = await readGitHeadBranch(cwd);
+    if (head === undefined) {
+      const { stdout } = await execFileAsync(
+        "git",
+        ["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+        { timeout: GIT_BRANCH_TIMEOUT_MS, maxBuffer: 64 * 1024 }
+      );
+      head = stdout;
+    }
+    const branch = head ? sanitizeForDisplay(stripAnsi(head)).trim() : null;
     return branch || null;
   } catch {
     return null;
