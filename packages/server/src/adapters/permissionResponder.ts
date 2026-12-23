@@ -26,13 +26,13 @@ import {
 import { parseAgentGetInfo } from "./herdrAgentInfo.js";
 import { planSelectsAlwaysOption, resolveOptionSelection } from "./permissionOptions.js";
 import {
+  awaitPostSendPaneState,
   createConsumedPromptLedger,
   createPaneMutex,
   isPostSendStateUnreadable,
   isSamePromptInstanceUnverifiable,
   isStillSameBlockedPrompt,
   postHasVisiblePrompt,
-  readPostSendPaneState,
   type PostSendPaneState,
 } from "./permissionVerify.js";
 import type { HerdrRuntimeState } from "./herdrTerminal.js";
@@ -469,7 +469,8 @@ export function makePermissionResponder(ctx: {
           const preSendAuthErr = checkAuth();
           if (preSendAuthErr) return preSendAuthErr;
 
-          const readPostSendState = () => readPostSendPaneState(herdrBin, paneId);
+          const readPostSendState = () =>
+            awaitPostSendPaneState(herdrBin, paneId, effectiveStateSeq, permissionPostSendWaitMs, resolvedAgent);
           const checkSamePromptUnverifiable = (post: PostSendPaneState) =>
             isSamePromptInstanceUnverifiable(post, beforeFingerprint, effectiveStateSeq, resolvedAgent);
           const checkStillSameBlocked = (post: PostSendPaneState) =>
@@ -540,10 +541,6 @@ export function makePermissionResponder(ctx: {
                   mode: plan.mode,
                 };
               } else {
-                if (permissionPostSendWaitMs > 0) {
-                  await new Promise((r) => setTimeout(r, permissionPostSendWaitMs));
-                }
-
                 let post = await readPostSendState();
                 if (isPostSendStateUnreadable(post) || checkSamePromptUnverifiable(post)) {
                   state.blockedPermissionPaneIds.add(paneId);
@@ -582,9 +579,6 @@ export function makePermissionResponder(ctx: {
                       if (!fallbackAuthErr) {
                         await execFileAsync(herdrBin, ["pane", "send-keys", paneId, "enter"], { timeout: 6000 });
                         sentKeys.push("enter");
-                        if (permissionPostSendWaitMs > 0) {
-                          await new Promise((r) => setTimeout(r, permissionPostSendWaitMs));
-                        }
                         post = await readPostSendState();
                       }
                     }

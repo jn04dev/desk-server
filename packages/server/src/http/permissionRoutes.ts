@@ -434,6 +434,10 @@ export function registerPermissionRoutes(
       })
     );
     triggerRefresh();
+    // An answer confirmed early is also refreshed early, maybe before a next dialog is drawn: look again.
+    if (res.delivered && herdr.permissionPostSendWaitMs > 0) {
+      setTimeout(triggerRefresh, herdr.permissionPostSendWaitMs).unref();
+    }
     const status = res.delivered
       ? 200
       : res.reason === "unauthorized" ||

@@ -12,6 +12,7 @@ const execFileAsync = promisify(execFile);
 
 const CONSUMED_PROMPT_TTL_MS = 60_000;
 const MAX_CONSUMED_PROMPTS = 512;
+const POST_SEND_POLL_MS = 40;
 
 export interface PostSendPaneState {
   readonly status: PaneStatus | null;
@@ -83,14 +84,22 @@ export function createConsumedPromptLedger() {
   };
 }
 
-export async function readPostSendPaneState(
+function readAgentInfo(
+  herdrBin: string,
+  paneId: string,
+  timeout = 3000
+): Promise<Pick<PostSendPaneState, "status" | "stateSeq">> {
+  return execFileAsync(herdrBin, ["agent", "get", paneId], { timeout })
+    .then((r) => parseAgentGetInfo(r.stdout))
+    .catch(() => ({ status: null, stateSeq: null }));
+}
+
+async function readPostSendPaneState(
   herdrBin: string,
   paneId: string
 ): Promise<PostSendPaneState> {
   const [agentInfo, screen] = await Promise.all([
-    execFileAsync(herdrBin, ["agent", "get", paneId], { timeout: 3000 })
-      .then((r) => parseAgentGetInfo(r.stdout))
-      .catch(() => ({ status: null, stateSeq: null })),
+    readAgentInfo(herdrBin, paneId),
     readVisiblePaneScreen(herdrBin, paneId, 3000),
   ]);
   return {
@@ -100,6 +109,44 @@ export async function readPostSendPaneState(
     visibleText: screen.ok ? screen.text : "",
     fingerprint: screen.ok ? normalizePermissionPromptFingerprint(screen.text) : "",
   };
+}
+
+/**
+ * Waits for the answered prompt to go away, for at most `waitMs`. Only a clear success ends the wait
+ * early: Herdr reports a new state that is not a prompt, and the screen confirms none is showing. Anything
+ * else (still blocked, unreadable, a next dialog) is judged on a read made after the full wait, because
+ * the caller may press Enter or report failure on it.
+ */
+export async function awaitPostSendPaneState(
+  herdrBin: string,
+  paneId: string,
+  answeredStateSeq: string,
+  waitMs: number,
+  agent?: AgentKind
+): Promise<PostSendPaneState> {
+  const deadline = performance.now() + waitMs;
+  for (;;) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return readPostSendPaneState(herdrBin, paneId);
+    // Without a sequence number a new state cannot be told from the old one, so wait the full time.
+    await new Promise((r) => setTimeout(r, answeredStateSeq ? Math.min(POST_SEND_POLL_MS, remaining) : remaining));
+    const timeLeft = Math.ceil(deadline - performance.now());
+    if (!answeredStateSeq || timeLeft <= 0) continue;
+    const info = await readAgentInfo(herdrBin, paneId, timeLeft);
+    if (!hasLeftPrompt(info, answeredStateSeq)) continue;
+    const post = await readPostSendPaneState(herdrBin, paneId);
+    if (hasLeftPrompt(post, answeredStateSeq) && post.fingerprint && !postHasVisiblePrompt(post, agent)) {
+      return post;
+    }
+  }
+}
+
+function hasLeftPrompt(info: Pick<PostSendPaneState, "status" | "stateSeq">, answeredStateSeq: string): boolean {
+  return (
+    (info.status === "working" || info.status === "idle") &&
+    info.stateSeq !== null &&
+    info.stateSeq !== answeredStateSeq
+  );
 }
 
 export function postHasVisiblePrompt(
