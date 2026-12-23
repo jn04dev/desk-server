@@ -22,14 +22,20 @@ const ANSI_RE =
 
 // High-confidence credential patterns redacted before display, storage, or speech
 const CREDENTIAL_PATTERNS: ReadonlyArray<RegExp> = [
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g,
+  // A key cut off before its end (`head`, a clipped reply): the marker and the key lines that follow it.
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\s*\n[ \t]*[A-Za-z0-9+/=]{24,}(?=\s|$))*(?:\s*\n[ \t]*[A-Za-z0-9+/=]+\s*$)?/g,
   /\b(?:sk-(?:proj-|ant-api\d+-|live-|test-)?[A-Za-z0-9_-]{20,})\b/g,
   /\b(?:AIza[0-9A-Za-z_-]{30,})\b/g,
   /\b(?:gh[pousr]_[A-Za-z0-9]{25,})\b/g,
   /\b(?:github_pat_[A-Za-z0-9_]{30,})\b/g,
   /\b(?:xox[baprs]-[A-Za-z0-9-]{20,})\b/g,
-  /\b(?:AKIA[0-9A-Z]{16})\b/g,
+  /\b(?:A(?:KIA|SIA)[0-9A-Z]{16})\b/g,
+  /(\b(?:aws_)?secret_?access_?key["']?\s*[=:]\s*["']?)[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])/gi,
   /\b(?:eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g,
+  /\b(?:[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|ya29\.[A-Za-z0-9_-]{20,})\b/g,
+  /\b(?:xapp-\d-[A-Z0-9]+-\d+-[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{30,}|lin_api_[A-Za-z0-9]{32,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{32,})\b/g,
+  /\b(Authorization:\s*Basic\s+)[A-Za-z0-9+/]{8,}={0,2}/gi,
   /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{24,}\b/gi,
   /\b((?:postgres|postgresql|mysql|mongodb|redis)(?:\+srv)?:\/\/[^:\s/]+:)[^@\s/]+(@)/gi,
 ];
@@ -82,20 +88,73 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI_RE, "");
 }
 
-export function hideCredentials(text: string): string {
-  let out = text;
+const SECRET_MARK = "[secret hidden]";
+
+/**
+ * Where the secrets in `text` are, in order and without overlaps. What a pattern captures at its start or end
+ * (a header or variable name, the scheme and user of a URI, its `@`) is not part of the secret.
+ */
+function credentialRanges(text: string): Array<[start: number, end: number]> {
+  const found: Array<[number, number]> = [];
   for (const rx of CREDENTIAL_PATTERNS) {
-    out = out.replace(rx, (...args) => {
-      // Preserve Bearer prefix or URI scheme/user while redacting the secret token
-      if (args.length >= 4 && typeof args[1] === "string" && typeof args[2] === "string") {
-        return `${args[1]}[secret hidden]${args[2]}`;
-      }
-      if (args.length >= 3 && typeof args[1] === "string" && /^Bearer\s+/i.test(args[1])) {
-        return `${args[1]}[secret hidden]`;
-      }
-      return "[secret hidden]";
-    });
+    rx.lastIndex = 0;
+    for (let m = rx.exec(text); m; m = rx.exec(text)) {
+      found.push([m.index + (m[1]?.length ?? 0), m.index + m[0].length - (m[2]?.length ?? 0)]);
+    }
   }
+  found.sort((a, b) => a[0] - b[0]);
+  const ranges: Array<[number, number]> = [];
+  for (const range of found) {
+    const last = ranges[ranges.length - 1];
+    if (last && range[0] <= last[1]) last[1] = Math.max(last[1], range[1]);
+    else ranges.push(range);
+  }
+  return ranges;
+}
+
+export function hideCredentials(text: string): string {
+  let out = "";
+  let at = 0;
+  for (const [start, end] of credentialRanges(text)) {
+    out += text.slice(at, start) + SECRET_MARK;
+    at = end;
+  }
+  return at === 0 ? text : out + text.slice(at);
+}
+
+const SGR_SPLIT_RE = /(\x1B\[[0-9;]*m)/;
+
+/**
+ * `hideCredentials` for text with colour codes. A code directly before or inside a secret would hide it from
+ * the patterns, so they run on the text without codes. Every code stays, to keep the colours that follow.
+ */
+function hideCredentialsInAnsi(text: string): string {
+  const parts = text.split(SGR_SPLIT_RE); // text, code, text, code, ...
+  const ranges = credentialRanges(parts.filter((_, i) => i % 2 === 0).join(""));
+  if (ranges.length === 0) return text;
+  let out = "";
+  let at = 0; // position in the text without codes
+  let next = 0;
+  parts.forEach((part, index) => {
+    if (index % 2 === 1) {
+      out += part;
+      return;
+    }
+    const partEnd = at + part.length;
+    const partStart = at;
+    while (at < partEnd) {
+      const [start, end] = ranges[next] ?? [Infinity, Infinity];
+      if (at < start) {
+        const stop = Math.min(start, partEnd);
+        out += part.slice(at - partStart, stop - partStart);
+        at = stop;
+      } else {
+        if (at === start) out += SECRET_MARK;
+        at = Math.min(end, partEnd);
+        if (at === end) next++;
+      }
+    }
+  });
   return out;
 }
 
@@ -118,7 +177,7 @@ export function sanitizeAnsiForDisplay(text: string): string {
     .replace(NON_SGR_CSI_RE, "")
     .replace(NON_SGR_ESC_RE, "")
     .replace(UNSAFE_CTRL_RE, "");
-  return stripBidi(hideCredentials(safeEsc));
+  return stripBidi(hideCredentialsInAnsi(safeEsc));
 }
 
 export function hasLoneSurrogate(text: string): boolean {
