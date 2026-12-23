@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import { performance } from "node:perf_hooks";
 import {
   MAX_SAMPLE_RATE,
@@ -17,33 +16,20 @@ import {
 import { sanitizeForDisplay } from "../privacy.js";
 import type { EngineEvent, VoiceEngine, VoiceEngineContext, VoiceEngineStats } from "./engines.js";
 import { createMicGate, type MicGate, type SpeakerVerifier } from "./micGate.js";
+import { MacAudioRouteHold } from "./macAudioRouteHold.js";
 import { startNativeAudioBridge, type NativeAudioBridgeHandle } from "./nativeAudioBridge.js";
 import {
-  clearAudioRestoreState,
   defaultExec,
-  defaultIsPidAlive,
-  defaultStickyFilePath,
   detectAgyLiveVoiceInScreen,
   findActiveAgyVoicePane,
-  invalidateMacAudioRouteCache,
-  isBlackHoleDevice,
-  isRestoreOwnedByOtherLive,
-  normalizeRestoreInput,
-  normalizeRestoreOutput,
   PANE_ID_RE,
-  readAudioInputSticky,
-  readAudioRestoreState,
-  restoreMacAudioRoute,
   validateNativeCliTarget,
-  withAudioRouteFileLock,
-  writeAudioRestoreState,
-  type AudioStickyState,
   type NativeCliExecDeps,
   type NativeCliTargetMatch,
 } from "./nativeCliAudio.js";
 import { createNativeCliController, type NativeCliController } from "./nativeCliController.js";
 import type { VoiceDiagnosticsLogger } from "./voiceDiagnostics.js";
-import { AUDIO_ROUTE_BUSY_ERROR, formatStaleAgyVoiceError, voiceRejection } from "./voiceErrors.js";
+import { formatStaleAgyVoiceError, voiceRejection } from "./voiceErrors.js";
 
 export { createNativeCliController, type NativeCliController };
 
@@ -99,7 +85,6 @@ export class NativeCliVoiceEngine implements VoiceEngine {
   private readonly nativeCfg: NativeCliVoiceConfig;
   private readonly runExec: NonNullable<NativeCliExecDeps["execFile"]>;
   private readonly switchDelayMs: number;
-  private readonly stickyFilePath: string;
   private readonly logger?: VoiceDiagnosticsLogger;
   private readonly clock: () => number;
   private readonly echoGuardTailMs: number;
@@ -111,13 +96,8 @@ export class NativeCliVoiceEngine implements VoiceEngine {
   private activePaneId: string | null = null;
   private activeSpaceKey: string | null = null;
   private f6Sent = false;
-  private audioSwitched = false;
-  private restoreWritten = false;
-  private restoreNonce: string | null = null;
+  private readonly route: MacAudioRouteHold;
   private lockAcquired = false;
-  private savedOutputDevice: string;
-  private savedInputDevice: string | null = null;
-  private savedSticky: AudioStickyState | null = null;
   private closed = false;
   private switching = false;
   private dtxPaused = false;
@@ -130,7 +110,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
 
   constructor(
     private readonly cfg: VoiceConfig,
-    private readonly stateDir: string,
+    stateDir: string,
     private readonly getSnapshot: () => DeskSnapshot,
     private readonly controller: NativeCliController,
     private readonly deps: NativeCliExecDeps = {},
@@ -138,11 +118,17 @@ export class NativeCliVoiceEngine implements VoiceEngine {
     readonly audioTransport: VoiceAudioTransport = "tunnel"
   ) {
     this.nativeCfg = cfg.nativeCli ?? defaultNativeCliConfig();
-    this.savedOutputDevice = this.nativeCfg.fallbackOutput;
     this.runExec = deps.execFile ?? defaultExec;
     this.switchDelayMs = deps.switchDelayMs ?? DEFAULT_SWITCH_DELAY_MS;
-    this.stickyFilePath = deps.stickyFilePath ?? defaultStickyFilePath();
     this.logger = deps.logger;
+    this.route = new MacAudioRouteHold({
+      stateDir,
+      nativeCfg: this.nativeCfg,
+      controller,
+      runExec: this.runExec,
+      deps,
+      logger: this.logger,
+    });
     this.clock = deps.clock ?? (() => performance.now());
     const validMs = (v: number | undefined, min: number) =>
       typeof v === "number" && Number.isFinite(v) && v >= min ? v : undefined;
@@ -358,8 +344,9 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       }
       if (this.closed) throw new Error("Voice session closed");
 
+      this.activePaneId = target.paneId;
+      this.activeSpaceKey = target.spaceKey;
       if (this.audioTransport === "tunnel") await this.openTunnel(ctx, target);
-      else [this.activePaneId, this.activeSpaceKey] = [target.paneId, target.spaceKey];
 
       if (this.closed) throw new Error("Voice session closed");
       // 5) Activate native `agy` Live Voice on target pane via F6
@@ -383,7 +370,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
           payload: {
             sessionId: ctx.sessionId,
             paneId: target.paneId,
-            audioSwitched: this.audioSwitched,
+            audioSwitched: this.route.switched,
             f6Sent: this.f6Sent,
             ...(err instanceof Error && typeof err.cause === "string" ? { detail: err.cause } : {}),
           },
@@ -397,84 +384,10 @@ export class NativeCliVoiceEngine implements VoiceEngine {
 
   /** Tunnel steps 1-4: BlackHole route, crash-safe restore file, audio bridge. */
   private async openTunnel(ctx: VoiceEngineContext, target: NativeCliTargetMatch): Promise<void> {
-    // 1-3) Hold kernel flock across live-owner check + route capture + audio-restore.json write + BlackHole switch
-    // (released immediately after switch completes, BEFORE bridge spawn / F6 / live call).
-    await withAudioRouteFileLock(this.stateDir, async () => {
-      if (this.closed) throw new Error("Voice session closed");
-      // Astra R5 HIGH #2: Never clobber an audio-restore.json owned by a live foreign PID
-      // or another live in-process voice session.
-      if (
-        isRestoreOwnedByOtherLive({
-          restore: readAudioRestoreState(this.stateDir),
-          sessionId: ctx.sessionId,
-          isPidAlive: this.deps.isPidAlive,
-          isLiveSession: this.controller.isLiveSession,
-        })
-      ) {
-        throw new Error(AUDIO_ROUTE_BUSY_ERROR);
-      }
-      // 1) Capture FULL pre-session macOS audio state (output + input + lock-audio-input sticky)
-      const [inRes, outRes] = await Promise.all([
-        this.runExec(this.nativeCfg.switchAudioBin, ["-c", "-t", "input"], { timeout: 3000 }).catch(() => ({
-          stdout: "",
-          stderr: "",
-        })),
-        this.runExec(this.nativeCfg.switchAudioBin, ["-c", "-t", "output"], { timeout: 3000 }).catch(() => ({
-          stdout: "",
-          stderr: "",
-        })),
-      ]);
-      const capturedSticky = readAudioInputSticky(this.stickyFilePath);
-      this.savedOutputDevice = normalizeRestoreOutput(outRes.stdout.trim(), this.nativeCfg.fallbackOutput);
-      this.savedInputDevice = normalizeRestoreInput(inRes.stdout.trim());
-      this.savedSticky =
-        capturedSticky && !isBlackHoleDevice(capturedSticky.device) ? capturedSticky : null;
-      this.activePaneId = target.paneId;
-      this.activeSpaceKey = target.spaceKey;
-
-      // 2) Persist crash-safe restore file BEFORE mutating macOS audio routes
-      this.restoreNonce = crypto.randomBytes(12).toString("hex");
-      writeAudioRestoreState(this.stateDir, {
-        active: true,
-        pid: process.pid,
-        sessionId: ctx.sessionId,
-        nonce: this.restoreNonce,
-        paneId: target.paneId,
-        previousOutput: this.savedOutputDevice,
-        previousInput: this.savedInputDevice,
-        previousStickyMode: this.savedSticky?.mode ?? null,
-        previousStickyDevice: this.savedSticky?.device ?? null,
-        startedAt: Date.now(),
-      });
-      this.controller.registerLiveRestoreNonce?.(ctx.sessionId, this.restoreNonce);
-      this.restoreWritten = true;
-
-      if (this.closed) throw new Error("Voice session closed");
-      // 3) Route macOS input -> BlackHole 2ch and output -> BlackHole 16ch
-      this.audioSwitched = true;
-      await this.runExec(this.nativeCfg.micScript, ["roam", this.nativeCfg.micDevice], { timeout: 4000 });
-      if (this.closed) throw new Error("Voice session closed");
-      await this.runExec(
-        this.nativeCfg.switchAudioBin,
-        ["-s", this.nativeCfg.speakerDevice, "-t", "output"],
-        { timeout: 4000 }
-      );
-      invalidateMacAudioRouteCache();
-    });
-    this.logger?.log({
-      kind: "voice_audio_switched",
-      spaceKey: target.spaceKey,
-      summary: `Switched Mac audio to ${this.nativeCfg.micDevice} / ${this.nativeCfg.speakerDevice}`,
-      payload: {
-        sessionId: ctx.sessionId,
-        paneId: target.paneId,
-        previousInput: this.savedInputDevice,
-        previousOutput: this.savedOutputDevice,
-        previousStickyMode: this.savedSticky?.mode ?? null,
-        previousStickyDevice: this.savedSticky?.device ?? null,
-      },
-    });
-
+    await this.route.acquire(
+      { sessionId: ctx.sessionId, spaceKey: target.spaceKey, paneId: target.paneId },
+      () => this.closed
+    );
     if (this.closed) throw new Error("Voice session closed");
     // 4) Launch Swift CoreAudio full-duplex helper and await ready handshake on stderr
     this.bridge = await startNativeAudioBridge({
@@ -594,18 +507,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
         }
         this.activePaneId = nextTarget.paneId;
         this.activeSpaceKey = nextTarget.spaceKey;
-        if (this.restoreWritten) writeAudioRestoreState(this.stateDir, {
-          active: true,
-          pid: process.pid,
-          sessionId: this.ctx?.sessionId ?? null,
-          nonce: this.restoreNonce,
-          paneId: nextTarget.paneId,
-          previousOutput: this.savedOutputDevice,
-          previousInput: this.savedInputDevice,
-          previousStickyMode: this.savedSticky?.mode ?? null,
-          previousStickyDevice: this.savedSticky?.device ?? null,
-          startedAt: Date.now(),
-        });
+        this.route.retarget(nextTarget.paneId);
         await this.runExec(this.nativeCfg.herdrBin, ["pane", "send-keys", nextTarget.paneId, "f6"], { timeout: 4000 });
         this.f6Sent = true;
         if (this.ctx) {
@@ -738,12 +640,6 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       const spaceKey = this.activeSpaceKey;
       const paneToHangUp = this.f6Sent ? this.activePaneId : null;
       this.f6Sent = false;
-      const needAudioRestore = this.audioSwitched;
-      this.audioSwitched = false;
-      const shouldClearRestore = needAudioRestore || this.restoreWritten;
-      this.restoreWritten = false;
-      const restoreNonce = this.restoreNonce;
-      this.restoreNonce = null;
       const bridgeHandle = this.bridge;
       this.bridge = null;
 
@@ -762,57 +658,10 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       }
       this.micGate.resetForSwitch();
 
-      // 3) Hold kernel flock across audio restore + ownership-checked audio-restore.json cleanup,
-      // and ALWAYS release controller ownership in finally so controller.active can never leak.
+      // 3) Put the Mac's sound back, and ALWAYS release controller ownership so controller.active can never leak.
       try {
-        if (needAudioRestore || shouldClearRestore) {
-          await withAudioRouteFileLock(this.stateDir, async () => {
-            const ownedByAnotherLive = isRestoreOwnedByOtherLive({
-              restore: readAudioRestoreState(this.stateDir),
-              sessionId,
-              restoreNonce,
-              isPidAlive: this.deps.isPidAlive,
-              isLiveSession: this.controller.isLiveSession,
-            });
-
-            if (!ownedByAnotherLive) {
-              if (needAudioRestore) {
-                const outcome = await restoreMacAudioRoute({
-                  nativeCfg: this.nativeCfg,
-                  savedOutput: this.savedOutputDevice,
-                  savedInput: this.savedInputDevice,
-                  savedSticky: this.savedSticky,
-                  respectUserRescue: true,
-                  deps: this.deps,
-                });
-                this.logger?.log({
-                  kind: "voice_audio_restored",
-                  spaceKey,
-                  summary: `Restored Mac audio (${outcome.action}): in=${outcome.restoredInput ?? "unknown"}, out=${outcome.restoredOutput ?? "unknown"}`,
-                  payload: {
-                    sessionId,
-                    paneId: paneToHangUp,
-                    action: outcome.action,
-                    restoredInput: outcome.restoredInput,
-                    restoredOutput: outcome.restoredOutput,
-                    warnings: outcome.warnings,
-                  },
-                  level: outcome.warnings.length > 0 ? "warn" : "info",
-                });
-              }
-              if (shouldClearRestore) {
-                clearAudioRestoreState(this.stateDir, {
-                  sessionId: sessionId || null,
-                  nonce: restoreNonce,
-                });
-              }
-            }
-          });
-        }
+        await this.route.release({ spaceKey, paneId: paneToHangUp });
       } finally {
-        if (sessionId) {
-          this.controller.clearLiveRestoreNonce?.(sessionId, restoreNonce ?? undefined);
-        }
         if (this.lockAcquired && sessionId) {
           this.lockAcquired = false;
           this.controller.release(sessionId);
