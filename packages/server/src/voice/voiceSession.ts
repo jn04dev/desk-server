@@ -19,18 +19,18 @@ import type { PortKind } from "../security/guard.js";
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
 import type { EngineEvent, VoiceEngine } from "./engines.js";
 import { validateNativeCliTarget } from "./nativeCliAudio.js";
+import { SeenFeedItems } from "./seenFeedItems.js";
 import {
   createVoiceStatsAccumulator,
   mergeVoiceClientMeta,
   negotiateVoiceCapabilities,
-  openDecisionsForVoiceModel,
   resolveSpaceTarget,
   type VoiceClientMetadata,
   type VoiceConfirmationBook,
   type VoiceDiagnosticsLogger,
 } from "./voiceDiagnostics.js";
+import { runVoiceToolCall } from "./voiceToolCalls.js";
 
-const MAX_SEEN_IDS = 256;
 const FEED_POLL_MS = 1500;
 const ZERO_TX_WARN_MIN_RX_FRAMES = 100;
 const ZERO_TX_WARN_ELAPSED_MS = 15_000;
@@ -114,7 +114,7 @@ export function attachVoiceWebSocketSession(opts: {
   let openingEngine: Promise<{ eng: VoiceEngine; target: ReturnType<typeof resolveSpaceTarget> }> | null = null;
   let closed = false;
   let audioBackpressureDrops = 0;
-  const seenFeed = new Map<string, number>();
+  const seenFeed = new SeenFeedItems();
 
   const trackEngineClose = (prev: VoiceEngine | null): void => {
     if (!prev) return;
@@ -248,24 +248,6 @@ export function attachVoiceWebSocketSession(opts: {
 
   const stillLive = () => !closed && !opts.isStopping() && (!opts.liveCheck || opts.liveCheck());
 
-  const recordSeen = (key: string) => {
-    seenFeed.delete(key);
-    seenFeed.set(key, clock());
-    while (seenFeed.size > MAX_SEEN_IDS) {
-      const oldest = seenFeed.keys().next().value;
-      if (oldest !== undefined) seenFeed.delete(oldest);
-      else break;
-    }
-  };
-
-  const seedSeenFeed = () => {
-    for (const s of opts.getSnapshot().spaces) {
-      for (const item of s.feed) {
-        recordSeen(`${s.spaceKey}:${item.id}`);
-      }
-    }
-  };
-
   const onEngineEvent = (emittingEngine: VoiceEngine, ev: EngineEvent) => {
     if (closed) return;
     if (engine !== null && emittingEngine !== engine) return;
@@ -310,78 +292,9 @@ export function attachVoiceWebSocketSession(opts: {
       cleanup(1008, "session revoked");
       return;
     }
-    let toolRes: Record<string, unknown> = { ok: false, error: "unknown tool" };
-    if (ev.name === "send_chat") {
-      const text = typeof ev.args.text === "string" ? ev.args.text : "";
-      const requireConfirm = !emittingEngine || emittingEngine.isCloud || cfg.engine === "gemini_live";
-      if (requireConfirm) {
-        const staged = opts.confirmBook.proposeSend(
-          text,
-          targetSpaceKey,
-          targetPaneId,
-          ticket.origin,
-          ticket.sessionId,
-          true
-        );
-        if (staged.ok) {
-          emitJson({ type: "confirm_send", confirm: staged.confirm });
-          toolRes = {
-            ok: true,
-            requiresConfirmation: true,
-            confirmId: staged.confirm.confirmId,
-            space: staged.confirm.space,
-          };
-        } else {
-          emitJson({ type: "action_result", action: "send_chat", delivered: false, error: staged.error });
-          toolRes = staged;
-        }
-      } else {
-        const target = resolveSpaceTarget(opts.getSnapshot().spaces, targetSpaceKey, targetPaneId);
-        if (!target) {
-          toolRes = { delivered: false, error: "no live Space target" };
-        } else {
-          const reqId = `vstt-${crypto.randomBytes(6).toString("hex")}`;
-          const sent = await Effect.runPromise(opts.herdr.sendPrompt(target.paneId, text, reqId));
-          toolRes = { ...sent, label: target.label };
-          emitJson({
-            type: "action_result",
-            action: "send_chat",
-            delivered: sent.delivered,
-            label: target.label,
-            error: sent.error,
-          });
-        }
-      }
-    } else if (ev.name === "propose_decision") {
-      const staged = opts.confirmBook.proposeDecision(
-        String(ev.args.decision_id ?? ev.args.decisionId ?? ""),
-        typeof ev.args.answer === "string" ? ev.args.answer : undefined,
-        ev.args.yes === true,
-        ticket.origin,
-        ticket.sessionId,
-        ticket.portKind === "remote" || !emittingEngine || emittingEngine.isCloud || cfg.engine === "gemini_live"
-      );
-      if (staged.ok) {
-        emitJson({ type: "confirm_decision", confirm: staged.confirm });
-        toolRes = { ok: true, requiresConfirmation: true, confirmId: staged.confirm.confirmId };
-      } else {
-        emitJson({ type: "action_result", action: "propose_decision", error: staged.error });
-        toolRes = staged;
-      }
-    } else if (ev.name === "list_spaces") {
-      const excludeLocal =
-        ticket.portKind === "remote" || !emittingEngine || emittingEngine.isCloud || cfg.engine === "gemini_live";
-      toolRes = { ok: true, spaces: opts.listTargets(excludeLocal) };
-    } else if (ev.name === "read_queue") {
-      toolRes = {
-        ok: true,
-        decisions: openDecisionsForVoiceModel(
-          opts.getSnapshot(),
-          ticket.portKind === "remote" || !emittingEngine || emittingEngine.isCloud || cfg.engine === "gemini_live"
-        ),
-      };
-    }
-    emittingEngine.sendToolResult(ev.callId, ev.name, toolRes);
+    const isCloud = emittingEngine.isCloud || cfg.engine === "gemini_live";
+    const result = await runVoiceToolCall(ev, { ...opts, isCloud, targetSpaceKey, targetPaneId, emit: emitJson });
+    emittingEngine.sendToolResult(ev.callId, ev.name, result);
   };
 
   const openEngine = async (allowTakeover = false) => {
@@ -398,7 +311,7 @@ export function attachVoiceWebSocketSession(opts: {
       const eng = opts.engineFactory(cfg);
       openingEngInstance = eng;
       const blockLocal = ticket.portKind === "remote" || eng.isCloud || isCloudVoiceConfigured();
-      seedSeenFeed();
+      for (const s of opts.getSnapshot().spaces) seenFeed.takeNew(s); // only what comes after this is announced
       let target: ReturnType<typeof resolveSpaceTarget> = null;
       try {
         if (eng.name === "native_cli" || isNativeCliConfigured()) {
@@ -535,10 +448,7 @@ export function attachVoiceWebSocketSession(opts: {
     }
     if (!speakReplies) return;
     const suppressTts = engine.name === "native_cli";
-    for (const item of space.feed) {
-      const key = `${space.spaceKey}:${item.id}`;
-      if (seenFeed.has(key)) continue;
-      recordSeen(key);
+    for (const item of seenFeed.takeNew(space)) {
       if (item.role !== "assistant") continue;
       const isLocal = isLocalRecord(item) || space.local;
       if (isLocal && (engine.isCloud || ticket.portKind === "remote")) {
