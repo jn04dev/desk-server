@@ -145,6 +145,7 @@ esac
     fs.writeFileSync(file("reacted"), "");
     await remote.close();
     await local.close();
+    await promptQueue.flushPendingDrains();
     store.close();
   });
 

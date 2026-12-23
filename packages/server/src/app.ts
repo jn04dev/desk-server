@@ -723,6 +723,7 @@ export function createDeskServer(
         deps.linearRoadmap?.stop();
       }
       deps.checklist?.stop();
+      await promptQueue.flushPendingDrains();
       await (deps.voice.stopAsync ? deps.voice.stopAsync() : Promise.resolve(deps.voice.stop()));
       if (ownedSpeakerGate) {
         await speakerGate.close();
