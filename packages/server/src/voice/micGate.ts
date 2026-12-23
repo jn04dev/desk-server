@@ -62,7 +62,7 @@ export function computePcm16Rms(pcm16: Uint8Array): number {
   return Math.sqrt(sumSq / samples);
 }
 
-function frameDurationMs(byteLength: number, rate: number): number {
+export function frameDurationMs(byteLength: number, rate: number): number {
   const samples = byteLength >> 1;
   if (samples <= 0 || !Number.isFinite(rate) || rate <= 0) return 0;
   return (samples / rate) * 1000;

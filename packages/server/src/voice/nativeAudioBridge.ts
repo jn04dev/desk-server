@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { performance } from "node:perf_hooks";
 import type { NativeCliVoiceConfig } from "../config.js";
 import { hideCredentials, sanitizeForDisplay } from "../privacy.js";
+import { computePcm16Rms, frameDurationMs, TAIL_SPEECH_RMS_THRESHOLD } from "./micGate.js";
 import type { NativeCliExecDeps } from "./nativeCliAudio.js";
 import { resamplePcm16Mono } from "./nativeCliAudio.js";
 import { AUDIO_BRIDGE_CRASHED_ERROR, AUDIO_BRIDGE_START_ERROR, AUDIO_BRIDGE_TIMEOUT_ERROR } from "./voiceErrors.js";
@@ -14,9 +16,17 @@ const BRIDGE_READY_TIMEOUT_MS = 6_000;
 const SPEAK_END_DEBOUNCE_MS = 650;
 const MAX_STDIN_BACKPRESSURE_BYTES = 64 * 1024;
 const SIGNAL_PEAK_THRESHOLD = 120;
+/** `agy` cannot stop mid-reply on command, so an interrupted reply is dropped here for at most this long. */
+const INTERRUPTED_REPLY_MAX_MS = 15_000;
+/** Mic speech after Interrupt that counts as a new user turn (longer than the click of the tap itself). */
+const NEW_TURN_SPEECH_MS = 120;
+/** Once the user has spoken, sound after this much quiet is taken as the answer rather than the old reply. */
+const NEW_ANSWER_GAP_MS = 300;
 
 export interface NativeAudioBridgeHandle {
   readonly writePcm16: (pcm16: Uint8Array, sampleRate: number) => void;
+  /** Drops the rest of the reply being spoken, until it goes quiet. No-op when nothing is being spoken. */
+  readonly dropCurrentReply: () => void;
   readonly stopAsync: () => Promise<void>;
 }
 
@@ -88,6 +98,8 @@ export function startNativeAudioBridge(opts: {
     let oddByteCarry: Uint8Array | null = null;
     let isSpeaking = false;
     let speakTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastSignalAt = 0;
+    let dropping: { readonly until: number; userSpeechMs: number } | null = null;
 
     const clearSpeakTimer = () => {
       if (speakTimer) {
@@ -95,6 +107,7 @@ export function startNativeAudioBridge(opts: {
         speakTimer = null;
       }
       isSpeaking = false;
+      dropping = null;
     };
 
     const stopAsync = async (): Promise<void> => {
@@ -140,11 +153,17 @@ export function startNativeAudioBridge(opts: {
             ? aligned
             : resamplePcm16Mono(aligned, sampleRate, opts.sampleRateIn);
         if (ready.byteLength < 2) return;
+        if (dropping && computePcm16Rms(ready) >= TAIL_SPEECH_RMS_THRESHOLD) {
+          dropping.userSpeechMs += frameDurationMs(ready.byteLength, opts.sampleRateIn);
+        }
         try {
           stdin.write(Buffer.from(ready.buffer, ready.byteOffset, ready.byteLength));
         } catch {
           // ignore broken pipe; close listener handles teardown
         }
+      },
+      dropCurrentReply() {
+        if (isSpeaking) dropping ??= { until: performance.now() + INTERRUPTED_REPLY_MAX_MS, userSpeechMs: 0 };
       },
       stopAsync,
     };
@@ -270,6 +289,16 @@ export function startNativeAudioBridge(opts: {
       if (!hasSignal && !isSpeaking) return;
 
       if (hasSignal) {
+        const now = performance.now();
+        if (dropping) {
+          const answered = dropping.userSpeechMs >= NEW_TURN_SPEECH_MS && now - lastSignalAt >= NEW_ANSWER_GAP_MS;
+          if (answered || now >= dropping.until) {
+            // Heard again from here on, so report `speaking` again: it shuts the mic gate and shows in the app.
+            dropping = null;
+            isSpeaking = false;
+          }
+        }
+        lastSignalAt = now;
         if (!isSpeaking) {
           isSpeaking = true;
           opts.onSpeakingChanged(true);
@@ -277,13 +306,14 @@ export function startNativeAudioBridge(opts: {
         if (speakTimer) clearTimeout(speakTimer);
         speakTimer = setTimeout(() => {
           speakTimer = null;
+          dropping = null;
           if (!stopped && !opts.isClosed() && isSpeaking) {
             isSpeaking = false;
             opts.onSpeakingChanged(false);
           }
         }, speakEndDebounceMs);
       }
-      opts.onAudio(combined, opts.sampleRateOut);
+      if (!dropping) opts.onAudio(combined, opts.sampleRateOut);
     });
 
     child.on("error", (err) => {
