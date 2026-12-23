@@ -96,6 +96,8 @@ export class NativeCliVoiceEngine implements VoiceEngine {
   private activePaneId: string | null = null;
   private activeSpaceKey: string | null = null;
   private f6Sent = false;
+  /** The pane to hang up. Set before F6 goes out: a send that fails or times out may still have arrived. */
+  private f6Pane: string | null = null;
   private readonly route: MacAudioRouteHold;
   private lockAcquired = false;
   private closed = false;
@@ -183,6 +185,12 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       }
     }
     return false;
+  }
+
+  private async sendF6(paneId: string): Promise<void> {
+    this.f6Pane = paneId;
+    await this.runExec(this.nativeCfg.herdrBin, ["pane", "send-keys", paneId, "f6"], { timeout: 4000 });
+    this.f6Sent = true;
   }
 
   private schedulePostF6Verification(paneId: string, spaceKey: string, label: string): void {
@@ -352,8 +360,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
 
       if (this.closed) throw new Error("Voice session closed");
       // 5) Activate native `agy` Live Voice on target pane via F6
-      await this.runExec(this.nativeCfg.herdrBin, ["pane", "send-keys", target.paneId, "f6"], { timeout: 4000 });
-      this.f6Sent = true;
+      await this.sendF6(target.paneId);
       if (this.closed) throw new Error("Voice session closed");
 
       finishOpenBody();
@@ -518,8 +525,8 @@ export class NativeCliVoiceEngine implements VoiceEngine {
         if (this.closed) result = { ok: false, error: "Voice session closed during Space switch." };
         return this.closed;
       };
+      const hangUp = this.f6Sent && prevPane && PANE_ID_RE.test(prevPane);
       try {
-        const hangUp = this.f6Sent && prevPane && PANE_ID_RE.test(prevPane);
         // The old bridge still holds speech meant for the old pane: in its pipe, its resampler and its
         // playback buffer. It is gone before the next `agy` listens, and the new one starts empty.
         await Promise.all([
@@ -530,6 +537,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
           prevBridge?.stopAsync(),
         ]);
         this.f6Sent = false;
+        this.f6Pane = null;
         if (closedDuringSwitch()) return;
         this.activePaneId = nextTarget.paneId;
         this.activeSpaceKey = nextTarget.spaceKey;
@@ -539,8 +547,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
           prevBridge && this.startBridge(),
         ]);
         if (closedDuringSwitch()) return;
-        await this.runExec(this.nativeCfg.herdrBin, ["pane", "send-keys", nextTarget.paneId, "f6"], { timeout: 4000 });
-        this.f6Sent = true;
+        await this.sendF6(nextTarget.paneId);
         if (this.ctx) {
           this.ctx = {
             ...this.ctx,
@@ -555,7 +562,9 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       } catch (err) {
         const error = sanitizeForDisplay(err instanceof Error ? err.message : "Failed to switch Space voice");
         result = { ok: false, error };
-        if (prevBridge && !this.bridge && !this.closed) {
+        // The old call is gone, so there is nothing to fall back to. The teardown waits for this switch to
+        // end, then stops the new bridge if it had already started.
+        if ((hangUp || prevBridge) && !this.closed) {
           const cause = err instanceof Error && typeof err.cause === "string" ? { detail: err.cause } : {};
           this.endWithoutBridge("native_bridge_error", error, { during: "space_switch", ...cause });
         }
@@ -671,8 +680,9 @@ export class NativeCliVoiceEngine implements VoiceEngine {
 
       const sessionId = this.ctx?.sessionId ?? "";
       const spaceKey = this.activeSpaceKey;
-      const paneToHangUp = this.f6Sent ? this.activePaneId : null;
+      const paneToHangUp = this.f6Pane;
       this.f6Sent = false;
+      this.f6Pane = null;
       const bridgeHandle = this.bridge;
       this.bridge = null;
 

@@ -43,6 +43,21 @@ describe("two listeners over one fleet", () => {
     expect(await until(() => desk.calls().includes("next task"))).toBe(true);
   });
 
+  it("moves the shared prompt queue on when only the remote listener refreshes", async () => {
+    const desk = await startDesk(cleanup);
+    const queued = await desk.post("remote", `/api/spaces/${desk.key}/queue`, { text: "after this turn", requestId: "q1" });
+    expect(((await queued.json()) as { queued: boolean }).queued).toBe(true);
+    await desk.remote.refreshSnapshot();
+    await pause(100);
+    expect(desk.calls()).not.toContain("after this turn");
+
+    desk.writeFleet({ status: "idle" });
+    await desk.remote.refreshSnapshot();
+    expect(await until(() => desk.calls().includes("after this turn"))).toBe(true);
+    expect(count(desk.calls(), "agent prompt")).toBe(1);
+    expect(desk.local.getSnapshot().spaces[0]?.panes[0]?.status).toBe("idle");
+  });
+
   it("waits once for a pane that got prompts through both listeners", async () => {
     const desk = await startDesk(cleanup);
     desk.writeFleet({ status: "idle" });

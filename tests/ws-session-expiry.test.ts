@@ -14,7 +14,9 @@ import {
   makeSecurityGuard,
   makeVoiceService,
   type DeskServerHandle,
+  type PairedDevice,
 } from "@desk-v2/server";
+import { createWsLiveCheck, WS_SESSION_EXPIRED } from "../packages/server/src/security/wsLiveCheck.js";
 
 const cleanup: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -219,4 +221,25 @@ it("keeps a connection of a device without hardware keys, which has no session t
   t.store.forgetDevice(DEVICE);
   c.ping();
   expect((await c.closed).code).toBe(4401);
+});
+
+it.each([
+  ["finds nothing", { lookupSessionToken: () => undefined as never }],
+  ["is not there", {}],
+])("ends a session connection with 4408 when the token lookup %s", (_case, lookup) => {
+  const device = {
+    id: DEVICE,
+    label: "iPhone",
+    keyHash: "hash",
+    expiresAt: Date.now() + 60_000,
+    devicePublicKey: "device-key",
+  } as unknown as PairedDevice;
+  const check = createWsLiveCheck({
+    deviceLookup: { lookupByRawKey: () => null, getDeviceById: () => device, ...lookup },
+    rawKey: "session-token",
+    deviceId: DEVICE,
+    isStopping: () => false,
+  });
+  expect(check()).toBe(WS_SESSION_EXPIRED);
+  expect(WS_SESSION_EXPIRED.code).toBe(4408);
 });

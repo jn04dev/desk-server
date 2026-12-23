@@ -500,6 +500,7 @@ export async function startDeskV2(
         checklist,
         onSnapshot: (snap) => {
           handle.pushExternalSnapshot(snap);
+          herdrEvents?.onSnapshot(snap);
         },
       },
       {

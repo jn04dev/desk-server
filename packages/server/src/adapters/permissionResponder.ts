@@ -35,7 +35,7 @@ import {
   postHasVisiblePrompt,
   type PostSendPaneState,
 } from "./permissionVerify.js";
-import type { HerdrRuntimeState } from "./herdrTerminal.js";
+import { MAX_SNAPSHOT_AGE_MS, type HerdrRuntimeState } from "./herdrTerminal.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -326,7 +326,7 @@ export function makePermissionResponder(ctx: {
             return res;
           }
 
-          if (Date.now() - state.lastLiveSnapshotAt > 20_000 || !state.livePaneIds.has(paneId)) {
+          if (Date.now() - state.lastLiveSnapshotAt > MAX_SNAPSHOT_AGE_MS || !state.livePaneIds.has(paneId)) {
             return {
               delivered: false,
               paneId,

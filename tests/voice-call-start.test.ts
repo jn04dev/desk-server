@@ -10,10 +10,12 @@ import {
   createNativeCliController,
   defaultNativeCliConfig,
   NativeCliVoiceEngine,
+  readAudioRestoreState,
   spaceKey,
   type EngineEvent,
   type NativeCliExecDeps,
 } from "../packages/server/src/index.js";
+import { MacAudioRouteHold } from "../packages/server/src/voice/macAudioRouteHold.js";
 import { createStaleAgyGuard } from "../packages/server/src/voice/staleAgyGuard.js";
 import { makeVoiceService } from "../packages/server/src/voice/hub.js";
 
@@ -74,6 +76,8 @@ function makeRig(
   opts: {
     failOutputSwitch?: boolean;
     failBridge?: number;
+    /** This F6 reports a failure although the pane did get it, as after a timeout. */
+    failF6?: number;
     devicesMissingOnce?: boolean;
     macVoiceActive?: () => boolean;
     during?: (command: string, bridges: FakeBridge[]) => Promise<void>;
@@ -88,6 +92,8 @@ function makeRig(
   /** The pane whose `agy` is listening to the Mac's mic now, and what each pane has heard. */
   let listening: string | null = null;
   const micHeard: Array<{ pane: string; level: number }> = [];
+  /** The Mac's sound devices in use now. */
+  const sound: Record<string, string> = { input: "External", output: "External" };
   let devicesMissing = opts.devicesMissingOnce === true;
 
   const reply = (args: ReadonlyArray<string>): { name: string; stdout: string } => {
@@ -112,8 +118,10 @@ function makeRig(
     }
     if (args[1] === "send-keys") listening = args[3] === "f6" ? String(args[2]) : null;
     if (args[1] === "send-keys") return { name: String(args[3]), stdout: "" };
-    if (args[0] === "-c") return { name: "read-device", stdout: "External\n" };
+    if (args[0] === "-c") return { name: "read-device", stdout: `${sound[String(args[2])]}\n` };
+    if (args[0] === "roam") sound.input = String(args[1]);
     if (args[0] === "roam") return { name: "roam", stdout: "" };
+    if (args[0] === "-s") sound[String(args[3])] = String(args[1]);
     return { name: args[0] === "-s" ? "output-switch" : args.join(" "), stdout: "" };
   };
   let mappedInode = "1001";
@@ -127,6 +135,7 @@ function makeRig(
     await new Promise((r) => setTimeout(r, 5));
     log.push(`${name} done`);
     if (name === "output-switch" && opts.failOutputSwitch) throw new Error("switch failed");
+    if (name === "f6" && log.filter((l) => l === "f6").length === opts.failF6) throw new Error("pane is gone");
     return { stdout, stderr: "" };
   };
   let now = 1_000_000;
@@ -193,6 +202,20 @@ function makeRig(
     heard: () => events.filter((e) => e.type === "audio" || (e.type === "state" && e.state === "speaking")),
     engine,
     controller,
+    sound,
+    listening: () => listening,
+    restoreState: () => readAudioRestoreState(tmpDir),
+    routeHold: (whileReading: () => Promise<void>) =>
+      new MacAudioRouteHold({
+        stateDir: tmpDir,
+        nativeCfg: nativeCli,
+        controller,
+        runExec: async (file, args, execOpts) => {
+          if (args[0] === "-c") await whileReading();
+          return execFile(file, args, execOpts);
+        },
+        deps,
+      }),
     staleAgyGuard,
     post: () => service.handlePost({ action: "session", spaceKey: spaces[0]!.spaceKey }, "dev-phone", "remote"),
     open: () =>
@@ -267,6 +290,14 @@ describe("Live Voice call start", () => {
     expect(rig.bridges).toHaveLength(1);
     expect(rig.bridges[0]!.killed).toBe(true);
     expect(rig.log).not.toContain("f6");
+    expect(rig.controller.getActiveSession()).toBeNull();
+  });
+
+  it("hangs up when F6 reports a failure, because the pane may have got it", async () => {
+    const rig = makeRig({ failF6: 1 });
+    await expect(rig.open()).rejects.toThrow("pane is gone");
+    expect(rig.listening()).toBeNull();
+    expect(rig.sound).toEqual({ input: "External", output: "External" });
     expect(rig.controller.getActiveSession()).toBeNull();
   });
 
@@ -383,6 +414,36 @@ describe("moving a call to another Space", () => {
     expect(rig.controller.getActiveSession()).toBeNull();
   });
 
+  it("ends the call and gives the sound back when F6 fails after the new bridge has started", async () => {
+    const rig = makeRig({ failF6: 2 });
+    const before = { ...rig.sound };
+    await rig.open();
+    expect(rig.sound).toEqual({ input: "BlackHole 2ch", output: "BlackHole 16ch" });
+    expect(rig.restoreState()).not.toBeNull();
+
+    expect(await rig.engine.switchTarget(OTHER)).toEqual({ ok: false, error: "pane is gone" });
+    // Nobody else closes the engine here: the failed move has to do that itself.
+    for (let i = 0; i < 100 && rig.controller.getActiveSession(); i++) await tick(10);
+    expect(rig.controller.getActiveSession()).toBeNull();
+    expect(rig.bridges).toHaveLength(2);
+    expect(rig.bridges.every((b) => b.killed)).toBe(true);
+    expect(rig.sound).toEqual(before);
+    // The pane got F6 all the same. Left alone, it would now listen to the Mac's real microphone.
+    expect(rig.listening()).toBeNull();
+    expect(rig.log.lastIndexOf("f7")).toBeLessThan(rig.log.lastIndexOf("output-switch"));
+    expect(rig.restoreState()).toBeNull();
+    expect(rig.events.filter((e) => e.type === "error")).toEqual([
+      { type: "error", code: "native_bridge_error", message: "pane is gone" },
+    ]);
+    expect(rig.events.at(-1)).toMatchObject({ type: "state", state: "idle_reset" });
+
+    const commands = rig.log.length;
+    await rig.engine.closeAsync();
+    expect(rig.log).toHaveLength(commands);
+    expect(await rig.engine.switchTarget(OTHER)).toMatchObject({ ok: false });
+    expect(rig.bridges).toHaveLength(2);
+  });
+
   it("leaves no bridge behind when the call is closed during the move", async () => {
     const rig = makeRig();
     await rig.open();
@@ -394,4 +455,19 @@ describe("moving a call to another Space", () => {
     expect(rig.count("f6")).toBe(1);
     expect(rig.controller.getActiveSession()).toBeNull();
   });
+});
+
+it("leaves no restore file behind when the call closes while the sound devices are being read", async () => {
+  const rig = makeRig();
+  const before = { ...rig.sound };
+  let closed = false;
+  const hold = rig.routeHold(async () => {
+    closed = true;
+    await hold.release({ spaceKey: null, paneId: null });
+  });
+  const target = { sessionId: "s-1", spaceKey: OTHER.spaceKey, paneId: PANE };
+  await expect(hold.acquire(target, () => closed, () => {})).rejects.toThrow("Voice session closed");
+  expect(rig.count("read-device")).toBe(2);
+  expect(rig.restoreState()).toBeNull();
+  expect(rig.sound).toEqual(before);
 });

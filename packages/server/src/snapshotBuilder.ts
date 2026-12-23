@@ -85,7 +85,12 @@ export function createSnapshotBuilder(
 
   const build = ({ startedAtMs, decisions, voice, herdr }: FleetRead, last: DeskSnapshot): DeskSnapshot => {
     if (herdr.keepLastGood && last.spaces.length > 0) {
-      const held = holdLastGoodSpaces(last, { herdrError: herdr.error, decisions, voice });
+      const held = holdLastGoodSpaces(last, {
+        herdrError: herdr.error,
+        decisions,
+        voice,
+        security: ctx.securityState(),
+      });
       return { ...held, ...projectQueues(held) };
     }
     const trackedSpaces = ctx.spaceState.applyToSpaces(herdr.spaces);
@@ -134,7 +139,8 @@ export function createSnapshotBuilder(
       herdrOnline: herdr.online,
       herdrError: herdr.error,
       spaces,
-      decisions,
+      // Without Spaces nobody can tell which decisions are private, so all of them count as private.
+      decisions: herdr.online ? decisions : decisions.map((d) => ({ ...d, local: true })),
       permissions: herdr.permissions,
       rolloverCandidates,
       voice,

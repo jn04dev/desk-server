@@ -8,7 +8,7 @@ import { buildSpaceSummary } from "./adapters/herdrPanes.js";
  */
 export function holdLastGoodSpaces(
   last: DeskSnapshot,
-  now: Pick<DeskSnapshot, "herdrError" | "decisions" | "voice">
+  now: Pick<DeskSnapshot, "herdrError" | "decisions" | "voice" | "security">
 ): DeskSnapshot {
   const { techStats } = last.telemetry;
   return {
@@ -41,10 +41,11 @@ function withCurrentDecisions(space: Space, decisions: ReadonlyArray<DecisionCar
 /**
  * The view for anything that acts on a pane or decides who may see one: no Spaces at all until Herdr
  * has been read again, so nothing is sent, read or unsealed on stale data. Whether a decision belongs
- * to a private Space is unknown without the Spaces, so every decision counts as private.
+ * to a private Space is unknown without the Spaces, so every decision counts as private. That holds for
+ * every offline snapshot, also once the held Spaces are gone or when Herdr has never answered.
  */
 export function withoutHeldSpaces(snap: DeskSnapshot): DeskSnapshot {
-  if (snap.herdrOnline || snap.spaces.length === 0) return snap;
+  if (snap.herdrOnline) return snap;
   return {
     ...snap,
     spaces: [],

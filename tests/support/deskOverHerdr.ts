@@ -45,7 +45,7 @@ export async function until(check: () => boolean, timeoutMs = 3000): Promise<boo
 }
 
 /** Both listeners over the real Herdr adapter, wired as in index.ts, with a stand-in `herdr` that can fail. */
-export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig } = {}) {
+export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; down?: boolean } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-over-herdr-"));
   cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = (name: string) => path.join(dir, name);
@@ -81,6 +81,7 @@ export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig } 
   appendFeed("m1", "first");
   fs.writeFileSync(file("screen.txt"), "screen one\n");
   fs.writeFileSync(file("delay"), "0");
+  if (opts.down) fs.writeFileSync(file("down"), "");
   fs.writeFileSync(
     file("herdr"),
     `#!/bin/sh

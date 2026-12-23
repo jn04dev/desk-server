@@ -1,9 +1,10 @@
 import http from "node:http";
 import { Effect } from "effect";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 import { VOICE_SUBPROTOCOL, type DecisionCard } from "@desk-v2/schema";
-import type { VoiceConfig } from "@desk-v2/server";
+import { REMOTE_REDACTED_DECISION_TEXT, type VoiceConfig } from "@desk-v2/server";
+import { holdLastGoodSpaces } from "../packages/server/src/heldSpaces.js";
 import { listen, startDesk, until, type Cleanup } from "./support/deskOverHerdr.js";
 
 const cleanup: Cleanup = [];
@@ -63,6 +64,61 @@ describe("private items while Spaces are held after a failed Herdr read", () => 
     const remote = await desk.shown("remote");
     expect(text(remote.spaces[0]!.checklist)).toContain("Which colour?");
     expect(text(remote.reviewQueue)).not.toContain("Which colour?");
+  });
+
+  /** The Space of this decision may be private, but the card itself does not say so. */
+  const expectSealed = async (desk: Awaited<ReturnType<typeof startDesk>>) => {
+    for (const listener of [desk.local, desk.remote]) {
+      const live = listener.getSnapshot();
+      expect(live).toMatchObject({ herdrOnline: false, spaces: [], permissions: [], rolloverCandidates: [] });
+      expect(live.decisions.map((d) => d.local)).toEqual([true]);
+    }
+    const remote = await desk.shown("remote");
+    expect(remote).toMatchObject({ herdrOnline: false, spaces: [] });
+    expect(remote.decisions).toHaveLength(1);
+    expect(remote.decisions[0]!.question).toBe(REMOTE_REDACTED_DECISION_TEXT);
+    expect(remote.reviewQueue).toEqual({ openCount: 0, highPriorityCount: 0, items: [] });
+    expect(text(remote)).not.toContain(SECRET);
+    const local = await desk.shown("local");
+    expect(text(local.decisions)).toContain(SECRET);
+    expect(text(local.reviewQueue)).toContain(SECRET);
+  };
+
+  it("seals every decision once the hold has run out and no Spaces are left", async () => {
+    const desk = await startDesk(cleanup);
+    desk.decisions.push({ ...privateDecision(desk.key), local: false });
+    await desk.refresh();
+    expect(text((await desk.shown("remote")).reviewQueue)).toContain(SECRET);
+
+    desk.setDown(true);
+    await desk.refresh();
+    expect((await desk.shown("remote")).spaces).toHaveLength(1);
+
+    const realNow = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 21_000);
+    cleanup.push(() => clock.mockRestore());
+    await desk.refresh();
+    await expectSealed(desk);
+
+    desk.setDown(false);
+    await desk.refresh();
+    expect(text((await desk.shown("remote")).reviewQueue)).toContain(SECRET);
+  });
+
+  it("seals every decision when Herdr has not answered since the start", async () => {
+    const desk = await startDesk(cleanup, { down: true });
+    desk.decisions.push({ ...privateDecision(desk.key), local: false });
+    await desk.refresh();
+    await expectSealed(desk);
+  });
+
+  it("shows the current security settings during a hold, not those of the last good read", async () => {
+    const desk = await startDesk(cleanup);
+    const last = desk.local.getSnapshot();
+    const security = { ...last.security!, localLockMode: "off" as const, revision: last.security!.revision + 1 };
+    const { decisions, voice } = last;
+    expect(last.security!.localLockMode).toBe("background");
+    expect(holdLastGoodSpaces(last, { herdrError: "down", decisions, voice, security }).security).toEqual(security);
   });
 
   it("keeps the agenda of a held Space off a locked phone, also when an item is edited meanwhile", async () => {

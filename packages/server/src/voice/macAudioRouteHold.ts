@@ -85,6 +85,8 @@ export class MacAudioRouteHold {
       const readDevice = (kind: "input" | "output") =>
         runExec(nativeCfg.switchAudioBin, ["-c", "-t", kind], { timeout: 3000 }).catch(() => ({ stdout: "" }));
       const [inRes, outRes] = await Promise.all([readDevice("input"), readDevice("output")]);
+      // Closed meanwhile: `release` has already run, so nothing would clear a restore file written now.
+      assertOpen();
       const sticky = readAudioInputSticky(deps.stickyFilePath ?? defaultStickyFilePath());
       this.savedOutput = normalizeRestoreOutput(outRes.stdout.trim(), nativeCfg.fallbackOutput);
       this.savedInput = normalizeRestoreInput(inRes.stdout.trim());
