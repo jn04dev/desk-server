@@ -7,7 +7,7 @@ import {
   type DeskClientCapabilities,
 } from "../snapshotDelta.js";
 import type { PortKind } from "../security/guard.js";
-import type { SnapshotBroadcastScope } from "./snapshotBroadcastDiff.js";
+import type { SnapshotBroadcastKey } from "./snapshotBroadcastDiff.js";
 
 const DELTA_FULL_COMPARE_THRESHOLD_BYTES = 32_768;
 
@@ -26,7 +26,7 @@ export interface PushClientMeta {
   forceFullNext: boolean;
   alive: boolean;
   backpressureDrops: number;
-  lastSentScope: SnapshotBroadcastScope | null;
+  lastSentScope: SnapshotBroadcastKey | null;
   lastSentHash: string | null;
   pendingExplicitRefresh: boolean;
 }
@@ -43,15 +43,12 @@ export function sendFullSnapshotToPushClient(args: {
   readonly rawSnap: DeskSnapshot;
   readonly unlocked: boolean;
   readonly clientSnapshot: ClientSnapshotGetter;
-  readonly getClientSnap?: (meta: PushClientMeta, unlocked: boolean) => DeskSnapshot;
-}): DeskSnapshot {
+}): void {
   const { ws, meta, rawSnap, unlocked, clientSnapshot } = args;
-  const clientSnap =
-    args.getClientSnap?.(meta, unlocked) ??
-    clientSnapshot(rawSnap, unlocked, {
-      lazyFeeds: meta.caps.lazyFeeds,
-      activeSpaceKey: meta.activeSpaceKey,
-    });
+  const clientSnap = clientSnapshot(rawSnap, unlocked, {
+    lazyFeeds: meta.caps.lazyFeeds,
+    activeSpaceKey: meta.activeSpaceKey,
+  });
   if (meta.caps.snapshotDelta) {
     meta.seq += 1;
     meta.forceFullNext = false;
@@ -63,13 +60,12 @@ export function sendFullSnapshotToPushClient(args: {
     );
     meta.lastSentFullBytes = buf.byteLength;
     ws.send(buf, { binary: false });
-    return clientSnap;
+    return;
   }
   meta.lastUnlocked = unlocked;
   const buf = Buffer.from(JSON.stringify({ type: "snapshot", snapshot: clientSnap }), "utf8");
   meta.lastSentFullBytes = buf.byteLength;
   ws.send(buf, { binary: false });
-  return clientSnap;
 }
 
 export function sendUpdateToCapablePushClient(args: {
@@ -79,24 +75,21 @@ export function sendUpdateToCapablePushClient(args: {
   readonly unlocked: boolean;
   readonly portKind: PortKind;
   readonly clientSnapshot: ClientSnapshotGetter;
-  readonly getClientSnap?: (meta: PushClientMeta, unlocked: boolean) => DeskSnapshot;
 }): void {
-  const { ws, meta, rawSnap, unlocked, portKind, clientSnapshot, getClientSnap } = args;
+  const { ws, meta, rawSnap, unlocked, portKind, clientSnapshot } = args;
   if (!meta.caps.snapshotDelta) {
-    sendFullSnapshotToPushClient({ ws, meta, rawSnap, unlocked, clientSnapshot, getClientSnap });
+    sendFullSnapshotToPushClient({ ws, meta, rawSnap, unlocked, clientSnapshot });
     return;
   }
   const lockFlipped = meta.lastUnlocked !== unlocked;
   if (meta.forceFullNext || lockFlipped || !meta.lastSentSnapshot) {
-    sendFullSnapshotToPushClient({ ws, meta, rawSnap, unlocked, clientSnapshot, getClientSnap });
+    sendFullSnapshotToPushClient({ ws, meta, rawSnap, unlocked, clientSnapshot });
     return;
   }
-  const nextClientSnap =
-    getClientSnap?.(meta, unlocked) ??
-    clientSnapshot(rawSnap, unlocked, {
-      lazyFeeds: meta.caps.lazyFeeds,
-      activeSpaceKey: meta.activeSpaceKey,
-    });
+  const nextClientSnap = clientSnapshot(rawSnap, unlocked, {
+    lazyFeeds: meta.caps.lazyFeeds,
+    activeSpaceKey: meta.activeSpaceKey,
+  });
   const nextSeq = meta.seq + 1;
   const diff = computeSnapshotDelta(meta.lastSentSnapshot, nextClientSnap, {
     baseSeq: meta.seq,

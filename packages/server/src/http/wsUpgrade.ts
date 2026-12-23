@@ -25,8 +25,8 @@ import { extractVoiceClientMeta, extractVoiceRequestedCapabilities } from "../vo
 import type { LocalUnlockController } from "./deviceAuthRoutes.js";
 import {
   createSnapshotBroadcastTracker,
-  resolveSnapshotBroadcastScope,
-  type SnapshotBroadcastScope,
+  resolveSnapshotBroadcastKey,
+  type SnapshotBroadcastKey,
 } from "./snapshotBroadcastDiff.js";
 import { handleTerminalWsUpgrade, type TerminalClientMeta } from "./terminalWsHandler.js";
 import {
@@ -141,9 +141,9 @@ export function attachDeskWebSockets(
       broadcastTracker.clearAll();
       return;
     }
-    const activeScopes = new Set<SnapshotBroadcastScope>();
+    const activeScopes = new Set<SnapshotBroadcastKey>();
     for (const meta of pushClients.values()) {
-      activeScopes.add(resolveSnapshotBroadcastScope(portKind, isPushClientUnlocked(meta)));
+      activeScopes.add(resolveSnapshotBroadcastKey(portKind, isPushClientUnlocked(meta), meta));
       if (meta.lastSentScope) activeScopes.add(meta.lastSentScope);
     }
     broadcastTracker.retainScopes(activeScopes);
@@ -356,24 +356,21 @@ export function attachDeskWebSockets(
     ws: WebSocket,
     meta: PushClientMeta,
     rawSnap: DeskSnapshot,
-    unlocked: boolean,
-    getClientSnap?: (meta: PushClientMeta, unlocked: boolean) => DeskSnapshot
-  ): DeskSnapshot =>
+    unlocked: boolean
+  ): void =>
     sendFullSnapshotToPushClient({
       ws,
       meta,
       rawSnap,
       unlocked,
       clientSnapshot: ctx.clientSnapshot,
-      getClientSnap,
     });
 
   const sendUpdateToCapableClient = (
     ws: WebSocket,
     meta: PushClientMeta,
     rawSnap: DeskSnapshot,
-    unlocked: boolean,
-    getClientSnap?: (meta: PushClientMeta, unlocked: boolean) => DeskSnapshot
+    unlocked: boolean
   ): void =>
     sendUpdateToCapablePushClient({
       ws,
@@ -382,8 +379,18 @@ export function attachDeskWebSockets(
       unlocked,
       portKind,
       clientSnapshot: ctx.clientSnapshot,
-      getClientSnap,
     });
+
+  /** After a send outside `broadcastSnapshot`, so the next unchanged broadcast skips this client. */
+  const recordDirectSend = (meta: PushClientMeta, rawSnap: DeskSnapshot, unlocked: boolean): void => {
+    const scope = resolveSnapshotBroadcastKey(portKind, unlocked, meta);
+    const sentSnap = ctx.clientSnapshot(rawSnap, unlocked, {
+      lazyFeeds: meta.caps.lazyFeeds,
+      activeSpaceKey: meta.activeSpaceKey,
+    });
+    meta.lastSentScope = scope;
+    meta.lastSentHash = broadcastTracker.observeInitialClientSend(scope, sentSnap, clock());
+  };
 
   const guardPushClientForSend = (
     ws: WebSocket,
@@ -476,7 +483,7 @@ export function attachDeskWebSockets(
     }
 
     const clientsByScope = new Map<
-      SnapshotBroadcastScope,
+      SnapshotBroadcastKey,
       {
         readonly isUnlocked: boolean;
         readonly clients: Array<{ readonly ws: WebSocket; readonly meta: PushClientMeta }>;
@@ -509,7 +516,7 @@ export function attachDeskWebSockets(
         continue;
       }
       const isUnlocked = isPushClientUnlocked(meta);
-      const scope = resolveSnapshotBroadcastScope(portKind, isUnlocked);
+      const scope = resolveSnapshotBroadcastKey(portKind, isUnlocked, meta);
       const entry = clientsByScope.get(scope);
       if (entry) {
         entry.clients.push({ ws, meta });
@@ -527,28 +534,12 @@ export function attachDeskWebSockets(
     const nowMs = clock();
 
     for (const [scope, { isUnlocked, clients: scopeClients }] of clientsByScope.entries()) {
-      const snapshotCache = new Map<string, DeskSnapshot>();
-      const makeSnapshotCacheKey = (
-        unlocked: boolean,
-        lazyFeeds: boolean,
-        activeSpaceKey: string | null
-      ): string => (lazyFeeds ? `${unlocked ? 1 : 0}:1:${activeSpaceKey ?? ""}` : `${unlocked ? 1 : 0}:0`);
-
-      const getCachedClientSnapshot = (meta: PushClientMeta, unlocked: boolean): DeskSnapshot => {
-        const lazyFeeds = meta.caps.lazyFeeds === true;
-        const activeSpaceKey = lazyFeeds ? meta.activeSpaceKey : null;
-        const cacheKey = makeSnapshotCacheKey(unlocked, lazyFeeds, activeSpaceKey);
-        const cached = snapshotCache.get(cacheKey);
-        if (cached) return cached;
-        const clientSnap = ctx.clientSnapshot(snap, unlocked, {
-          lazyFeeds,
-          activeSpaceKey,
-        });
-        snapshotCache.set(cacheKey, clientSnap);
-        return clientSnap;
-      };
-      const scopedSnap = ctx.clientSnapshot(snap, isUnlocked);
-      snapshotCache.set(makeSnapshotCacheKey(isUnlocked, false, null), scopedSnap);
+      // Everyone in the group receives this projection, so it is also what decides whether to send.
+      const { caps, activeSpaceKey } = scopeClients[0]!.meta;
+      const scopedSnap = ctx.clientSnapshot(snap, isUnlocked, {
+        lazyFeeds: caps.lazyFeeds,
+        activeSpaceKey,
+      });
       const decision = broadcastTracker.evaluateBroadcast(scope, scopedSnap, nowMs);
       const targets = decision.shouldBroadcast
         ? scopeClients
@@ -570,7 +561,7 @@ export function attachDeskWebSockets(
         try {
           const unlocked = ready.unlocked;
           if (meta.caps.snapshotDelta || meta.caps.lazyFeeds) {
-            sendUpdateToCapableClient(ws, meta, snap, unlocked, getCachedClientSnapshot);
+            sendUpdateToCapableClient(ws, meta, snap, unlocked);
           } else {
             if (!legacyPayloadBuf) {
               legacyPayloadBuf = Buffer.from(
@@ -656,14 +647,9 @@ export function attachDeskWebSockets(
         });
         try {
           const initialUnlocked = isPushClientUnlocked(meta);
-          const initialScope = resolveSnapshotBroadcastScope(portKind, initialUnlocked);
           const rawInitialSnap = ctx.getSnapshot();
-          const sentInitialSnap = sendFullSnapshotToClient(ws, meta, rawInitialSnap, initialUnlocked);
-          const initialScopedSnap = meta.caps.lazyFeeds
-            ? ctx.clientSnapshot(rawInitialSnap, initialUnlocked)
-            : sentInitialSnap;
-          meta.lastSentScope = initialScope;
-          meta.lastSentHash = broadcastTracker.observeInitialClientSend(initialScope, initialScopedSnap, clock());
+          sendFullSnapshotToClient(ws, meta, rawInitialSnap, initialUnlocked);
+          recordDirectSend(meta, rawInitialSnap, initialUnlocked);
         } catch {
           // leave lastSentHash null so next tick catches up if client stays open
         }
@@ -720,7 +706,9 @@ export function attachDeskWebSockets(
                   if (meta.caps.lazyFeeds) {
                     const ready = guardPushClientForSend(ws, meta, { isClientTriggered: true });
                     if (!ready.ok) return;
-                    sendUpdateToCapableClient(ws, meta, ctx.getSnapshot(), ready.unlocked);
+                    const rawSnap = ctx.getSnapshot();
+                    sendUpdateToCapableClient(ws, meta, rawSnap, ready.unlocked);
+                    recordDirectSend(meta, rawSnap, ready.unlocked);
                   }
                 }
               }
