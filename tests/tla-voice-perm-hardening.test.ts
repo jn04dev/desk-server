@@ -1870,6 +1870,65 @@ describe("Round 2 Review Hardening: Astra R2 HIGH #1-#5", () => {
     expect(sendCalls).toEqual([]);
   });
 
+  it("keeps an open connection when its session token expires, and closes it when the device is forgotten or paired again", async () => {
+    const tmpDir = makeTempDir("desk-v2-session-expiry-");
+    const statePath = path.join(tmpDir, "state.json");
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({ status: "blocked", seq: 1, screen: codexHighlightedIdentical, privatePane: false })
+    );
+    const fakeHerdr = makeFakeHerdrScript({ dir: tmpDir, statePath, logPath: path.join(tmpDir, "calls.jsonl") });
+    const env = await startDualPermissionServers({ tmpDir, fakeHerdr });
+    const hardwareKeys = { devicePublicKey: "device-key", biometricPublicKey: "face-id-key" };
+    const pair = (rawKey: string) =>
+      env.store.upsertDevice("dev-hw", "iPhone", rawKey, Date.now() + 86_400_000, null, hardwareKeys);
+    const connect = async (token: string, rawKey: string, ttlMs: number) => {
+      env.store.upsertDeviceSession(hashDeviceKey(token), "dev-hw", hashDeviceKey(rawKey), Date.now() + ttlMs, 8);
+      const ws = new WebSocket(`ws://127.0.0.1:${env.remotePort}/api/ws`, {
+        headers: {
+          Host: env.tailnet.host,
+          "Tailscale-User-Login": "owner@example.com",
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      cleanupHandles.push(() => ws.terminate());
+      const closed = new Promise<number>((resolve) => ws.once("close", resolve));
+      await new Promise((resolve, reject) => {
+        ws.once("message", resolve);
+        ws.once("error", reject);
+      });
+      return { ws, closed };
+    };
+
+    const firstKey = "static-pairing-key-1-1234567890abcdef";
+    const token = "session-token-1-1234567890abcdef";
+    pair(firstKey);
+    const first = await connect(token, firstKey, 400);
+    await new Promise((r) => setTimeout(r, 450));
+
+    // The token no longer opens a connection, but the one it opened stays, also once the record is pruned.
+    await expect(connect(token, firstKey, -1)).rejects.toThrow("401");
+    env.remoteSrv.sweepRevokedSessions();
+    env.store.pruneDeviceSessions(Date.now(), 0);
+    env.remoteSrv.sweepRevokedSessions();
+    const pong = new Promise<string>((resolve) => {
+      first.ws.on("message", (raw) => raw.toString().includes('"pong"') && resolve("pong"));
+    });
+    first.ws.send(JSON.stringify({ type: "ping" }));
+    expect(await Promise.race([pong, first.closed])).toBe("pong");
+
+    // Paired again: the old connection belongs to the old key.
+    const secondKey = "static-pairing-key-2-1234567890abcdef";
+    pair(secondKey);
+    env.remoteSrv.sweepRevokedSessions();
+    expect(await first.closed).toBe(4401);
+
+    const second = await connect("session-token-2-1234567890abcdef", secondKey, 60_000);
+    env.store.forgetDevice("dev-hw");
+    env.remoteSrv.sweepRevokedSessions();
+    expect(await second.closed).toBe(4401);
+  });
+
   it("Astra R2 HIGH #4: revoking remote unlock during send-text aborts send-keys (Enter), returns 403, and preserves blockedPermissionPaneIds", async () => {
     const tmpDir = makeTempDir("desk-v2-r2-h4-");
     const statePath = path.join(tmpDir, "state.json");

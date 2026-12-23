@@ -232,12 +232,24 @@ export function attachDeskWebSockets(
   ): (() => boolean) => {
     const deviceRawKey = portKind === "remote" ? extractRemoteRawKey(hdrs) : null;
     if (portKind === "remote" && deviceRawKey && deviceId) {
+      // A session token (15 min) proves the device when it connects. After that the connection lives as long as
+      // that pairing: 4401 makes the app unpair, so an expired token alone must not cause it.
+      const session = deviceLookup.lookupSessionToken?.(deviceRawKey);
+      const admitted = session && session.status !== "unknown" ? deviceLookup.getDeviceById?.(deviceId) : null;
+      if (admitted) {
+        return () => {
+          if (ctx.isStopping()) return false;
+          const device = deviceLookup.getDeviceById?.(deviceId);
+          return Boolean(
+            device &&
+              device.expiresAt > Date.now() &&
+              device.keyHash === admitted.keyHash &&
+              device.devicePublicKey === admitted.devicePublicKey
+          );
+        };
+      }
       return () => {
         if (ctx.isStopping()) return false;
-        const sess = deviceLookup.lookupSessionToken?.(deviceRawKey);
-        if (sess && sess.status === "valid") {
-          return sess.device.id === deviceId && sess.device.expiresAt > Date.now();
-        }
         const found = deviceLookup.lookupByRawKey(deviceRawKey);
         if (!found || found.id !== deviceId || found.expiresAt <= Date.now()) {
           return false;
