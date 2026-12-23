@@ -303,7 +303,9 @@ export class NativeCliVoiceEngine implements VoiceEngine {
     };
 
     try {
-      const readiness = await this.controller.checkStatus(true, this.audioTransport);
+      // The session request has just checked this; ask again only if that failed or is old.
+      let readiness = await this.controller.checkStatus(false, this.audioTransport);
+      if (!readiness.ready) readiness = await this.controller.checkStatus(true, this.audioTransport);
       if (!readiness.ready) throw new Error(readiness.hint);
       if (this.closed) throw new Error("Voice session closed");
 
@@ -398,8 +400,9 @@ export class NativeCliVoiceEngine implements VoiceEngine {
   /** Tunnel steps 1-4: BlackHole route, crash-safe restore file, audio bridge. */
   private async openTunnel(ctx: VoiceEngineContext, target: NativeCliTargetMatch): Promise<void> {
     // 1-3) Hold kernel flock across live-owner check + route capture + audio-restore.json write + BlackHole switch
-    // (released immediately after switch completes, BEFORE bridge spawn / F6 / live call).
-    await withAudioRouteFileLock(this.stateDir, async () => {
+    // (released once the switch completes, BEFORE F6 / live call).
+    let bridgeReady: Promise<void> | undefined;
+    const switchRoute = withAudioRouteFileLock(this.stateDir, async () => {
       if (this.closed) throw new Error("Voice session closed");
       // Astra R5 HIGH #2: Never clobber an audio-restore.json owned by a live foreign PID
       // or another live in-process voice session.
@@ -414,16 +417,9 @@ export class NativeCliVoiceEngine implements VoiceEngine {
         throw new Error(AUDIO_ROUTE_BUSY_ERROR);
       }
       // 1) Capture FULL pre-session macOS audio state (output + input + lock-audio-input sticky)
-      const [inRes, outRes] = await Promise.all([
-        this.runExec(this.nativeCfg.switchAudioBin, ["-c", "-t", "input"], { timeout: 3000 }).catch(() => ({
-          stdout: "",
-          stderr: "",
-        })),
-        this.runExec(this.nativeCfg.switchAudioBin, ["-c", "-t", "output"], { timeout: 3000 }).catch(() => ({
-          stdout: "",
-          stderr: "",
-        })),
-      ]);
+      const readDevice = (kind: "input" | "output") =>
+        this.runExec(this.nativeCfg.switchAudioBin, ["-c", "-t", kind], { timeout: 3000 }).catch(() => ({ stdout: "" }));
+      const [inRes, outRes] = await Promise.all([readDevice("input"), readDevice("output")]);
       const capturedSticky = readAudioInputSticky(this.stickyFilePath);
       this.savedOutputDevice = normalizeRestoreOutput(outRes.stdout.trim(), this.nativeCfg.fallbackOutput);
       this.savedInputDevice = normalizeRestoreInput(inRes.stdout.trim());
@@ -434,18 +430,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
 
       // 2) Persist crash-safe restore file BEFORE mutating macOS audio routes
       this.restoreNonce = crypto.randomBytes(12).toString("hex");
-      writeAudioRestoreState(this.stateDir, {
-        active: true,
-        pid: process.pid,
-        sessionId: ctx.sessionId,
-        nonce: this.restoreNonce,
-        paneId: target.paneId,
-        previousOutput: this.savedOutputDevice,
-        previousInput: this.savedInputDevice,
-        previousStickyMode: this.savedSticky?.mode ?? null,
-        previousStickyDevice: this.savedSticky?.device ?? null,
-        startedAt: Date.now(),
-      });
+      this.writeRestoreFile(target.paneId);
       this.controller.registerLiveRestoreNonce?.(ctx.sessionId, this.restoreNonce);
       this.restoreWritten = true;
 
@@ -454,6 +439,9 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       this.audioSwitched = true;
       await this.runExec(this.nativeCfg.micScript, ["roam", this.nativeCfg.micDevice], { timeout: 4000 });
       if (this.closed) throw new Error("Voice session closed");
+      // 4) The bridge opens its devices by name, so it need not wait for the output switch.
+      bridgeReady = this.startBridge(ctx, target);
+      bridgeReady.catch(() => {});
       await this.runExec(
         this.nativeCfg.switchAudioBin,
         ["-s", this.nativeCfg.speakerDevice, "-t", "output"],
@@ -461,6 +449,8 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       );
       invalidateMacAudioRouteCache();
     });
+    // Teardown must find the bridge even if the switch failed.
+    await switchRoute.finally(() => bridgeReady?.catch(() => {}));
     this.logger?.log({
       kind: "voice_audio_switched",
       spaceKey: target.spaceKey,
@@ -475,8 +465,25 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       },
     });
 
-    if (this.closed) throw new Error("Voice session closed");
-    // 4) Launch Swift CoreAudio full-duplex helper and await ready handshake on stderr
+    await bridgeReady;
+  }
+
+  private writeRestoreFile(paneId: string): void {
+    writeAudioRestoreState(this.stateDir, {
+      active: true,
+      pid: process.pid,
+      sessionId: this.ctx?.sessionId ?? null,
+      nonce: this.restoreNonce,
+      paneId,
+      previousOutput: this.savedOutputDevice,
+      previousInput: this.savedInputDevice,
+      previousStickyMode: this.savedSticky?.mode ?? null,
+      previousStickyDevice: this.savedSticky?.device ?? null,
+      startedAt: Date.now(),
+    });
+  }
+
+  private async startBridge(ctx: VoiceEngineContext, target: NativeCliTargetMatch): Promise<void> {
     this.bridge = await startNativeAudioBridge({
       nativeCfg: this.nativeCfg,
       sampleRateIn: this.cfg.sampleRateIn,
@@ -594,18 +601,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
         }
         this.activePaneId = nextTarget.paneId;
         this.activeSpaceKey = nextTarget.spaceKey;
-        if (this.restoreWritten) writeAudioRestoreState(this.stateDir, {
-          active: true,
-          pid: process.pid,
-          sessionId: this.ctx?.sessionId ?? null,
-          nonce: this.restoreNonce,
-          paneId: nextTarget.paneId,
-          previousOutput: this.savedOutputDevice,
-          previousInput: this.savedInputDevice,
-          previousStickyMode: this.savedSticky?.mode ?? null,
-          previousStickyDevice: this.savedSticky?.device ?? null,
-          startedAt: Date.now(),
-        });
+        if (this.restoreWritten) this.writeRestoreFile(nextTarget.paneId);
         await this.runExec(this.nativeCfg.herdrBin, ["pane", "send-keys", nextTarget.paneId, "f6"], { timeout: 4000 });
         this.f6Sent = true;
         if (this.ctx) {
