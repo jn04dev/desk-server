@@ -136,6 +136,8 @@ export interface HerdrAdapterApi {
       biometricVerified?: boolean;
     }
   ) => Effect.Effect<SendPromptResponse>;
+  /** Longest time `respondPermission` gives a pane to move on after an answer. */
+  readonly permissionPostSendWaitMs: number;
   readonly readTerminal: (paneId: string, lines?: number) => Effect.Effect<TerminalReadResponse>;
   readonly readPaneTerminal: (
     paneId: string,
@@ -741,6 +743,7 @@ export function makeHerdrAdapter(opts: {
 
     sendPrompt: terminalActions.sendPrompt,
     respondPermission: terminalActions.respondPermission,
+    permissionPostSendWaitMs,
     readTerminal: terminalActions.readTerminal,
     readPaneTerminal: terminalActions.readPaneTerminal,
     sendTerminalInput: terminalActions.sendTerminalInput,
