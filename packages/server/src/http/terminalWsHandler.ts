@@ -25,6 +25,7 @@ export const TERMINAL_WS_ACTIVE_POLL_MS = 80;
 export const TERMINAL_WS_IDLE_POLL_MS = 300;
 export const TERMINAL_WS_ACTIVE_WINDOW_MS = 1_500;
 export const TERMINAL_WS_POST_INPUT_ECHO_MS = 40;
+export const TERMINAL_WS_POST_INPUT_REFRESH_MS = 500;
 
 export interface TerminalClientMeta {
   readonly deviceId: string | null;
@@ -175,6 +176,7 @@ export async function handleTerminalWsUpgrade(args: {
     let lastActivityAtMs = 0;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let postInputEchoTimer: ReturnType<typeof setTimeout> | null = null;
+    let postInputRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 
     const clearTimers = () => {
       if (pollTimer) {
@@ -417,6 +419,16 @@ export async function handleTerminalWsUpgrade(args: {
       }
     };
 
+    // Typing needs its echo at once, but one look at the whole fleet when it pauses is enough. Not
+    // cleared on close: keys sent just before the terminal closes still count.
+    const refreshFleetWhenTypingPauses = () => {
+      clearTimeout(postInputRefreshTimer);
+      postInputRefreshTimer = setTimeout(() => {
+        if (!isStopping()) triggerRefresh();
+      }, TERMINAL_WS_POST_INPUT_REFRESH_MS);
+      postInputRefreshTimer.unref();
+    };
+
     void pushFrame(true, true);
 
     ws.on("message", (raw) => {
@@ -493,7 +505,7 @@ export async function handleTerminalWsUpgrade(args: {
             ws.send(JSON.stringify({ type: "input_result", ok: res.ok, paneId, error: res.error }));
             if (res.ok) {
               lastActivityAtMs = clock();
-              triggerRefresh();
+              refreshFleetWhenTypingPauses();
               void pushFrame(!supportsLineDiff, false);
               if (postInputEchoTimer) {
                 clearTimeout(postInputEchoTimer);
