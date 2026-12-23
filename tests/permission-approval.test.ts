@@ -597,6 +597,8 @@ process.exit(1);
     );
     fs.chmodSync(fakeHerdr, 0o700);
     const bumpPromptGen = async (paneId: "w3A:p1" | "w9T:p1"): Promise<string> => {
+      // A refresh still running from the last answer would be joined below with data from before the bump.
+      await localSrv.refreshSnapshot();
       const gen = JSON.parse(fs.readFileSync(genPath, "utf8")) as Record<string, number>;
       gen[paneId] = (gen[paneId] ?? 1) + 1;
       delete gen["cleared_" + paneId];

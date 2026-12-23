@@ -582,6 +582,8 @@ if (args[0] === "agent" && args[1] === "prompt") {
     });
     const remotePort = await listenServer(remoteSrv.server);
     cleanupHandles.push(async () => {
+      // Closing does not wait for a refresh still running, and its fake Herdr writes into tmpDir.
+      await Promise.all([localSrv.refreshSnapshot(), remoteSrv.refreshSnapshot()]);
       await remoteSrv.close();
       await localSrv.close();
       store.close();
