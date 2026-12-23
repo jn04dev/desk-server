@@ -56,14 +56,22 @@ describe("private items while Spaces are held after a failed Herdr read", () => 
     }
   );
 
-  it("still shows a decision that is not private, but not as a review item on a locked phone", async () => {
+  it("seals even non-local decisions for a locked phone while Herdr is offline, and restores them once online", async () => {
     const desk = await startDesk(cleanup);
     desk.setDown(true);
     desk.decisions.push({ ...privateDecision(desk.key), question: "Which colour?", local: false });
     await desk.refresh();
     const remote = await desk.shown("remote");
-    expect(text(remote.spaces[0]!.checklist)).toContain("Which colour?");
+    expect(text(remote.spaces[0]!.checklist)).not.toContain("Which colour?");
+    expect(text(remote.decisions)).not.toContain("Which colour?");
     expect(text(remote.reviewQueue)).not.toContain("Which colour?");
+    expect(text((await desk.shown("local")).spaces[0]!.checklist)).toContain("Which colour?");
+
+    desk.setDown(false);
+    await desk.refresh();
+    const remoteBack = await desk.shown("remote");
+    expect(text(remoteBack.spaces[0]!.checklist)).toContain("Which colour?");
+    expect(text(remoteBack.reviewQueue)).toContain("Which colour?");
   });
 
   /** The Space of this decision may be private, but the card itself does not say so. */

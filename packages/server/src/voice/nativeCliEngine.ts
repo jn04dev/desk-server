@@ -190,7 +190,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
   private async sendF6(paneId: string): Promise<void> {
     this.f6Pane = paneId;
     await this.runExec(this.nativeCfg.herdrBin, ["pane", "send-keys", paneId, "f6"], { timeout: 4000 });
-    this.f6Sent = true;
+    if (!this.closed) this.f6Sent = true;
   }
 
   private schedulePostF6Verification(paneId: string, spaceKey: string, label: string): void {
@@ -410,7 +410,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
 
   /** Launches the Swift CoreAudio full-duplex helper and awaits its ready handshake on stderr. */
   private async startBridge(): Promise<void> {
-    this.bridge = await startNativeAudioBridge({
+    const handle = await startNativeAudioBridge({
       nativeCfg: this.nativeCfg,
       sampleRateIn: this.cfg.sampleRateIn,
       sampleRateOut: this.cfg.sampleRateOut,
@@ -450,6 +450,11 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       },
       onRuntimeError: (code, message, detail) => this.endWithoutBridge(code, message, detail),
     });
+    if (this.closed) {
+      await handle.stopAsync();
+      return;
+    }
+    this.bridge = handle;
   }
 
   /** A call cannot go on without its bridge: hang up, put the sound back and tell the client. */

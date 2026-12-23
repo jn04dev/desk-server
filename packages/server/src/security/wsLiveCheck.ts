@@ -51,6 +51,7 @@ export function createWsLiveCheck(opts: {
       device.devicePublicKey === admitted.devicePublicKey;
     if (!samePairing) return WS_DEVICE_REVOKED;
     // Expired, pruned, or pushed out by newer sessions: the token is finished, the pairing is not.
-    return deviceLookup.lookupSessionToken?.(rawKey)?.status === "valid" ? null : WS_SESSION_EXPIRED;
+    const sess = deviceLookup.lookupSessionToken?.(rawKey);
+    return sess?.status === "valid" && (!sess.device || sess.device.id === deviceId) ? null : WS_SESSION_EXPIRED;
   });
 }

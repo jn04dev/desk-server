@@ -312,7 +312,7 @@ export async function handleTerminalWsUpgrade(args: {
         return;
       }
       if (access === "paused") {
-        forceOnNextTick = mustSendFull;
+        if (mustSendFull) forceOnNextTick = true;
         scheduleNextPoll(TERMINAL_WS_IDLE_POLL_MS);
         return;
       }
@@ -336,7 +336,7 @@ export async function handleTerminalWsUpgrade(args: {
           return;
         }
         if (accessNow === "paused") {
-          forceOnNextTick = mustSendFull;
+          if (mustSendFull) forceOnNextTick = true;
           return;
         }
         const curOwner = findPaneOwner(paneId);

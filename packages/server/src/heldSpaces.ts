@@ -11,10 +11,12 @@ export function holdLastGoodSpaces(
   now: Pick<DeskSnapshot, "herdrError" | "decisions" | "voice" | "security">
 ): DeskSnapshot {
   const { techStats } = last.telemetry;
+  const sealedDecisions = now.decisions.map((d) => ({ ...d, local: true }));
   return {
     ...last,
     ...now,
-    spaces: last.spaces.map((s) => withCurrentDecisions(s, now.decisions)),
+    decisions: sealedDecisions,
+    spaces: last.spaces.map((s) => withCurrentDecisions(s, sealedDecisions)),
     generatedAt: Date.now(),
     herdrOnline: false,
     telemetry: techStats
