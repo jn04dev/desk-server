@@ -51,6 +51,8 @@ const PANE_ID_RE = /^w[A-Za-z0-9]+:p[A-Za-z0-9]+$/;
 const TERMINAL_ALLOWED_KEYS_SET = new Set<string>(TERMINAL_ALLOWED_KEYS);
 const MAX_TERMINAL_INPUT_CHARS = 4000;
 const MAX_TERMINAL_INPUT_KEYS = 32;
+/** Past this age the last good Herdr read is no longer trusted for sends, nor kept on screen. */
+export const MAX_SNAPSHOT_AGE_MS = 20_000;
 
 export const BLOCKED_BY_PERMISSION_ERROR =
   "This Space is waiting on a permission approval. Approve or deny the prompt above first.";
@@ -215,7 +217,7 @@ export function makeHerdrTerminalActions(ctx: {
           return res;
         }
 
-        if (Date.now() - state.lastSnapshotAt > 20000 || !state.livePaneIds.has(paneId)) {
+        if (Date.now() - state.lastSnapshotAt > MAX_SNAPSHOT_AGE_MS || !state.livePaneIds.has(paneId)) {
           return {
             delivered: false,
             paneId,
@@ -512,7 +514,7 @@ export function makeHerdrTerminalActions(ctx: {
           return res;
         }
 
-        if (Date.now() - state.lastSnapshotAt > 20000 || !state.livePaneIds.has(paneId)) {
+        if (Date.now() - state.lastSnapshotAt > MAX_SNAPSHOT_AGE_MS || !state.livePaneIds.has(paneId)) {
           return {
             ok: false,
             paneId,

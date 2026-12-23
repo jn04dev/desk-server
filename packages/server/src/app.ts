@@ -12,7 +12,11 @@ import type { FeedReaderApi } from "./adapters/feedReader.js";
 import type { LiveVoicePaneTailerApi } from "./adapters/liveVoicePaneTailer.js";
 import { createFilePreviewService, type FilePreviewServiceApi } from "./adapters/filePreview.js";
 import type { HerdrAdapterApi } from "./adapters/herdr.js";
-import { enforceSnapshotByteBudget, patchSnapshotSpacesFeed } from "./adapters/herdrArtifacts.js";
+import {
+  enforceSnapshotByteBudget,
+  getCanonicalBudgetedSnapshot,
+  patchSnapshotSpacesFeed,
+} from "./adapters/herdrArtifacts.js";
 import { createPromptQueueService, type PromptQueueServiceApi } from "./adapters/promptQueue.js";
 import type { LicensePoolAdapterApi } from "./adapters/licensePool.js";
 import type { LinearRoadmapAdapterApi } from "./adapters/linearRoadmap.js";
@@ -53,6 +57,7 @@ import { registerSpaceRoutes } from "./http/spaceRoutes.js";
 import { registerTerminalRoutes } from "./http/terminalRoutes.js";
 import { registerVoiceSpeakerGateRoutes } from "./http/voiceSpeakerGateRoutes.js";
 import { attachDeskWebSockets, type DeskWebSocketsApi } from "./http/wsUpgrade.js";
+import { holdLastGoodSpaces, withoutHeldSpaces } from "./heldSpaces.js";
 import { createMemoryMonitor, readProcessMemoryStats } from "./memoryGuard.js";
 import {
   createMacReleaseService,
@@ -130,15 +135,6 @@ export interface DeskServerHandle {
 }
 
 const DEVICE_SWEEP_MS = 30_000;
-const canonicalBudgetedSnapshotCache = new WeakMap<DeskSnapshot, DeskSnapshot>();
-
-function getCanonicalBudgetedSnapshot(snap: DeskSnapshot): DeskSnapshot {
-  const cached = canonicalBudgetedSnapshotCache.get(snap);
-  if (cached) return cached;
-  const budgeted = enforceSnapshotByteBudget(snap);
-  canonicalBudgetedSnapshotCache.set(snap, budgeted);
-  return budgeted;
-}
 
 function normalizeHeaders(
   reqHeaders: Headers | http.IncomingHttpHeaders
@@ -250,8 +246,9 @@ export function createDeskServer(
 
   let wsRef: DeskWebSocketsApi | null = null;
 
+  const liveSnapshot = () => withoutHeldSpaces(latestSnapshot);
   const findPaneOwner = (paneId: string) =>
-    latestSnapshot.spaces.find((s) => s.panes.some((p) => p.paneId === paneId));
+    liveSnapshot().spaces.find((s) => s.panes.some((p) => p.paneId === paneId));
 
   const snapshotProjectionCache = new WeakMap<DeskSnapshot, Map<string, DeskSnapshot>>();
 
@@ -303,8 +300,15 @@ export function createDeskServer(
     });
   };
 
+  const publish = (snap: DeskSnapshot): DeskSnapshot => {
+    latestSnapshot = snap;
+    wsRef?.broadcastSnapshot(snap);
+    deps.onSnapshot?.(snap);
+    return snap;
+  };
+
   const refreshFeedForSpaces = (spaceKeys: ReadonlyArray<string>): boolean => {
-    if (stopping || spaceKeys.length === 0 || latestSnapshot.spaces.length === 0) return false;
+    if (stopping || spaceKeys.length === 0 || liveSnapshot().spaces.length === 0) return false;
     if (refreshInFlight) {
       for (const key of spaceKeys) pendingFastFeedSpaces.add(key);
       return false;
@@ -319,13 +323,7 @@ export function createDeskServer(
       deps.liveVoiceTailer ? (key) => deps.liveVoiceTailer!.getItemsForSpace(key) : undefined
     );
     if (!patched.changed) return false;
-    latestSnapshot = {
-      ...latestSnapshot,
-      generatedAt: nowMs,
-      spaces: patched.spaces,
-    };
-    wsRef?.broadcastSnapshot(latestSnapshot);
-    deps.onSnapshot?.(latestSnapshot);
+    publish({ ...latestSnapshot, generatedAt: nowMs, spaces: patched.spaces });
     return true;
   };
 
@@ -359,6 +357,11 @@ export function createDeskServer(
         }
       }
       const herdrRes = await Effect.runPromise(deps.herdr.readSnapshot(openCounts));
+      if (herdrRes.keepLastGood && latestSnapshot.spaces.length > 0) {
+        return publish(
+          holdLastGoodSpaces(latestSnapshot, { herdrError: herdrRes.error, decisions, voice: voiceStatus })
+        );
+      }
       const trackedSpaces = spaceState.applyToSpaces(herdrRes.spaces);
       const enrichedSpaces = deps.checklist
         ? deps.checklist.enrichSpaces(trackedSpaces, decisions)
@@ -372,7 +375,7 @@ export function createDeskServer(
                     decisions.filter((d) => d.spaceKey === s.spaceKey && d.status === "open")
                   ),
           }));
-      promptQueue.observeAndDrain(enrichedSpaces);
+      if (herdrRes.online) promptQueue.observeAndDrain(enrichedSpaces);
       const guardedSpaces = deps.staleAgyGuard
         ? deps.staleAgyGuard.applyToSpaces(enrichedSpaces)
         : enrichedSpaces;
@@ -573,7 +576,7 @@ export function createDeskServer(
   registerReviewQueueRoutes(app, {
     portKind,
     reviewQueue,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     getStaleAgyInodes: () => deps.staleAgyGuard?.getStaleInodeMap(),
     getLinearSnapshot: () => deps.linearRoadmap?.getSnapshot() ?? null,
     localUnlock,
@@ -585,7 +588,7 @@ export function createDeskServer(
     registerAgendaRoutes(app, {
       portKind,
       agenda,
-      getSnapshot: () => latestSnapshot,
+      getSnapshot: liveSnapshot,
       localUnlock,
       publish: () => {
         const s = latestSnapshot;
@@ -606,13 +609,13 @@ export function createDeskServer(
   registerAthenaRoutes(app, {
     portKind,
     athenaIndex: portKind === "local" ? deps.athenaIndex : undefined,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
   });
 
   registerAuditRoutes(app, {
     portKind,
     store: deps.store,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     findPaneOwner,
     localUnlock,
   });
@@ -660,7 +663,7 @@ export function createDeskServer(
   registerTerminalRoutes(app, {
     portKind,
     herdr: deps.herdr,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     findPaneOwner,
     localUnlock,
     hardwareAuth,
@@ -672,7 +675,7 @@ export function createDeskServer(
     portKind,
     herdr: deps.herdr,
     localUnlock,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
   });
 
   registerSpaceRoutes(app, {
@@ -684,7 +687,7 @@ export function createDeskServer(
     isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
       deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
     deskWorkspaceLabel: deps.cfg.deskWorkspaceLabel,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     refreshSnapshot,
     triggerRefresh,
   });
@@ -694,7 +697,7 @@ export function createDeskServer(
     herdr: deps.herdr,
     askJake: deps.askJake,
     localUnlock,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     triggerRefresh,
   });
 
@@ -706,7 +709,7 @@ export function createDeskServer(
     hardwareAuth,
     deskWorkspaceLabel: deps.cfg.deskWorkspaceLabel,
     herdr: deps.herdr,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     findPaneOwner,
     localUnlock,
     triggerRefresh,
@@ -715,7 +718,7 @@ export function createDeskServer(
   registerQueueRoutes(app, {
     portKind,
     queue: promptQueue,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     localUnlock,
     triggerRefresh,
   });
@@ -723,7 +726,7 @@ export function createDeskServer(
   registerRolloverRoutes(app, {
     portKind,
     rollover: deps.rollover,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     triggerRefresh,
   });
 
@@ -830,7 +833,7 @@ export function createDeskServer(
     },
     getWsClientCount: () => wsRef?.getClientCount() ?? 0,
     getMaxWsBufferedBytes: () => wsRef?.getMaxBufferedBytes() ?? 0,
-    getSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
     async close() {
       stopping = true;
       unsubscribeSecurityMode();

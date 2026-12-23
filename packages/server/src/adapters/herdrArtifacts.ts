@@ -575,6 +575,16 @@ export function enforceSnapshotByteBudget(
   return candidate;
 }
 
+const canonicalBudgetedSnapshotCache = new WeakMap<DeskSnapshot, DeskSnapshot>();
+
+export function getCanonicalBudgetedSnapshot(snap: DeskSnapshot): DeskSnapshot {
+  const cached = canonicalBudgetedSnapshotCache.get(snap);
+  if (cached) return cached;
+  const budgeted = enforceSnapshotByteBudget(snap);
+  canonicalBudgetedSnapshotCache.set(snap, budgeted);
+  return budgeted;
+}
+
 function classifyArtifactExt(fileName: string): ArtifactPreview["kind"] | null {
   const ext = path.extname(fileName).toLowerCase();
   if (ext === ".md" || ext === ".markdown") return "markdown";

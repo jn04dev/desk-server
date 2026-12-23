@@ -52,7 +52,7 @@ import { readFixtureHerdrSnapshot } from "./herdrFixtureSnapshot.js";
 import { createHerdrPermissionProber } from "./herdrPermissionProbe.js";
 import { makeHerdrSpaceLifecycle, type SpaceLifecycleResult } from "./herdrSpaceLifecycle.js";
 import { resolveStablePaneUpdatedAt, resolveStableSpaceUpdatedAt } from "./herdrStability.js";
-import { makeHerdrTerminalActions, type HerdrRuntimeState } from "./herdrTerminal.js";
+import { makeHerdrTerminalActions, MAX_SNAPSHOT_AGE_MS, type HerdrRuntimeState } from "./herdrTerminal.js";
 import { parseAgentListEntries } from "./herdrAgentInfo.js";
 import type { PermissionAuthCheckResult } from "./permissionResponder.js";
 import {
@@ -98,6 +98,8 @@ export interface HerdrSnapshotResult {
   readonly spaces: ReadonlyArray<Space>;
   readonly permissions: ReadonlyArray<PermissionPrompt>;
   readonly paneSessionIds?: ReadonlyMap<string, string | null>;
+  /** Set on a failed read while the last good one is still recent enough to keep on screen. */
+  readonly keepLastGood?: boolean;
 }
 
 export interface HerdrAdapterApi {
@@ -344,6 +346,7 @@ export function makeHerdrAdapter(opts: {
             error: sanitizeForDisplay(raw.left),
             spaces: [],
             permissions: [],
+            keepLastGood: Date.now() - runtimeState.lastSnapshotAt <= MAX_SNAPSHOT_AGE_MS,
           };
         }
 
