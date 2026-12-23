@@ -26,6 +26,12 @@ export type SnapshotBroadcastScope =
   | "remote:unlocked"
   | "remote:locked";
 
+/**
+ * One change check per group of clients that receive the same projection: the privacy scope, plus
+ * the open Space for lazy-feed clients.
+ */
+export type SnapshotBroadcastKey = SnapshotBroadcastScope | `${SnapshotBroadcastScope}|${string}`;
+
 export type SnapshotBroadcastDecisionReason =
   | "initial"
   | "semantic_change"
@@ -45,17 +51,17 @@ export interface SnapshotBroadcastTrackerOptions {
 
 export interface SnapshotBroadcastTrackerApi {
   readonly observeInitialClientSend: (
-    scope: SnapshotBroadcastScope,
+    scope: SnapshotBroadcastKey,
     scopedSnapshot: DeskSnapshot,
     nowMs?: number
   ) => string;
   readonly evaluateBroadcast: (
-    scope: SnapshotBroadcastScope,
+    scope: SnapshotBroadcastKey,
     scopedSnapshot: DeskSnapshot,
     nowMs?: number
   ) => SnapshotBroadcastDecision;
-  readonly retainScopes: (activeScopes: ReadonlySet<SnapshotBroadcastScope>) => void;
-  readonly clearScope: (scope: SnapshotBroadcastScope) => void;
+  readonly retainScopes: (activeScopes: ReadonlySet<SnapshotBroadcastKey>) => void;
+  readonly clearScope: (scope: SnapshotBroadcastKey) => void;
   readonly clearAll: () => void;
 }
 
@@ -67,6 +73,15 @@ export function resolveSnapshotBroadcastScope(
     return isUnlocked ? "remote:unlocked" : "remote:locked";
   }
   return isUnlocked ? "local:unlocked" : "local:locked";
+}
+
+export function resolveSnapshotBroadcastKey(
+  portKind: PortKind,
+  isUnlocked: boolean,
+  client: { readonly caps: { readonly lazyFeeds: boolean }; readonly activeSpaceKey: string | null }
+): SnapshotBroadcastKey {
+  const scope = resolveSnapshotBroadcastScope(portKind, isUnlocked);
+  return client.caps.lazyFeeds ? `${scope}|${client.activeSpaceKey ?? ""}` : scope;
 }
 
 function projectSpaceForSemanticHash(space: Space): unknown {
@@ -311,7 +326,7 @@ export function createSnapshotBroadcastTracker(
   const volatileTelemetryThrottleMs =
     Number.isFinite(rawThrottle) && rawThrottle >= 0 ? rawThrottle : DEFAULT_VOLATILE_TELEMETRY_THROTTLE_MS;
   const clock = opts.clock ?? (() => Date.now());
-  const scopeStates = new Map<SnapshotBroadcastScope, ScopeBroadcastState>();
+  const scopeStates = new Map<SnapshotBroadcastKey, ScopeBroadcastState>();
 
   return {
     observeInitialClientSend(scope, scopedSnapshot, nowMs = clock()) {
