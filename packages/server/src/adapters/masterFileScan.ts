@@ -1,0 +1,363 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { MasterFileKind, MasterFileSourceRoot } from "@desk-v2/schema";
+import { compilePrivatePathPatterns, debugCatch, DEFAULT_PRIVATE_PATH_PATTERN_SOURCES } from "../privacy.js";
+import { isDenylistedPreviewPath } from "./filePreview.js";
+
+/**
+ * Metadata-only walk behind the Master File Index. It lists folders and reads `lstat`, never file contents,
+ * so it cannot make OneDrive download a file. All I/O is async: a sleeping disk or a stalled File Provider
+ * delays one scan, not the event loop that carries live voice.
+ */
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const RECENT_MS = 7 * DAY_MS;
+const DIR_CONCURRENCY = 32;
+const POLICY_CHECKS_PER_TURN = 250;
+
+const SKIPPED_DIRS: ReadonlySet<string> = new Set([
+  "node_modules",
+  "DerivedData",
+  "dist",
+  "venv",
+  "__pycache__",
+]); // Dot folders (.git, .next, .build, .venv, .cache, token stores) are all skipped by `isHiddenName`.
+
+/** Keynote `.key` is absent on purpose: privacy.ts seals every `*.key` as a private key file. */
+const KIND_BY_EXT: Readonly<Record<string, MasterFileKind>> = {
+  ".html": "html",
+  ".htm": "html",
+  ".md": "markdown",
+  ".pdf": "pdf",
+  ".png": "image",
+  ".jpg": "image",
+  ".jpeg": "image",
+  ".webp": "image",
+  ".xlsx": "spreadsheet",
+  ".csv": "spreadsheet",
+  ".pptx": "deck",
+  ".docx": "other",
+};
+
+/**
+ * privacy.ts seals exact names (`Health`, `Compensation`). A cross-project index also refuses the same
+ * subjects when a name adds a number, a year or an extension (`05 Health`, `Tax 2026`, `health.md`), or holds
+ * them inside a longer personal name (`Jake Compensation.xlsx`). Payroll inside a longer name is refused for
+ * documents that hold figures only, because Flora's payroll software notes are ordinary project files.
+ */
+const SEALED_NAME_PATTERNS: ReadonlyArray<RegExp> = [
+  ...DEFAULT_PRIVATE_PATH_PATTERN_SOURCES.map((source) => new RegExp(source, "i")),
+  /(?:^|\/)(?:health|tax(?:es)?|compensation|payroll|personal[ _-]finances?|secrets|credentials)(?:[ ._-]+(?:19|20)\d{2}[^/]*)?(?:\.[a-z0-9]+)?(?:\/|$)/i,
+  /(?:^|[^a-z])(?:compensation|salar(?:y|ies)|payslips?|tax[ _-]+returns?|(?:medical|health)[ _-]+records?|personal[ _-]+(?:health|tax(?:es)?|finances?))(?:[^a-z]|$)/i,
+  /payroll[^/]*\.(?:xlsx|csv|pdf|docx)$/i,
+];
+
+/** `/02 MGH/05 Health/x.md` becomes `/MGH/Health/x.md`, so an ordering number cannot hide a sealed name. */
+const withoutNumberPrefixes = (candidate: string): string => candidate.replace(/(^|\/)(?:\d+[ ._-]+)+(?=[^/])/g, "$1");
+
+/** How folder names under a root become project names. */
+export type MasterFileRootLayout = "projects" | "mgh" | "scratch" | "dev";
+
+export interface MasterFileScanRoot {
+  readonly path: string;
+  readonly sourceRoot: MasterFileSourceRoot;
+  readonly layout: MasterFileRootLayout;
+}
+
+export interface ResolvedScanRoot extends MasterFileScanRoot {
+  readonly realPath: string;
+}
+
+export interface ScannedFile {
+  readonly path: string;
+  readonly relPath: string;
+  readonly name: string;
+  readonly project: string;
+  readonly kind: MasterFileKind;
+  readonly sizeBytes: number;
+  readonly mtimeMs: number;
+  readonly sourceRoot: MasterFileSourceRoot;
+  readonly cloudOnly: boolean;
+}
+
+export interface MasterFileScan {
+  readonly generatedAt: number;
+  readonly files: ReadonlyArray<ScannedFile>;
+  readonly roots: ReadonlyArray<ResolvedScanRoot>;
+  readonly omittedCount: number;
+  readonly partialRoots: ReadonlyArray<string>;
+}
+
+export interface MasterFileScanLimits {
+  readonly lookbackDays: number;
+  readonly maxDepth: number;
+  readonly maxEntries: number;
+  /** A root that takes longer returns what it has and is named in `partialRoots`. */
+  readonly rootBudgetMs: number;
+}
+
+export interface MasterFilePolicy {
+  /** True for a path that must never be listed, pinned or confirmed to exist. */
+  readonly isSealed: (candidate: string) => boolean;
+  /** The part of `isSealed` that needs no file system: for project names. */
+  readonly isSealedName: (name: string) => boolean;
+}
+
+export function defaultMasterFileRoots(opts: {
+  readonly vaultDir: string | null;
+  readonly scratchDir: string;
+  readonly devDir?: string;
+}): ReadonlyArray<MasterFileScanRoot> {
+  const vault: ReadonlyArray<MasterFileScanRoot> = opts.vaultDir
+    ? [
+        { path: path.join(opts.vaultDir, "06 Work Projects"), sourceRoot: "vault", layout: "projects" },
+        { path: path.join(opts.vaultDir, "02 MGH"), sourceRoot: "vault", layout: "mgh" },
+      ]
+    : [];
+  return [
+    ...vault,
+    { path: opts.scratchDir, sourceRoot: "scratch", layout: "scratch" },
+    { path: opts.devDir ?? "/Volumes/Dev", sourceRoot: "dev", layout: "dev" },
+  ];
+}
+
+export function createMasterFilePolicy(privatePathPatterns?: ReadonlyArray<string>): MasterFilePolicy {
+  const extra = compilePrivatePathPatterns(privatePathPatterns);
+  const patterns = extra.ok ? [...SEALED_NAME_PATTERNS, ...extra.regexes] : [];
+  const isSealedName = (name: string): boolean => {
+    if (!extra.ok) return true; // an invalid pattern seals everything rather than exposing what it meant to hide
+    const plain = withoutNumberPrefixes(name);
+    return patterns.some((rx) => rx.test(name) || rx.test(plain));
+  };
+  return {
+    isSealedName,
+    isSealed: (candidate) => isSealedName(candidate) || isDenylistedPreviewPath(candidate),
+  };
+}
+
+export function classifyMasterFile(name: string): MasterFileKind | null {
+  return KIND_BY_EXT[path.extname(name).toLowerCase()] ?? null;
+}
+
+const isHiddenName = (name: string): boolean => name.startsWith(".");
+
+/** Drops a trailing date (and what follows it) and a `-wt` worktree suffix, so dated runs group together. */
+function undatedName(name: string): string {
+  const base = name.replace(/[-_ ]*20\d{2}-?\d{2}-?\d{2}.*$/, "").replace(/-wt\d*$/i, "");
+  return base || name;
+}
+
+/** Project of a file from its path segments below the root (the last one is the file name). */
+export function inferMasterFileProject(layout: MasterFileRootLayout, segments: ReadonlyArray<string>): string {
+  const folders = segments.slice(0, -1);
+  const first = folders[0];
+  switch (layout) {
+    case "projects":
+      return first ?? "Work Projects";
+    case "mgh":
+      return first ? `MGH/${first.replace(/^\d+\s+/, "")}` : "MGH";
+    case "scratch":
+      return first ? undatedName(first) : "Scratch";
+    case "dev": {
+      const inShelf = first === "archive" || first === "parked";
+      const project = inShelf ? folders[1] : first;
+      return project ? undatedName(project) : "Dev Drive";
+    }
+  }
+}
+
+export async function resolveScanRoots(
+  roots: ReadonlyArray<MasterFileScanRoot>,
+  policy: MasterFilePolicy
+): Promise<ReadonlyArray<ResolvedScanRoot>> {
+  const resolved = await Promise.all(
+    roots.map(async (root) => {
+      try {
+        const realPath = await fs.promises.realpath(root.path);
+        return policy.isSealed(realPath) ? null : { ...root, realPath };
+      } catch {
+        return null; // not mounted or not there
+      }
+    })
+  );
+  return resolved.filter((root) => root !== null);
+}
+
+export function isInsideRoot(target: string, root: string): boolean {
+  const rel = path.relative(root, target);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+async function readScannedFile(root: ResolvedScanRoot, absPath: string): Promise<ScannedFile | null> {
+  const name = path.basename(absPath);
+  const kind = classifyMasterFile(name);
+  if (!kind) return null;
+  const stat = await fs.promises.lstat(absPath);
+  if (!stat.isFile()) return null;
+  const relPath = path.relative(root.realPath, absPath);
+  return {
+    path: absPath,
+    relPath,
+    name,
+    project: inferMasterFileProject(root.layout, relPath.split(path.sep)),
+    kind,
+    sizeBytes: stat.size,
+    mtimeMs: Math.round(stat.mtimeMs),
+    sourceRoot: root.sourceRoot,
+    // A OneDrive placeholder reports its full size but holds no blocks on disk.
+    cloudOnly: stat.blocks === 0 && stat.size > 0,
+  };
+}
+
+export type InspectedFile =
+  | { readonly ok: true; readonly file: ScannedFile }
+  | { readonly ok: false; readonly status: 400 | 403 | 404; readonly error: string };
+
+/** One named file under the same rules as the scan, except for its age, depth and cloud-only state. */
+export async function inspectMasterFile(
+  rawPath: string,
+  configuredRoots: ReadonlyArray<MasterFileScanRoot>,
+  policy: MasterFilePolicy
+): Promise<InspectedFile> {
+  const sealed = { ok: false, status: 403, error: "Access to sensitive or private files is blocked." } as const;
+  const outside = { ok: false, status: 403, error: "File is outside the indexed folders." } as const;
+  if (!path.isAbsolute(rawPath)) return { ok: false, status: 400, error: "File path must be absolute." };
+  if (rawPath.split(/[\\/]/).includes("..")) {
+    return { ok: false, status: 403, error: "Path traversal ('..') is not allowed." };
+  }
+  if (policy.isSealed(rawPath)) return sealed;
+
+  const roots = await resolveScanRoots(configuredRoots, policy);
+  let realPath: string;
+  try {
+    realPath = await fs.promises.realpath(rawPath);
+  } catch {
+    // Say "not found" only below a root, so the answer never reveals what exists elsewhere.
+    const lexical = path.normalize(rawPath);
+    const below = roots.some((r) => isInsideRoot(lexical, r.realPath) || isInsideRoot(lexical, path.resolve(r.path)));
+    return below ? { ok: false, status: 404, error: "File not found." } : outside;
+  }
+  const root = roots.find((r) => isInsideRoot(realPath, r.realPath));
+  if (!root) return outside;
+  if (path.relative(root.realPath, realPath).split(path.sep).some(isHiddenName) || policy.isSealed(realPath)) {
+    return sealed;
+  }
+  const file = await readScannedFile(root, realPath).catch(() => null);
+  if (file && policy.isSealedName(file.project)) return sealed;
+  return file ? { ok: true, file } : { ok: false, status: 400, error: "This file type is not indexed." };
+}
+
+/** Adds the indexable files below `root` to `found` until done or `signal` aborts. */
+async function walkRoot(
+  root: ResolvedScanRoot,
+  opts: { readonly cutoffMs: number; readonly maxDepth: number; readonly signal: AbortSignal },
+  policy: MasterFilePolicy,
+  found: ScannedFile[]
+): Promise<void> {
+  let queue: Array<{ readonly dir: string; readonly depth: number }> = [{ dir: root.realPath, depth: 1 }];
+
+  const visit = async (dir: string, depth: number) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch (err) {
+      debugCatch("masterFileScan.readdir", err);
+      return;
+    }
+    // A git checkout stamps every file with the checkout time, so its repo docs would pose as recent work.
+    if (depth > 1 && entries.some((entry) => entry.name === ".git")) return;
+    const files: string[] = [];
+    // Dirent types come from the folder itself, so a symlink is neither a directory nor a file here.
+    for (const entry of entries) {
+      if (isHiddenName(entry.name)) continue;
+      const child = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        const devCache = root.layout === "dev" && depth === 1 && entry.name === "cache";
+        if (depth >= opts.maxDepth || devCache || SKIPPED_DIRS.has(entry.name) || policy.isSealed(child)) continue;
+        queue.push({ dir: child, depth: depth + 1 });
+      } else if (entry.isFile() && classifyMasterFile(entry.name)) {
+        files.push(child);
+      }
+    }
+    await Promise.all(
+      files.map(async (file) => {
+        const scanned = await readScannedFile(root, file).catch(() => null); // gone since the listing
+        if (scanned && !scanned.cloudOnly && scanned.mtimeMs >= opts.cutoffMs && !opts.signal.aborted) {
+          found.push(scanned);
+        }
+      })
+    );
+  };
+
+  while (queue.length > 0 && !opts.signal.aborted) {
+    const batch = queue.slice(0, DIR_CONCURRENCY);
+    queue = queue.slice(DIR_CONCURRENCY);
+    await Promise.all(batch.map(({ dir, depth }) => visit(dir, depth)));
+  }
+}
+
+/**
+ * Order in which files claim the capped index. Everything from the last 7 days comes first, newest first.
+ * Older files follow in rounds: the newest of each kind in each project, then each second newest, and so on.
+ * So thousands of notes in one project push out neither its own decks nor the history of the others.
+ */
+function rankForCap(files: ReadonlyArray<ScannedFile>, nowMs: number): ReadonlyArray<ScannedFile> {
+  const newestFirst = [...files].sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const recentCutoff = nowMs - RECENT_MS;
+  const rounds: ScannedFile[][] = [];
+  const seenInGroup = new Map<string, number>();
+  const recent: ScannedFile[] = [];
+  for (const file of newestFirst) {
+    if (file.mtimeMs >= recentCutoff) {
+      recent.push(file);
+      continue;
+    }
+    const group = `${file.kind}:${file.project}`;
+    const round = seenInGroup.get(group) ?? 0;
+    seenInGroup.set(group, round + 1);
+    (rounds[round] ??= []).push(file);
+  }
+  return [recent, ...rounds].flat();
+}
+
+export async function scanMasterFiles(
+  configuredRoots: ReadonlyArray<MasterFileScanRoot>,
+  limits: MasterFileScanLimits,
+  policy: MasterFilePolicy,
+  nowMs: number
+): Promise<MasterFileScan> {
+  const roots = await resolveScanRoots(configuredRoots, policy);
+  const cutoffMs = nowMs - limits.lookbackDays * DAY_MS;
+  const partialRoots: string[] = [];
+  const perRoot = await Promise.all(
+    roots.map(async (root) => {
+      const found: ScannedFile[] = [];
+      const abort = new AbortController();
+      let timer: NodeJS.Timeout | undefined;
+      const outOfTime = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          abort.abort();
+          partialRoots.push(root.path);
+          resolve();
+        }, limits.rootBudgetMs);
+      });
+      const walk = walkRoot(root, { cutoffMs, maxDepth: limits.maxDepth, signal: abort.signal }, policy, found);
+      await Promise.race([walk, outOfTime]);
+      clearTimeout(timer);
+      return found;
+    })
+  );
+
+  const unique = new Map(perRoot.flat().map((file) => [file.path, file])); // configured roots may overlap
+  const ranked = rankForCap([...unique.values()], nowMs);
+  const files: ScannedFile[] = [];
+  let checked = 0;
+  for (const file of ranked) {
+    if (files.length >= limits.maxEntries) break;
+    // Every listed file passes the full path policy here, whatever the walk already pruned.
+    if (!policy.isSealed(file.path) && !policy.isSealedName(file.project)) files.push(file);
+    checked++;
+    if (checked % POLICY_CHECKS_PER_TURN === 0) await new Promise((resolve) => setImmediate(resolve));
+  }
+  return { generatedAt: nowMs, files, roots, omittedCount: ranked.length - checked, partialRoots };
+}
