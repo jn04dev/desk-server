@@ -420,11 +420,11 @@ describe("Wave 1 Feature #6: Rolling 5h Quota Burn Telemetry & Run-Out Projectio
     );
 
     const agyScan = await scanTranscriptBurnAsync(agyPath, "agy", nowMs);
-    expect(agyScan).toEqual({ tokens5h: 150_000, tokens30m: 50_000, sawTokenFields: true });
+    expect(agyScan).toEqual({ tokens5h: 150_000, tokens30m: 50_000, sawTokenFields: true, partial: false });
     const clScan = await scanTranscriptBurnAsync(clPath, "claude", nowMs);
-    expect(clScan).toEqual({ tokens5h: 21_000, tokens30m: 21_000, sawTokenFields: true });
+    expect(clScan).toEqual({ tokens5h: 21_000, tokens30m: 21_000, sawTokenFields: true, partial: false });
     const cxScan = await scanTranscriptBurnAsync(cxPath, "codex", nowMs);
-    expect(cxScan).toEqual({ tokens5h: 5_500, tokens30m: 5_500, sawTokenFields: true });
+    expect(cxScan).toEqual({ tokens5h: 5_500, tokens30m: 5_500, sawTokenFields: true, partial: false });
 
     // Run-out projection unit checks
     const fastBurn = projectQuotaBurnWindow({

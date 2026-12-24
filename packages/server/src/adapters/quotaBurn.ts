@@ -12,13 +12,14 @@ import type {
 import { setBoundedMapEntry } from "../memoryGuard.js";
 import { isSpacePrivateForRemote } from "../remotePrivacy.js";
 import { findClaudeTranscriptPathAsync, findCodexTranscriptPathAsync } from "./claudeTranscriptLookup.js";
+import { readJsonlBackward, type BackwardReadLimits } from "./jsonlBackwardReader.js";
 
 export const QUOTA_BURN_WINDOW_HOURS = 5;
 export const QUOTA_BURN_PACE_MINUTES = 30;
 const WINDOW_MS = QUOTA_BURN_WINDOW_HOURS * 3_600_000;
 const PACE_MS = QUOTA_BURN_PACE_MINUTES * 60_000;
 const DEFAULT_CACHE_MS = 30_000;
-const MAX_TAIL_READ_BYTES = 2 * 1024 * 1024;
+const SCAN_LIMITS: BackwardReadLimits = { chunkBytes: 2 * 1024 * 1024, maxBytes: 64 * 1024 * 1024 };
 const PATH_MISS_TTL_MS = 60_000;
 const MAX_PATH_CACHE_ENTRIES = 512;
 const MAX_HISTORY_MS = 60 * 60_000;
@@ -29,6 +30,8 @@ export interface TranscriptBurnScanResult {
   readonly tokens5h: number;
   readonly tokens30m: number;
   readonly sawTokenFields: boolean;
+  /** True when the read ceiling was reached before the start of the window: the totals are a lower bound. */
+  readonly partial: boolean;
 }
 
 export interface QuotaSample {
@@ -50,15 +53,130 @@ function round1(val: number): number {
   return Math.round(val * 10) / 10;
 }
 
+type BurnAgent = "agy" | "claude" | "codex";
+
+/** One in-window token record. `key` identifies repeats of the same usage; null is always counted. */
+interface BurnEntry {
+  readonly ts: number;
+  readonly tot: number;
+  readonly key: string | number | null;
+}
+
+const TOKEN_LINE_MARKER: Record<BurnAgent, string> = {
+  agy: "PLANNER_RESPONSE",
+  claude: '"usage"',
+  codex: "token_count",
+};
+
+function asRecord(raw: unknown): Record<string, unknown> | null {
+  return raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+}
+
+function parseJsonLine(line: string): Record<string, unknown> | null {
+  try {
+    return asRecord(JSON.parse(line));
+  } catch {
+    return null;
+  }
+}
+
+function lineTimestampMs(rec: Record<string, unknown>, agent: BurnAgent): number | null {
+  return parseTimestampMs(agent === "agy" ? rec.created_at : rec.timestamp);
+}
+
+function parseBurnEntry(line: string, agent: BurnAgent, cutoffMs: number, futureCapMs: number): BurnEntry | null {
+  if (!line.includes(TOKEN_LINE_MARKER[agent])) return null;
+  const rec = parseJsonLine(line);
+  if (!rec) return null;
+  const ts = lineTimestampMs(rec, agent);
+  if (ts === null || ts < cutoffMs || ts > futureCapMs) return null;
+
+  if (agent === "agy") {
+    if (rec.type !== "PLANNER_RESPONSE") return null;
+    const key = typeof rec.step_index === "number" && Number.isInteger(rec.step_index) ? rec.step_index : null;
+    return { ts, tot: posInt(rec.input_tokens) + posInt(rec.output_tokens), key };
+  }
+
+  if (agent === "claude") {
+    if (rec.type !== "assistant") return null;
+    const msg = asRecord(rec.message);
+    const usage = asRecord(msg?.usage);
+    if (!usage) return null;
+    const tot =
+      posInt(usage.input_tokens) + posInt(usage.output_tokens) + posInt(usage.cache_creation_input_tokens);
+    const id = [msg?.id, rec.requestId, rec.uuid].find((v): v is string => typeof v === "string" && v !== "");
+    return { ts, tot, key: id ?? null };
+  }
+
+  if (rec.type !== "event_msg") return null;
+  const payload = asRecord(rec.payload);
+  if (payload?.type !== "token_count") return null;
+  const info = asRecord(payload.info);
+  const last = asRecord(info?.last_token_usage);
+  if (!last) return null;
+  const runningTotal = posInt(asRecord(info?.total_token_usage)?.total_tokens);
+  const tot = Math.max(0, posInt(last.input_tokens) - posInt(last.cached_input_tokens)) + posInt(last.output_tokens);
+  return { ts, tot, key: runningTotal > 0 ? runningTotal : null };
+}
+
+/** Drop repeated records. `entries` must be in file order. */
+function dedupeBurnEntries(entries: Iterable<BurnEntry>, agent: BurnAgent): BurnEntry[] {
+  const out: BurnEntry[] = [];
+  if (agent === "codex") {
+    // An unchanged running total means the same usage was logged again
+    let lastTotalSeen: BurnEntry["key"] = null;
+    for (const entry of entries) {
+      if (entry.key !== null && entry.key === lastTotalSeen) continue;
+      if (entry.key !== null) lastTotalSeen = entry.key;
+      out.push(entry);
+    }
+    return out;
+  }
+  // Claude streams growing usage under one message id: keep the largest. Agy repeats a step: keep the first.
+  const byKey = new Map<string | number, BurnEntry>();
+  for (const entry of entries) {
+    if (entry.key === null) {
+      out.push(entry);
+      continue;
+    }
+    const prev = byKey.get(entry.key);
+    if (!prev) {
+      byKey.set(entry.key, entry);
+    } else if (agent === "claude" && entry.tot > prev.tot) {
+      byKey.set(entry.key, { ...entry, ts: Math.max(prev.ts, entry.ts) });
+    }
+  }
+  return out.concat(...byKey.values());
+}
+
 /**
- * Scan the bounded tail (<= 2 MB) of a single agent JSONL transcript using O_NOFOLLOW
- * and sum rolling 5-hour and 30-minute token usage. Skips reading completely when file
- * mtime is older than the 5-hour window.
+ * True when the batch has timestamps and all of them are older than the window. One old line is not
+ * enough: Claude transcripts replay old lines after newer ones. Returns at the first in-window line,
+ * so only batches at or past the window's edge are parsed in full.
+ */
+function isBatchBeforeWindow(lines: ReadonlyArray<string>, agent: BurnAgent, cutoffMs: number): boolean {
+  let sawTimestamp = false;
+  for (const line of lines) {
+    const rec = parseJsonLine(line);
+    const ts = rec ? lineTimestampMs(rec, agent) : null;
+    if (ts === null) continue;
+    if (ts >= cutoffMs) return false;
+    sawTimestamp = true;
+  }
+  return sawTimestamp;
+}
+
+/**
+ * Sum the rolling 5-hour and 30-minute token usage of one agent JSONL transcript (opened with
+ * O_NOFOLLOW). Reads backward in chunks until a whole chunk is older than the 5-hour window, the
+ * file starts, or the byte ceiling is reached; the last case sets `partial`. Skips reading
+ * completely when file mtime is older than the window.
  */
 export async function scanTranscriptBurnAsync(
   filePath: string,
   agent: AgentKind,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  limits: BackwardReadLimits = SCAN_LIMITS
 ): Promise<TranscriptBurnScanResult | null> {
   if (agent !== "agy" && agent !== "claude" && agent !== "codex") return null;
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
@@ -76,134 +194,31 @@ export async function scanTranscriptBurnAsync(
     const cutoff30m = nowMs - PACE_MS;
     const futureCap = nowMs + 60_000;
     if (st.mtimeMs < cutoff5h) {
-      return { tokens5h: 0, tokens30m: 0, sawTokenFields: true };
+      return { tokens5h: 0, tokens30m: 0, sawTokenFields: true, partial: false };
     }
 
-    const toRead = Math.min(st.size, MAX_TAIL_READ_BYTES);
-    if (toRead <= 0) {
-      return { tokens5h: 0, tokens30m: 0, sawTokenFields: false };
-    }
-    const start = Math.max(0, st.size - toRead);
-    const buf = Buffer.allocUnsafe(toRead);
-    const { bytesRead } = await handle.read(buf, 0, toRead, start);
-    if (bytesRead <= 0) {
-      return { tokens5h: 0, tokens30m: 0, sawTokenFields: false };
-    }
-    const raw = buf.subarray(0, bytesRead).toString("utf8");
-    const lines = raw.split("\n");
-    const scanLines = start > 0 ? lines.slice(1) : lines;
+    // Batches arrive newest first; only the small parsed entries are kept, never the raw text
+    const batches: BurnEntry[][] = [];
+    const { hitCeiling } = await readJsonlBackward(handle, st.size, limits, (lines) => {
+      const batch: BurnEntry[] = [];
+      for (const line of lines) {
+        const entry = parseBurnEntry(line, agent, cutoff5h, futureCap);
+        if (entry) batch.push(entry);
+      }
+      batches.push(batch);
+      return batch.length === 0 && isBatchBeforeWindow(lines, agent, cutoff5h) ? "stop" : "continue";
+    });
 
     let tokens5h = 0;
     let tokens30m = 0;
     let sawTokenFields = false;
-
-    if (agent === "agy") {
-      const seenSteps = new Set<number>();
-      for (const line of scanLines) {
-        if (!line.includes("PLANNER_RESPONSE")) continue;
-        let rec: Record<string, unknown>;
-        try {
-          rec = JSON.parse(line) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        if (rec.type !== "PLANNER_RESPONSE") continue;
-        const ts = parseTimestampMs(rec.created_at);
-        if (ts === null || ts < cutoff5h || ts > futureCap) continue;
-        if (typeof rec.step_index === "number" && Number.isInteger(rec.step_index)) {
-          if (seenSteps.has(rec.step_index)) continue;
-          seenSteps.add(rec.step_index);
-        }
-        const tot = posInt(rec.input_tokens) + posInt(rec.output_tokens);
-        if (tot <= 0) continue;
-        sawTokenFields = true;
-        tokens5h += tot;
-        if (ts >= cutoff30m) tokens30m += tot;
-      }
-      return { tokens5h, tokens30m, sawTokenFields };
-    }
-
-    if (agent === "claude") {
-      // Deduplicate streaming assistant records by message.id (or requestId/uuid) keeping max usage per message
-      const byMsg = new Map<string, { tot: number; ts: number }>();
-      for (let i = 0; i < scanLines.length; i++) {
-        const line = scanLines[i]!;
-        if (!line.includes('"usage"')) continue;
-        let rec: Record<string, unknown>;
-        try {
-          rec = JSON.parse(line) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        if (rec.type !== "assistant") continue;
-        const ts = parseTimestampMs(rec.timestamp);
-        if (ts === null || ts < cutoff5h || ts > futureCap) continue;
-        const msg = rec.message && typeof rec.message === "object" ? (rec.message as Record<string, unknown>) : null;
-        const usage = msg?.usage && typeof msg.usage === "object" ? (msg.usage as Record<string, unknown>) : null;
-        if (!usage) continue;
-        const tot =
-          posInt(usage.input_tokens) +
-          posInt(usage.output_tokens) +
-          posInt(usage.cache_creation_input_tokens);
-        if (tot <= 0) continue;
-        sawTokenFields = true;
-        const key =
-          typeof msg?.id === "string" && msg.id
-            ? msg.id
-            : typeof rec.requestId === "string" && rec.requestId
-            ? rec.requestId
-            : typeof rec.uuid === "string" && rec.uuid
-            ? rec.uuid
-            : `line:${i}`;
-        const prev = byMsg.get(key);
-        if (!prev || tot > prev.tot) {
-          byMsg.set(key, { tot, ts: Math.max(prev?.ts ?? ts, ts) });
-        }
-      }
-      for (const entry of byMsg.values()) {
-        tokens5h += entry.tot;
-        if (entry.ts >= cutoff30m) tokens30m += entry.tot;
-      }
-      return { tokens5h, tokens30m, sawTokenFields };
-    }
-
-    // codex
-    let lastTotalSeen = -1;
-    for (const line of scanLines) {
-      if (!line.includes("token_count")) continue;
-      let rec: Record<string, unknown>;
-      try {
-        rec = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-      if (rec.type !== "event_msg") continue;
-      const payload = rec.payload && typeof rec.payload === "object" ? (rec.payload as Record<string, unknown>) : null;
-      if (!payload || payload.type !== "token_count") continue;
-      const ts = parseTimestampMs(rec.timestamp);
-      if (ts === null || ts < cutoff5h || ts > futureCap) continue;
-      const info = payload.info && typeof payload.info === "object" ? (payload.info as Record<string, unknown>) : null;
-      const last = info?.last_token_usage && typeof info.last_token_usage === "object"
-        ? (info.last_token_usage as Record<string, unknown>)
-        : null;
-      if (!last) continue;
-      const totalUsage = info?.total_token_usage && typeof info.total_token_usage === "object"
-        ? (info.total_token_usage as Record<string, unknown>)
-        : null;
-      const runningTotal = posInt(totalUsage?.total_tokens);
-      if (runningTotal > 0 && runningTotal === lastTotalSeen) continue;
-      if (runningTotal > 0) lastTotalSeen = runningTotal;
-
-      const inp = posInt(last.input_tokens);
-      const cached = posInt(last.cached_input_tokens);
-      const out = posInt(last.output_tokens);
-      const tot = Math.max(0, inp - cached) + out;
+    for (const { ts, tot } of dedupeBurnEntries(batches.reverse().flat(), agent)) {
       if (tot <= 0) continue;
       sawTokenFields = true;
       tokens5h += tot;
       if (ts >= cutoff30m) tokens30m += tot;
     }
-    return { tokens5h, tokens30m, sawTokenFields };
+    return { tokens5h, tokens30m, sawTokenFields, partial: hitCeiling };
   } catch {
     return null;
   } finally {
@@ -568,6 +583,7 @@ export function createQuotaBurnService(opts: {
           partial = true;
           continue;
         }
+        if (scanned.partial) partial = true;
         if (!scanned.sawTokenFields && (pane.status === "working" || space.feed.length > 0)) {
           partial = true;
         }
