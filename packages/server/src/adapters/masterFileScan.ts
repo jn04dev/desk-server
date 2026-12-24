@@ -40,8 +40,8 @@ const KIND_BY_EXT: Readonly<Record<string, MasterFileKind>> = {
 };
 
 /**
- * privacy.ts seals exact names (`Health`, `Compensation`). A cross-project index also refuses the same
- * subjects when a name adds a number, a year or an extension (`05 Health`, `Tax 2026`, `health.md`), or holds
+ * privacy.ts seals whole names (`Health`, `05 Health`). A cross-project index also refuses the same
+ * subjects when a name adds a year or an extension (`Tax 2026`, `health.md`), or holds
  * them inside a longer personal name (`Jake Compensation.xlsx`). Payroll inside a longer name is refused for
  * documents that hold figures only, because Flora's payroll software notes are ordinary project files.
  */

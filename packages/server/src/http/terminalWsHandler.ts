@@ -77,6 +77,7 @@ export async function handleTerminalWsUpgrade(args: {
   readonly maxTerminalConsecutiveDrops: number;
   readonly isStopping: () => boolean;
   readonly findPaneOwner: (paneId: string) => Space | undefined;
+  readonly deskWorkspaceLabel?: string;
   readonly triggerRefresh: () => void;
   readonly makeLiveCheck: (
     hdrs: Record<string, string | string[] | undefined>,
@@ -102,6 +103,7 @@ export async function handleTerminalWsUpgrade(args: {
     maxTerminalConsecutiveDrops,
     isStopping,
     findPaneOwner,
+    deskWorkspaceLabel,
     triggerRefresh,
     makeLiveCheck,
     rejectUpgrade,
@@ -509,7 +511,8 @@ export async function handleTerminalWsUpgrade(args: {
             findPaneOwner(paneId),
             paneId,
             decoded.right.text,
-            decoded.right.keys
+            decoded.right.keys,
+            deskWorkspaceLabel
           );
           if (policyError) {
             ws.send(JSON.stringify({ type: "input_result", ok: false, paneId, error: policyError }));
