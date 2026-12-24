@@ -34,11 +34,11 @@ export {
 
 export const MASTER_FILE_DEFAULT_LIMIT = 500;
 const DEFAULT_CACHE_TTL_MS = 60_000;
-const DEFAULT_LIMITS: MasterFileScanLimits = {
+export const MASTER_FILE_DEFAULT_LIMITS: MasterFileScanLimits = {
   lookbackDays: 180,
   maxDepth: 5,
-  maxEntries: 4000,
-  rootBudgetMs: 5000,
+  maxEntries: 50_000,
+  rootBudgetMs: 10_000,
 };
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -126,7 +126,7 @@ export function createMasterFileIndexService(opts: {
 }): MasterFileIndexApi {
   const clock = opts.clock ?? Date.now;
   const cacheTtlMs = opts.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
-  const limits: MasterFileScanLimits = { ...DEFAULT_LIMITS, ...opts.limits };
+  const limits: MasterFileScanLimits = { ...MASTER_FILE_DEFAULT_LIMITS, ...opts.limits };
   const policy = createMasterFilePolicy(opts.privatePathPatterns);
   const pinStore = createMasterFilePinStore(opts.stateDir);
 
