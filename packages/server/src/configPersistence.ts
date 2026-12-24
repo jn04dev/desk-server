@@ -146,18 +146,8 @@ export function resolveSecurityAndPrivacyConfig(opts: {
   return { ok: true, security, privacy };
 }
 
-export const LOCK_MODE_STRICTNESS_RANK: Readonly<Record<LocalLockMode, number>> = {
-  off: 0,
-  timeout_15m: 1,
-  background: 2,
-};
-
 export function isValidLocalLockMode(value: unknown): value is LocalLockMode {
   return value === "off" || value === "timeout_15m" || value === "background";
-}
-
-export function isLockModeWeakening(current: LocalLockMode, next: LocalLockMode): boolean {
-  return LOCK_MODE_STRICTNESS_RANK[next] < LOCK_MODE_STRICTNESS_RANK[current];
 }
 
 export interface LocalLockModeChangeEvent {

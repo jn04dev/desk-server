@@ -9,7 +9,6 @@ const STREAM_CHUNK_BYTES = 64 * 1024;
 export const MAX_SCAN_LINE_BYTES = 1024 * 1024;
 const MAX_FILE_SCAN_CACHE = 256;
 const MAX_DAY_SCAN_CACHE = 16;
-const SHARED_SCAN_TTL_MS = 30_000;
 
 export interface LiveAgyDayTokenScanResult {
   readonly total: number;

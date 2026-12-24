@@ -23,7 +23,7 @@ import {
   readTokenSummary30d,
   redactSnapshotForRemote,
   sanitizeLicenseAccountLabel,
-  scanLiveAgyDayTokensAsync,
+  scanLiveAgyDayTokensStreamingAsync,
   type DeskConfig,
   type LicensePoolFetch,
 } from "@desk-v2/server";
@@ -442,7 +442,7 @@ describe("30-day token ledger adapter", () => {
       const mtimeDate = new Date(nowMs);
       fs.utimesSync(transcriptPath, mtimeDate, mtimeDate);
 
-      const live = await scanLiveAgyDayTokensAsync(brainDir, "2026-11-30");
+      const live = await scanLiveAgyDayTokensStreamingAsync(brainDir, "2026-11-30");
       expect(live?.total).toBe(1500);
       expect(live?.turns).toBe(2);
 

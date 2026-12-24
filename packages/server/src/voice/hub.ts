@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { Context, Effect, Layer } from "effect";
+import { Effect } from "effect";
 import type WebSocket from "ws";
 import {
   TICKET_PREFIX,
@@ -83,8 +83,6 @@ export interface VoiceServiceApi {
   readonly stop: () => void;
   readonly stopAsync: () => Promise<void>;
 }
-
-export class VoiceService extends Context.Tag("@desk-v2/VoiceService")<VoiceService, VoiceServiceApi>() {}
 
 export function makeVoiceService(opts: {
   cfg: VoiceConfig;
@@ -697,6 +695,3 @@ export function makeVoiceService(opts: {
     stopAsync,
   };
 }
-
-export const VoiceServiceLive = (opts: Parameters<typeof makeVoiceService>[0]) =>
-  Layer.succeed(VoiceService, makeVoiceService(opts));

@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { Context, Effect, Layer } from "effect";
+import { Effect } from "effect";
 import type { DecideResponse, DecisionCard, Space } from "@desk-v2/schema";
 import { isLocalRecord, refuseControlChars, sanitizeForDisplay, spaceKey } from "../privacy.js";
 import type { EventStoreApi } from "../store/sqlite.js";
@@ -74,11 +74,6 @@ export interface AskJakeAdapterApi {
     requestId: string
   ) => Effect.Effect<DecideResponse>;
 }
-
-export class AskJakeAdapter extends Context.Tag("@desk-v2/AskJakeAdapter")<
-  AskJakeAdapter,
-  AskJakeAdapterApi
->() {}
 
 export function parseQueueJson(raw: unknown): ReadonlyArray<DecisionCard> {
   if (!raw || typeof raw !== "object") return [];
@@ -311,12 +306,3 @@ export function makeAskJakeAdapter(opts: {
     },
   };
 }
-
-export const AskJakeAdapterLive = (opts: {
-  deskV1StateDir: string;
-  store: EventStoreApi;
-  askJakeBin?: string;
-  herdr?: Pick<HerdrAdapterApi, "sendPrompt">;
-  getSpaces?: () => ReadonlyArray<Space>;
-  fixtureDecisions?: ReadonlyArray<DecisionCard>;
-}) => Layer.succeed(AskJakeAdapter, makeAskJakeAdapter(opts));

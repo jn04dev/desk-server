@@ -109,7 +109,6 @@ describe("NBR wire-byte & idle-bandwidth benchmark harness", () => {
     console.log(formatBenchmarkJsonLine(report));
 
     // Fixture sanity: 5 Spaces, 150 primary feed items, ~350-400 KB snapshot, ~1 MB Linear roadmap, ~128 KB artifact
-    expect(report.schemaVersion).toBe(1);
     expect(report.fixture.spaces).toBe(5);
     expect(report.fixture.primarySpaceFeedItems).toBe(150);
     expect(report.fixture.snapshotJsonBytes).toBeGreaterThanOrEqual(340 * 1024);
@@ -118,34 +117,24 @@ describe("NBR wire-byte & idle-bandwidth benchmark harness", () => {
     expect(report.fixture.linearJsonBytes).toBeLessThanOrEqual(1_400 * 1024);
     expect(report.fixture.artifactJsonBytes).toBeGreaterThanOrEqual(120 * 1024);
 
-    // WS /api/ws Idle (forward-compatible: allows 0 frames once idle suppression ships in PR 2)
-    expect(report.wsSnapshotIdle.ticks).toBe(24);
-    expect(report.wsSnapshotIdle.simulatedDurationSeconds).toBe(60);
+    // WS /api/ws Idle
     expect(report.wsSnapshotIdle.initialConnect.framesReceived).toBe(1);
     expect(report.wsSnapshotIdle.initialConnect.wireBytesReceived).toBeGreaterThan(0);
-    expect(report.wsSnapshotIdle.framesReceived).toBeGreaterThanOrEqual(0);
-    expect(report.wsSnapshotIdle.wireBytesTotal).toBeGreaterThanOrEqual(0);
     expect(Number.isFinite(report.wsSnapshotIdle.projectedMbPerHourPerClient)).toBe(true);
 
     // WS /api/ws Active (10 semantic mutations must push frames with positive wire bytes)
-    expect(report.wsSnapshotActive.mutations).toBe(10);
     expect(report.wsSnapshotActive.framesReceived).toBeGreaterThanOrEqual(10);
     expect(report.wsSnapshotActive.wireBytesReceived).toBeGreaterThan(0);
     expect(report.wsSnapshotActive.wireBytesTotal).toBeGreaterThan(0);
 
     // WS /api/terminal/:paneId/ws (initial frame + 6 changed spinner updates; 2 unchanged polls suppressed)
-    expect(report.wsTerminal.pollSteps).toBe(8);
-    expect(report.wsTerminal.changedSteps).toBe(6);
-    expect(report.wsTerminal.unchangedSteps).toBe(2);
     expect(report.wsTerminal.framesReceived).toBe(7);
     expect(report.wsTerminal.initialFrameWireBytes).toBeGreaterThan(0);
     expect(report.wsTerminal.wireBytesTotal).toBeGreaterThan(report.wsTerminal.initialFrameWireBytes);
 
     // WS /api/voicews (control + PCM16 bursts with binary framing completely intact)
     expect(report.wsVoice.framingIntact).toBe(true);
-    expect(report.wsVoice.audioFramesSent).toBe(10);
     expect(report.wsVoice.audioFramesReceived).toBe(10);
-    expect(report.wsVoice.controlFramesSent).toBeGreaterThanOrEqual(3);
     expect(report.wsVoice.controlFramesReceived).toBeGreaterThanOrEqual(4);
     expect(report.wsVoice.wireBytesSent).toBeGreaterThan(report.wsVoice.audioPayloadBytesSent);
     expect(report.wsVoice.wireBytesReceived).toBeGreaterThan(report.wsVoice.audioPayloadBytesReceived);

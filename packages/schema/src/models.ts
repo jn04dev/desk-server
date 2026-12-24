@@ -233,14 +233,6 @@ export const VoicePendingConfirm = Schema.Struct({
 });
 export type VoicePendingConfirm = typeof VoicePendingConfirm.Type;
 
-export const VoiceLine = Schema.Struct({
-  id: Schema.String,
-  role: Schema.Literal("user", "assistant", "desk"),
-  text: Schema.String,
-  at: Schema.Number,
-});
-export type VoiceLine = typeof VoiceLine.Type;
-
 export const VoiceStatus = Schema.Literal(
   "off",
   "connecting",
@@ -256,25 +248,6 @@ export type VoiceStatus = typeof VoiceStatus.Type;
 
 export const VoiceMode = Schema.Literal("live", "dictate");
 export type VoiceMode = typeof VoiceMode.Type;
-
-export const VoiceSessionState = Schema.Struct({
-  open: Schema.Boolean,
-  mode: VoiceMode,
-  status: VoiceStatus,
-  muted: Schema.Boolean,
-  speakReplies: Schema.Boolean,
-  autoSendDictate: Schema.Boolean,
-  level: Schema.Number,
-  targetSpaceKey: Schema.NullOr(Schema.String),
-  targetLabel: Schema.String,
-  targetPaneId: Schema.NullOr(Schema.String),
-  engine: VoiceEngineStatus,
-  pendingConfirm: Schema.NullOr(VoicePendingConfirm),
-  lines: Schema.Array(VoiceLine),
-  error: Schema.NullOr(Schema.String),
-  detail: Schema.String,
-});
-export type VoiceSessionState = typeof VoiceSessionState.Type;
 
 // ---------- Fleet, Weekly Token Usage, and Licences Telemetry ----------
 

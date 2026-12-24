@@ -6,7 +6,6 @@ import {
   ChecklistItem,
   ChecklistSource,
   DecisionCard,
-  DeskSnapshot,
   FeedItem,
   FleetTelemetry,
   LocalLockMode,
@@ -15,7 +14,6 @@ import {
   PermissionPrompt,
   PromptQueueMode,
   QueuedPromptItem,
-  ReviewQueueItem,
   ReviewQueueItemStatus,
   ReviewQueuePriority,
   ReviewQueueSummary,
@@ -329,26 +327,6 @@ export const ReviewQueuePatchRequest = Schema.Struct({
 });
 export type ReviewQueuePatchRequest = typeof ReviewQueuePatchRequest.Type;
 
-export const ReviewQueueMutationResponse = Schema.Struct({
-  ok: Schema.Boolean,
-  item: Schema.optional(ReviewQueueItem),
-  queue: Schema.optional(ReviewQueueSummary),
-  locked: Schema.optional(Schema.Boolean),
-  error: Schema.optional(Schema.String),
-});
-export type ReviewQueueMutationResponse = typeof ReviewQueueMutationResponse.Type;
-
-export const PairedDeviceSummary = Schema.Struct({
-  id: Schema.String,
-  label: Schema.String,
-  pairedAt: Schema.Number,
-  lastUsedAt: Schema.Number,
-  expiresAt: Schema.Number,
-  hasDeviceKey: Schema.optional(Schema.Boolean),
-  hasBiometricKey: Schema.optional(Schema.Boolean),
-});
-export type PairedDeviceSummary = typeof PairedDeviceSummary.Type;
-
 export const AuditLogEntry = Schema.Struct({
   id: Schema.Number,
   kind: Schema.String,
@@ -360,12 +338,6 @@ export const AuditLogEntry = Schema.Struct({
   redacted: Schema.optional(Schema.Boolean),
 });
 export type AuditLogEntry = typeof AuditLogEntry.Type;
-
-export const AuditLogResponse = Schema.Struct({
-  ok: Schema.Boolean,
-  events: Schema.Array(AuditLogEntry),
-});
-export type AuditLogResponse = typeof AuditLogResponse.Type;
 
 export const CreatePairingRequest = Schema.Struct({
   label: Schema.optional(Schema.String),
@@ -387,14 +359,6 @@ export const AuthChallengeRequest = Schema.Struct({
 });
 export type AuthChallengeRequest = typeof AuthChallengeRequest.Type;
 
-export const AuthChallengeResponse = Schema.Struct({
-  ok: Schema.Boolean,
-  challengeId: Schema.String,
-  nonce: Schema.String,
-  expiresAt: Schema.Number,
-});
-export type AuthChallengeResponse = typeof AuthChallengeResponse.Type;
-
 export const AuthSessionRequest = Schema.Struct({
   deviceId: Schema.String,
   challengeId: Schema.String,
@@ -402,27 +366,10 @@ export const AuthSessionRequest = Schema.Struct({
 });
 export type AuthSessionRequest = typeof AuthSessionRequest.Type;
 
-export const AuthSessionResponse = Schema.Struct({
-  ok: Schema.Boolean,
-  sessionToken: Schema.optional(Schema.String),
-  token: Schema.optional(Schema.String),
-  expiresAt: Schema.optional(Schema.Number),
-  error: Schema.optional(Schema.String),
-});
-export type AuthSessionResponse = typeof AuthSessionResponse.Type;
-
 export const LocalUnlockRequest = Schema.Struct({
   localUnlockSecret: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type LocalUnlockRequest = typeof LocalUnlockRequest.Type;
-
-export const SecuritySettingsResponse = Schema.Struct({
-  ok: Schema.Boolean,
-  localLockMode: LocalLockMode,
-  requireBiometricStepUp: Schema.Boolean,
-  revision: Schema.optional(Schema.Number),
-});
-export type SecuritySettingsResponse = typeof SecuritySettingsResponse.Type;
 
 export const UpdateSecuritySettingsRequest = Schema.Struct({
   localLockMode: LocalLockMode,
@@ -451,42 +398,6 @@ export const SpaceReorderRequest = Schema.Struct({
   workspaceIds: Schema.Array(Schema.String),
 });
 export type SpaceReorderRequest = typeof SpaceReorderRequest.Type;
-
-export const VoicePostRequest = Schema.Union(
-  Schema.Struct({
-    action: Schema.Literal("session"),
-    mode: Schema.optional(VoiceMode),
-    spaceKey: Schema.optional(Schema.NullOr(Schema.String)),
-    paneId: Schema.optional(Schema.NullOr(Schema.String)),
-    speakReplies: Schema.optional(Schema.Boolean),
-    takeover: Schema.optional(Schema.Boolean),
-  }),
-  Schema.Struct({
-    action: Schema.Literal("dictate_send"),
-    text: Schema.String,
-    spaceKey: Schema.optional(Schema.NullOr(Schema.String)),
-    paneId: Schema.optional(Schema.NullOr(Schema.String)),
-    requestId: Schema.String,
-  }),
-  Schema.Struct({
-    action: Schema.Literal("confirm"),
-    confirmId: Schema.String,
-    approved: Schema.Boolean,
-  }),
-  Schema.Struct({
-    action: Schema.Literal("propose_decision"),
-    decisionId: Schema.String,
-    answer: Schema.optional(Schema.String),
-    yes: Schema.optional(Schema.Boolean),
-  }),
-  Schema.Struct({
-    action: Schema.Literal("stop"),
-  }),
-  Schema.Struct({
-    action: Schema.Literal("restore_audio"),
-  })
-);
-export type VoicePostRequest = typeof VoicePostRequest.Type;
 
 export const VoiceDtxReason = Schema.Literal("echo_guard", "silence");
 export type VoiceDtxReason = typeof VoiceDtxReason.Type;
@@ -641,18 +552,6 @@ export const VoiceServerEvent = Schema.Union(
 );
 export type VoiceServerEvent = typeof VoiceServerEvent.Type;
 
-export const SpaceFeedResponse = Schema.Struct({
-  ok: Schema.Boolean,
-  spaceKey: Schema.String,
-  feed: Schema.Array(FeedItem),
-  totalCount: Schema.Number,
-  hasMore: Schema.Boolean,
-  updatedAt: Schema.optional(Schema.Number),
-  locked: Schema.optional(Schema.Boolean),
-  error: Schema.optional(Schema.String),
-});
-export type SpaceFeedResponse = typeof SpaceFeedResponse.Type;
-
 export const FeedPatchTail = Schema.Struct({
   dropCount: Schema.Number.pipe(Schema.int(), Schema.nonNegative()),
   items: Schema.Array(FeedItem),
@@ -729,34 +628,11 @@ export const SnapshotDeltaFields = {
   security: Schema.optional(SnapshotSecurityState),
 };
 
-export const SnapshotDelta = Schema.Struct(SnapshotDeltaFields);
-export type SnapshotDelta = typeof SnapshotDelta.Type;
-
 export const WsSnapshotDeltaMessage = Schema.Struct({
   type: Schema.Literal("snapshot_delta"),
   ...SnapshotDeltaFields,
 });
 export type WsSnapshotDeltaMessage = typeof WsSnapshotDeltaMessage.Type;
-
-export const DeskWsClientMessage = Schema.Union(
-  Schema.Struct({ type: Schema.Literal("ping") }),
-  Schema.Struct({ type: Schema.Literal("refresh") }),
-  Schema.Struct({ type: Schema.Literal("resync") }),
-  Schema.Struct({ type: Schema.Literal("select_space"), spaceKey: Schema.String })
-);
-export type DeskWsClientMessage = typeof DeskWsClientMessage.Type;
-
-export const DeskPushMessage = Schema.Union(
-  Schema.Struct({
-    type: Schema.Literal("snapshot"),
-    seq: Schema.optional(Schema.Number),
-    snapshot: DeskSnapshot,
-  }),
-  WsSnapshotDeltaMessage,
-  Schema.Struct({ type: Schema.Literal("pong"), at: Schema.Number }),
-  Schema.Struct({ type: Schema.Literal("error"), message: Schema.String })
-);
-export type DeskPushMessage = typeof DeskPushMessage.Type;
 
 export const MAC_RELEASE_BUNDLE_ID = "dev.jn04.desk.mac" as const;
 export const MAC_RELEASE_BUNDLE_ID_RE = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+){2,}$/;

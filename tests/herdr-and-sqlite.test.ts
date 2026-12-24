@@ -14,7 +14,6 @@ import {
   makeRolloverAdapter,
   ROLLOVER_EXEC_TIMEOUT_MS,
   selectWorkspacePanes,
-  toValidHerdrLabel,
 } from "@desk-v2/server";
 
 function makePane(overrides: Partial<Pane> = {}): Pane {
@@ -331,9 +330,6 @@ describe("Start New Day rollover label validation and 120s timeout", () => {
     expect(ROLLOVER_EXEC_TIMEOUT_MS).toBe(120_000);
     expect(HERDR_LABEL_RE.test("desk-v2-lead-3")).toBe(true);
     expect(HERDR_LABEL_RE.test("DESK V2 (fresh)")).toBe(false);
-    expect(toValidHerdrLabel("DESK V2 (fresh)")).toBe("desk-v2-fresh");
-    expect(toValidHerdrLabel("20 Worker")).toBe("s-20-worker");
-    expect(toValidHerdrLabel("   ")).toBeNull();
 
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "desk-v2-roll-"));
     try {

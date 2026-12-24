@@ -8,7 +8,7 @@ import {
 } from "@desk-v2/schema";
 import { refuseControlChars } from "../privacy.js";
 import type { LinearGraphqlFetch } from "./linearRoadmap.js";
-import { sanitizeExternalUrl, scrubLinearError } from "./linearRoadmapParser.js";
+import { scrubLinearError } from "./linearRoadmapParser.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -94,40 +94,6 @@ query DeskLinearInspectIssueForWrite($id: String!) {
 }
 `;
 
-const LOOKUP_JND_TEAM_QUERY = `
-query DeskLinearLookupJndTeam($key: String!) {
-  teams(filter: { key: { eq: $key } }, first: 5) {
-    nodes {
-      id
-      key
-      name
-      states(first: 50) {
-        nodes {
-          id
-          name
-          type
-        }
-      }
-      labels(first: 100) {
-        nodes {
-          id
-          name
-        }
-      }
-    }
-  }
-  issueLabels(first: 100) {
-    nodes {
-      id
-      name
-      team {
-        key
-      }
-    }
-  }
-}
-`;
-
 const CREATE_TEAM_LABEL_MUTATION = `
 mutation DeskLinearCreateJndLabel($input: IssueLabelCreateInput!) {
   issueLabelCreate(input: $input) {
@@ -164,23 +130,6 @@ mutation DeskLinearUpdatePersonalIssue($id: String!, $input: IssueUpdateInput!) 
 }
 `;
 
-const CREATE_ISSUE_MUTATION = `
-mutation DeskLinearCreateJndIssue($input: IssueCreateInput!) {
-  issueCreate(input: $input) {
-    success
-    issue {
-      id
-      identifier
-      title
-      url
-      team {
-        key
-      }
-    }
-  }
-}
-`;
-
 export interface LinearWriteAdapterOptions {
   readonly readApiKey?: () => Promise<string>;
   readonly fetcher?: LinearGraphqlFetch;
@@ -211,29 +160,8 @@ export type LinearStageResult =
       readonly error: string;
     };
 
-export interface CreateJndIssueInput {
-  readonly title: string;
-  readonly description?: string;
-  readonly priority?: "overnight" | "stretch" | "normal";
-}
-
-export type CreateJndIssueResult =
-  | {
-      readonly ok: true;
-      readonly id: string;
-      readonly identifier: string;
-      readonly url: string;
-      readonly teamKey: string;
-    }
-  | {
-      readonly ok: false;
-      readonly status: 400 | 403 | 502 | 503;
-      readonly error: string;
-    };
-
 export interface LinearWriteAdapterApi {
   readonly stageIssue: (issueId: string, action: LinearStagingAction) => Promise<LinearStageResult>;
-  readonly createJndIssue: (input: CreateJndIssueInput) => Promise<CreateJndIssueResult>;
 }
 
 export function isAllowedLinearWriteTeam(teamKey: string | null | undefined): boolean {
@@ -377,7 +305,6 @@ export function makeLinearWriteAdapter(
   const readApiKey = opts.readApiKey ?? (() => readLinearApiKeyFromKeychain(keychainAccount));
   const fetcher: LinearGraphqlFetch = opts.fetcher ?? ((url, init) => fetch(url, init));
   let cachedApiKey: string | null = null;
-  let demoCreatedSeq = 900;
 
   const getApiKey = async (forceReload = false): Promise<string> => {
     if (!forceReload && cachedApiKey) return cachedApiKey;
@@ -675,108 +602,7 @@ export function makeLinearWriteAdapter(
     }
   };
 
-  const createJndIssue = async (input: CreateJndIssueInput): Promise<CreateJndIssueResult> => {
-    const title = typeof input.title === "string" ? input.title.trim() : "";
-    if (!title || title.length > 200 || refuseControlChars(title)) {
-      return { ok: false, status: 400, error: "Issue title must be between 1 and 200 valid characters." };
-    }
-    const description =
-      typeof input.description === "string" ? input.description.trim().slice(0, 4000) : "";
-
-    if (opts.fixtureMode) {
-      demoCreatedSeq += 1;
-      const identifier = `${ALLOWED_LINEAR_WRITE_TEAM_KEY}-${demoCreatedSeq}`;
-      return {
-        ok: true,
-        id: `demo-iss-${demoCreatedSeq}`,
-        identifier,
-        url: `https://linear.app/example/issue/${identifier}`,
-        teamKey: ALLOWED_LINEAR_WRITE_TEAM_KEY,
-      };
-    }
-
-    try {
-      const lookup = await executeGraphql(LOOKUP_JND_TEAM_QUERY, {
-        key: ALLOWED_LINEAR_WRITE_TEAM_KEY,
-      });
-      const teamNodes = (lookup.teams as { nodes?: unknown[] } | undefined)?.nodes ?? [];
-      const jndTeam = teamNodes.find((t) => {
-        if (!t || typeof t !== "object") return false;
-        const o = t as Record<string, unknown>;
-        return typeof o.id === "string" && isAllowedLinearWriteTeam(o.key as string);
-      }) as { id: string; key: string; states?: unknown; labels?: unknown } | undefined;
-
-      if (!jndTeam || !isAllowedLinearWriteTeam(jndTeam.key)) {
-        return {
-          ok: false,
-          status: 403,
-          error: `Private team ${ALLOWED_LINEAR_WRITE_TEAM_KEY} was not found in Linear.`,
-        };
-      }
-
-      const teamLabels = parseLabels(jndTeam.labels);
-      const workspaceLabels = parseLabels(lookup.issueLabels);
-      const labelIds: string[] = [];
-
-      if (input.priority === "overnight" || input.priority === "stretch") {
-        const action: Exclude<LinearStagingAction, "backlog"> =
-          input.priority === "overnight" ? "overnight_goal" : "stretch_goal";
-        const lbl = await ensureStagingLabel(action, jndTeam.id, teamLabels, workspaceLabels);
-        labelIds.push(lbl.id);
-      }
-
-      const linearPriority =
-        input.priority === "overnight" ? 2 : input.priority === "stretch" ? 3 : 0;
-
-      const createPayload: Record<string, unknown> = {
-        teamId: jndTeam.id,
-        title,
-        priority: linearPriority,
-      };
-      if (description) createPayload.description = description;
-      if (labelIds.length > 0) createPayload.labelIds = labelIds;
-
-      const created = await executeGraphql(CREATE_ISSUE_MUTATION, { input: createPayload });
-      const res = created.issueCreate as
-        | {
-            success?: boolean;
-            issue?: {
-              id?: string;
-              identifier?: string;
-              url?: string;
-              team?: { key?: string } | null;
-            } | null;
-          }
-        | undefined;
-
-      if (!res?.success || !res.issue?.id || !res.issue?.identifier) {
-        return { ok: false, status: 502, error: "Linear could not create the JND issue." };
-      }
-
-      const createdTeamKey = res.issue.team?.key ?? ALLOWED_LINEAR_WRITE_TEAM_KEY;
-      if (!isAllowedLinearWriteTeam(createdTeamKey)) {
-        return {
-          ok: false,
-          status: 403,
-          error: buildNonJndRefusalMessage(createdTeamKey),
-        };
-      }
-
-      return {
-        ok: true,
-        id: res.issue.id,
-        identifier: res.issue.identifier,
-        url: sanitizeExternalUrl(res.issue.url),
-        teamKey: ALLOWED_LINEAR_WRITE_TEAM_KEY,
-      };
-    } catch (err) {
-      const msg = scrubLinearError(err instanceof Error ? err.message : String(err));
-      return { ok: false, status: 502, error: msg };
-    }
-  };
-
   return {
     stageIssue,
-    createJndIssue,
   };
 }
