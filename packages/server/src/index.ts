@@ -240,6 +240,7 @@ export async function startDeskV2(
     store,
     herdr,
     onDrained: triggerLocalRefresh,
+    deskWorkspaceLabel: cfg.deskWorkspaceLabel,
   });
   const fleetRefresh = createFleetRefresh();
   const quotaBurn = useDemo
