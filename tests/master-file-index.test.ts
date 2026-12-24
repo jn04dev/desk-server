@@ -148,15 +148,27 @@ describe("Master File Index scan", () => {
       ["p", ".env.md"],
       ["p", "keynote.key"],
       ["client-x", "brief.md"],
+      ["03 client-x", "brief.md"],
+      ["p", "05 Health", "lab.md"],
+      ["p", "2026-12-20 Tax", "return.md"],
+      ["p", "Tax 2026", "return.md"],
+      ["p", "health.md"],
+      ["p", "payroll-2026.xlsx"],
+      ["p", "flora payroll run.csv"],
     ];
     for (const parts of sealed) w.write(path.join(w.work, ...parts));
+    w.write(path.join(w.mgh, "05 Health", "x.md"));
+    w.write(path.join(w.mgh, "07 Tax", "x.pdf"));
+    w.write(path.join(w.scratch, "health-2026-12-01", "x.md"));
     const outside = w.write(path.join(w.tmp, "outside", "secret.md"));
     fs.symlinkSync(outside, path.join(w.work, "p", "link.md"));
     fs.symlinkSync(path.dirname(outside), path.join(w.work, "p", "linkdir"));
     w.write(path.join(w.work, "p", "health-grounds-walk.md")); // a Vitality Grove place, not a health record
 
-    const res = await w.service({ privatePathPatterns: ["client-x"] }).query();
-    expect(names(res.items)).toEqual(["health-grounds-walk.md"]);
+    w.write(path.join(w.work, "p", "flora_payroll_mx design.md"), 2); // software notes, no figures
+
+    const res = await w.service({ privatePathPatterns: ["(^|/)client-x(/|$)"] }).query();
+    expect(names(res.items)).toEqual(["health-grounds-walk.md", "flora_payroll_mx design.md"]);
     expect(res.projects.map((p) => p.name)).toEqual(["p"]);
 
     const invalidPattern = await w.service({ privatePathPatterns: ["("] }).query();
@@ -263,6 +275,7 @@ describe("Master File Index pins", () => {
     expect(names((await service.query({ bucket: "pinned" })).items)).toEqual(["a.md"]);
     expect(await service.addPin({ targetType: "project", target: "nope" })).toMatchObject({ ok: false, status: 404 });
     expect(await service.addPin({ targetType: "project", target: "Health" })).toMatchObject({ ok: false, status: 403 });
+    expect(await service.addPin({ targetType: "project", target: "MGH/Tax" })).toMatchObject({ ok: false, status: 403 });
   });
 
   it("refuses traversal, outside, sealed, hidden, escaping and unsupported targets", async () => {
@@ -283,6 +296,7 @@ describe("Master File Index pins", () => {
     expect(await status(w.write(path.join(`${w.scratch}-evil`, "a.md")))).toBe(403);
     expect(await status(link)).toBe(403);
     expect(await status(w.write(path.join(w.work, "Health", "lab.md")))).toBe(403);
+    expect(await status(w.write(path.join(w.mgh, "05 Health", "lab.md")))).toBe(403);
     expect(await status(w.write(path.join(w.scratch, ".hidden", "a.md")))).toBe(403);
     expect(await status(w.scratch)).toBe(403);
     expect(await status(path.join(w.scratch, "missing.md"))).toBe(404);

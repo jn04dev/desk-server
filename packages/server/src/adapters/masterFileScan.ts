@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { MasterFileKind, MasterFileSourceRoot } from "@desk-v2/schema";
-import { compilePrivatePathPatterns, debugCatch } from "../privacy.js";
+import { compilePrivatePathPatterns, debugCatch, DEFAULT_PRIVATE_PATH_PATTERN_SOURCES } from "../privacy.js";
 import { isDenylistedPreviewPath } from "./filePreview.js";
 
 /**
@@ -40,11 +40,20 @@ const KIND_BY_EXT: Readonly<Record<string, MasterFileKind>> = {
 };
 
 /**
- * privacy.ts seals whole folder names (`Health`, `Compensation`). A cross-project index also refuses the
- * same subjects inside a longer name, for example `Jake Compensation 2026.xlsx`.
+ * privacy.ts seals exact names (`Health`, `Compensation`). A cross-project index also refuses the same
+ * subjects when a name adds a number, a year or an extension (`05 Health`, `Tax 2026`, `health.md`), or holds
+ * them inside a longer personal name (`Jake Compensation.xlsx`). Payroll inside a longer name is refused for
+ * documents that hold figures only, because Flora's payroll software notes are ordinary project files.
  */
-const SEALED_NAME_RE =
-  /(?:^|[^a-z])(?:compensation|salar(?:y|ies)|payslips?|tax[ _-]+returns?|(?:medical|health)[ _-]+records?|personal[ _-]+(?:health|tax(?:es)?|finances?))(?:[^a-z]|$)/i;
+const SEALED_NAME_PATTERNS: ReadonlyArray<RegExp> = [
+  ...DEFAULT_PRIVATE_PATH_PATTERN_SOURCES.map((source) => new RegExp(source, "i")),
+  /(?:^|\/)(?:health|tax(?:es)?|compensation|payroll|personal[ _-]finances?|secrets|credentials)(?:[ ._-]+(?:19|20)\d{2}[^/]*)?(?:\.[a-z0-9]+)?(?:\/|$)/i,
+  /(?:^|[^a-z])(?:compensation|salar(?:y|ies)|payslips?|tax[ _-]+returns?|(?:medical|health)[ _-]+records?|personal[ _-]+(?:health|tax(?:es)?|finances?))(?:[^a-z]|$)/i,
+  /payroll[^/]*\.(?:xlsx|csv|pdf|docx)$/i,
+];
+
+/** `/02 MGH/05 Health/x.md` becomes `/MGH/Health/x.md`, so an ordering number cannot hide a sealed name. */
+const withoutNumberPrefixes = (candidate: string): string => candidate.replace(/(^|\/)(?:\d+[ ._-]+)+(?=[^/])/g, "$1");
 
 /** How folder names under a root become project names. */
 export type MasterFileRootLayout = "projects" | "mgh" | "scratch" | "dev";
@@ -90,6 +99,8 @@ export interface MasterFileScanLimits {
 export interface MasterFilePolicy {
   /** True for a path that must never be listed, pinned or confirmed to exist. */
   readonly isSealed: (candidate: string) => boolean;
+  /** The part of `isSealed` that needs no file system: for project names. */
+  readonly isSealedName: (name: string) => boolean;
 }
 
 export function defaultMasterFileRoots(opts: {
@@ -112,12 +123,15 @@ export function defaultMasterFileRoots(opts: {
 
 export function createMasterFilePolicy(privatePathPatterns?: ReadonlyArray<string>): MasterFilePolicy {
   const extra = compilePrivatePathPatterns(privatePathPatterns);
+  const patterns = extra.ok ? [...SEALED_NAME_PATTERNS, ...extra.regexes] : [];
+  const isSealedName = (name: string): boolean => {
+    if (!extra.ok) return true; // an invalid pattern seals everything rather than exposing what it meant to hide
+    const plain = withoutNumberPrefixes(name);
+    return patterns.some((rx) => rx.test(name) || rx.test(plain));
+  };
   return {
-    isSealed: (candidate) =>
-      !extra.ok || // an invalid pattern seals everything rather than exposing what it meant to hide
-      SEALED_NAME_RE.test(candidate) ||
-      extra.regexes.some((rx) => rx.test(candidate)) ||
-      isDenylistedPreviewPath(candidate),
+    isSealedName,
+    isSealed: (candidate) => isSealedName(candidate) || isDenylistedPreviewPath(candidate),
   };
 }
 
@@ -229,6 +243,7 @@ export async function inspectMasterFile(
     return sealed;
   }
   const file = await readScannedFile(root, realPath).catch(() => null);
+  if (file && policy.isSealedName(file.project)) return sealed;
   return file ? { ok: true, file } : { ok: false, status: 400, error: "This file type is not indexed." };
 }
 
@@ -340,7 +355,7 @@ export async function scanMasterFiles(
   for (const file of ranked) {
     if (files.length >= limits.maxEntries) break;
     // Every listed file passes the full path policy here, whatever the walk already pruned.
-    if (!policy.isSealed(file.path)) files.push(file);
+    if (!policy.isSealed(file.path) && !policy.isSealedName(file.project)) files.push(file);
     checked++;
     if (checked % POLICY_CHECKS_PER_TURN === 0) await new Promise((resolve) => setImmediate(resolve));
   }

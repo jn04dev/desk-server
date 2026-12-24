@@ -272,7 +272,7 @@ export function createMasterFileIndexService(opts: {
       defaultLabel = inspected.file.name;
     } else {
       const wanted = request.target.trim().toLowerCase();
-      if (policy.isSealed(request.target.trim())) {
+      if (policy.isSealedName(request.target.trim())) {
         return { ok: false, status: 403, error: "Access to sensitive or private projects is blocked." };
       }
       const { projects } = await buildView(await getScan(false));
