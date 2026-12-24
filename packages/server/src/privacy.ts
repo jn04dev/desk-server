@@ -41,8 +41,10 @@ const CREDENTIAL_PATTERNS: ReadonlyArray<RegExp> = [
 ];
 
 export const DEFAULT_PRIVATE_PATH_PATTERN_SOURCES: ReadonlyArray<string> = [
-  "(?:^|[\\\\/])(?:\\.m365-tokens|\\.ssh|\\.gnupg|\\.aws|\\.netrc|\\.kube|\\.docker|Keychains)(?:[\\\\/]|$)",
-  "(?:^|[\\\\/])(?:health|tax|taxes|compensation|payroll|personal-finance)(?:[\\\\/]|$)",
+  // Any dot-folder naming m365 holds Microsoft 365 tokens (`.m365-tokens`, `.<org>-m365`).
+  "(?:^|[\\\\/])(?:\\.[a-z0-9._-]*m365[a-z0-9._-]*|\\.ssh|\\.gnupg|\\.aws|\\.netrc|\\.kube|\\.docker|Keychains)(?:[\\\\/]|$)",
+  // Whole names only, with or without an ordering number or date in front (`Health`, `05 Health`).
+  "(?:^|[\\\\/])(?:\\d+[ ._-]+)*(?:health|tax|taxes|compensation|payroll|personal[ _-]finances?)(?:[\\\\/]|$)",
   "(?:^|[\\\\/])\\.env(?:\\.[^\\\\/]+)?(?:[\\\\/]|$)",
   "(?:^|[\\\\/])(?:id_(?:rsa|ed25519)(?!\\.pub(?:[\\\\/]|$))(?:[^\\\\/]*)|[^\\\\/]+\\.(?:pem|key|p12|mobileprovision|keystore|keychain(?:-db)?))(?:[\\\\/]|$)",
   "(?:^|[\\\\/])\\.desk[\\\\/]web[\\\\/]key$",

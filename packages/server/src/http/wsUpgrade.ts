@@ -38,6 +38,8 @@ import {
 
 const MAX_PUSH_WS = 32;
 export const DEFAULT_WS_HEARTBEAT_MS = 30_000;
+/** How long clients get to answer the close frame on shutdown; `ws` itself would wait 30 s. */
+export const DEFAULT_WS_CLOSE_GRACE_MS = 1_000;
 export const DEFAULT_MAX_PUSH_WS_BUFFERED_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_MAX_PUSH_WS_CONSECUTIVE_DROPS = 20;
 export const DEFAULT_MAX_TERMINAL_WS_BUFFERED_BYTES = 1 * 1024 * 1024;
@@ -80,6 +82,22 @@ function rejectUpgrade(socket: Duplex, status: number, reason: string): void {
   socket.destroy();
 }
 
+/** Cuts off every client of `servers` that has not finished closing after `graceMs`. */
+function terminateUnclosedAfter(servers: ReadonlyArray<WebSocketServer>, graceMs: number): void {
+  const unclosed = new Set(servers.flatMap((wss) => Array.from(wss.clients)));
+  if (unclosed.size === 0) return;
+  const timer = setTimeout(() => {
+    for (const ws of unclosed) ws.terminate();
+  }, graceMs);
+  timer.unref();
+  for (const ws of unclosed) {
+    ws.once("close", () => {
+      unclosed.delete(ws);
+      if (unclosed.size === 0) clearTimeout(timer);
+    });
+  }
+}
+
 function extractRemoteRawKey(hdrs: Record<string, string | string[] | undefined>): string | null {
   const cred = extractRemoteDeviceCredential(hdrs);
   if (!cred || "conflict" in cred) return null;
@@ -112,6 +130,9 @@ export function attachDeskWebSockets(
     readonly maxTerminalBufferedBytes?: number;
     readonly maxTerminalConsecutiveDrops?: number;
     readonly volatileTelemetryThrottleMs?: number;
+    readonly closeGraceMs?: number;
+    /** Protected workspace whose panes take no remote input (default `DESK`). */
+    readonly deskWorkspaceLabel?: string;
     readonly clock?: () => number;
   }
 ): DeskWebSocketsApi {
@@ -753,6 +774,7 @@ export function attachDeskWebSockets(
         maxTerminalConsecutiveDrops,
         isStopping: ctx.isStopping,
         findPaneOwner: ctx.findPaneOwner,
+        deskWorkspaceLabel: ctx.deskWorkspaceLabel,
         triggerRefresh: ctx.triggerRefresh,
         makeLiveCheck,
         rejectUpgrade,
@@ -803,6 +825,7 @@ export function attachDeskWebSockets(
       pushWss.close();
       terminalWss.close();
       voiceWss.close();
+      terminateUnclosedAfter([pushWss, terminalWss, voiceWss], ctx.closeGraceMs ?? DEFAULT_WS_CLOSE_GRACE_MS);
     },
   };
 }

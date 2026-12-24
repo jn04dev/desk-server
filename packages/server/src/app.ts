@@ -162,6 +162,7 @@ export function createDeskServer(
     wsMaxTerminalBufferedBytes?: number;
     wsMaxTerminalConsecutiveDrops?: number;
     wsVolatileTelemetryThrottleMs?: number;
+    wsCloseGraceMs?: number;
     wsClock?: () => number;
     memoryMonitorIntervalMs?: number;
     maxConcurrentMediaStreams?: number;
@@ -685,6 +686,8 @@ export function createDeskServer(
     maxTerminalBufferedBytes: opts.wsMaxTerminalBufferedBytes,
     maxTerminalConsecutiveDrops: opts.wsMaxTerminalConsecutiveDrops,
     volatileTelemetryThrottleMs: opts.wsVolatileTelemetryThrottleMs,
+    closeGraceMs: opts.wsCloseGraceMs,
+    deskWorkspaceLabel: deps.cfg.deskWorkspaceLabel,
     clock: opts.wsClock,
   });
 
