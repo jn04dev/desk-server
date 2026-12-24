@@ -322,6 +322,7 @@ export function createDeskServer(
       store: deps.store,
       herdr: deps.herdr,
       onDrained: triggerRefresh,
+      deskWorkspaceLabel: deps.cfg.deskWorkspaceLabel,
     });
 
   const wsClientCounts = () => {
@@ -613,6 +614,7 @@ export function createDeskServer(
   registerQueueRoutes(app, {
     portKind,
     queue: promptQueue,
+    deskWorkspaceLabel: deps.cfg.deskWorkspaceLabel,
     getSnapshot: liveSnapshot,
     localUnlock,
     triggerRefresh,
@@ -622,6 +624,7 @@ export function createDeskServer(
   registerRolloverRoutes(app, {
     portKind,
     rollover: deps.rollover,
+    deskWorkspaceLabel: deps.cfg.deskWorkspaceLabel,
     getSnapshot: liveSnapshot,
     triggerRefresh,
   });

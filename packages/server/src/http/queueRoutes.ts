@@ -18,6 +18,7 @@ export function registerQueueRoutes(
   ctx: {
     readonly portKind: PortKind;
     readonly queue: PromptQueueServiceApi;
+    readonly deskWorkspaceLabel?: string;
     readonly getSnapshot: () => DeskSnapshot;
     readonly localUnlock: LocalUnlockController;
     readonly triggerRefresh: () => void;
@@ -25,6 +26,7 @@ export function registerQueueRoutes(
   }
 ): void {
   const { portKind, queue, getSnapshot, localUnlock, triggerRefresh, refreshAfterSend } = ctx;
+  const protectedLabel = ctx.deskWorkspaceLabel?.trim().toUpperCase() || "DESK";
 
   const authorizeSpace = (
     c: Context
@@ -34,8 +36,8 @@ export function registerQueueRoutes(
     if (!space) {
       return { ok: false, status: 404, error: "Space not found" };
     }
-    if (space.label.trim().toUpperCase() === "DESK") {
-      return { ok: false, status: 403, error: "DESK workspace cannot receive prompt queue input." };
+    if (space.label.trim().toUpperCase() === protectedLabel) {
+      return { ok: false, status: 403, error: `${protectedLabel} workspace cannot receive prompt queue input.` };
     }
     if (portKind === "remote") {
       const isPriv = isSpacePrivateForRemote(space);

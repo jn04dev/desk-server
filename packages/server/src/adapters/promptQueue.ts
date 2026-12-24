@@ -108,7 +108,9 @@ export function createPromptQueueService(opts: {
   readonly clock?: () => number;
   readonly retryBackoffMs?: number;
   readonly onDrained?: () => void;
+  readonly deskWorkspaceLabel?: string;
 }): PromptQueueServiceApi {
+  const protectedLabel = opts.deskWorkspaceLabel?.trim().toUpperCase() || "DESK";
   const clock = opts.clock ?? Date.now;
   const retryBackoffMs = opts.retryBackoffMs ?? DRAIN_RETRY_BACKOFF_MS;
   const inFlightSpaces = new Set<string>();
@@ -156,7 +158,7 @@ export function createPromptQueueService(opts: {
 
   return {
     async enqueueOrDeliver(input) {
-      if (input.space.label.trim().toUpperCase() === "DESK") {
+      if (input.space.label.trim().toUpperCase() === protectedLabel) {
         return {
           status: 403,
           body: {
@@ -165,7 +167,7 @@ export function createPromptQueueService(opts: {
             queued: false,
             item: null,
             refused: true,
-            error: "DESK workspace cannot receive prompt queue input.",
+            error: `${protectedLabel} workspace cannot receive prompt queue input.`,
           },
         };
       }
@@ -357,7 +359,7 @@ export function createPromptQueueService(opts: {
       }
 
       for (const space of spaces) {
-        if (space.label.trim().toUpperCase() === "DESK") continue;
+        if (space.label.trim().toUpperCase() === protectedLabel) continue;
         const records = recordsBySpace.get(space.spaceKey);
         if (!records || records.length === 0) continue;
         if (inFlightSpaces.has(space.spaceKey)) continue;

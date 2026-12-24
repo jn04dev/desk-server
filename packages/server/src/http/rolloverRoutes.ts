@@ -11,11 +11,13 @@ export function registerRolloverRoutes(
   ctx: {
     readonly portKind: PortKind;
     readonly rollover: RolloverAdapterApi;
+    readonly deskWorkspaceLabel?: string;
     readonly getSnapshot: () => DeskSnapshot;
     readonly triggerRefresh: () => void;
   }
 ): void {
   const { portKind, rollover, getSnapshot, triggerRefresh } = ctx;
+  const protectedLabel = ctx.deskWorkspaceLabel?.trim().toUpperCase() || "DESK";
 
   app.post("/api/rollover", async (c) => {
     const body = await c.req.json().catch(() => null);
@@ -31,13 +33,13 @@ export function registerRolloverRoutes(
     const latestSnapshot = getSnapshot();
     const ownerSpace = latestSnapshot.spaces.find((s) => s.workspaceId === req.workspaceId);
     const paneInOwner = Boolean(ownerSpace && ownerSpace.panes.some((p) => p.paneId === req.paneId));
-    if (ownerSpace && ownerSpace.label.trim().toUpperCase() === "DESK") {
+    if (ownerSpace && ownerSpace.label.trim().toUpperCase() === protectedLabel) {
       return c.json(
         {
           ok: false,
           dryRun,
           workspaceId: req.workspaceId,
-          error: "DESK workspace is protected and cannot be rolled over.",
+          error: `${protectedLabel} workspace is protected and cannot be rolled over.`,
         },
         403
       );

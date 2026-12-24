@@ -70,11 +70,15 @@ const SHELL_SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
 
 const HTTP_URL_RE = /https?:\/\/\S+/gi;
 const SEALED_SECRET_PATH_RE =
-  /(?:^|[\s/'":=\\])(?:\.m365-tokens|\.ssh|\.gnupg|\.aws|\.netrc|\.kube|\.docker|Keychains|\.env(?:\.[A-Za-z0-9._-]+)?|id_(?:rsa|ed25519)(?!\.pub\b)|\.desk[\\/]web[\\/]key)(?:$|[\s/'":;,&|\\])/i;
+  /(?:^|[\s/'":=\\])(?:\.[a-z0-9._-]*m365[a-z0-9._-]*|\.ssh|\.gnupg|\.aws|\.netrc|\.kube|\.docker|Keychains|\.env(?:\.[A-Za-z0-9._-]+)?|id_(?:rsa|ed25519)(?!\.pub\b)|\.desk[\\/]web[\\/]key)(?:$|[\s/'":;,&|\\])/i;
 // Require a path separator (/ or \) before or after personal boundary names so plain prose
-// like "Run health probe?" is not falsely sealed (Lean Security Model).
-const SEALED_PERSONAL_PATH_RE =
-  /(?:[\\/])(?:health|tax|taxes|compensation|payroll|personal-finance)(?:$|[\\/\s'":;,&|])|(?:^|[\s'":=])(?:health|tax|taxes|compensation|payroll|personal-finance)[\\/]/i;
+// like "Run health probe?" is not falsely sealed (Lean Security Model). Same names as privacy.ts,
+// plus shell-escaped spaces. "24/7 health" is sealed too: it reads the same as the path "2026/05 Health".
+const PERSONAL_NAME = String.raw`(?:\d+[ ._\\-]+)*(?:health|tax|taxes|compensation|payroll|personal[ _\\-]+finances?)`;
+const SEALED_PERSONAL_PATH_RE = new RegExp(
+  String.raw`[\\/]${PERSONAL_NAME}(?:$|[\\/\s'":;,&|])|(?:^|[\s'":=])${PERSONAL_NAME}[\\/]`,
+  "i"
+);
 
 interface ActiveDialogLine {
   readonly raw: string;
