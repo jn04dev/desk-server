@@ -118,7 +118,7 @@ export interface HerdrAdapterApi {
     }
   ) => Effect.Effect<SendPromptResponse>;
   /** Resolves once the agent works or blocks, after 5 s without that, or at once if Herdr cannot tell. */
-  readonly awaitAgentReaction: (paneId: string) => Promise<void>;
+  readonly awaitAgentReaction: (paneId: string, signal?: AbortSignal) => Promise<void>;
   readonly respondPermission: (
     paneId: string,
     input: {

@@ -89,7 +89,7 @@ echo "$*" >> "${file("calls.log")}"
 case "$1 $2" in
   "api snapshot") [ -e "${file("down")}" ] && { echo "herdr is busy" >&2; exit 1; }
     seen=$(cat "${file("snap.json")}"); sleep $(cat "${file("delay")}"); echo "$seen" ;;
-  "agent wait") while [ ! -e "${file("reacted")}" ]; do sleep 0.02; done ;;
+  "agent wait") i=0; while [ -d "${dir}" ] && [ ! -e "${file("reacted")}" ] && [ "$i" -lt 250 ]; do sleep 0.02; i=$((i + 1)); done ;;
   "pane read") cat "${file("screen.txt")}" ;;
 esac
 `,
@@ -142,7 +142,7 @@ esac
   const token = "test-device-token-0123456789abcdef";
   store.upsertDevice("dev-1", "Phone", token, Date.now() + 86_400_000);
   cleanup.push(async () => {
-    fs.writeFileSync(file("reacted"), "");
+    if (fs.existsSync(dir)) fs.writeFileSync(file("reacted"), "");
     await remote.close();
     await local.close();
     await promptQueue.flushPendingDrains();

@@ -258,6 +258,7 @@ export function createDeskServer(
   };
 
   const fleetRefresh = deps.fleetRefresh ?? createFleetRefresh();
+  const shutdownController = new AbortController();
   const pendingFastFeedSpaces = new Set<string>();
   const triggerRefresh = () => {
     if (stopping) return;
@@ -265,12 +266,17 @@ export function createDeskServer(
       // keep background refresh non-fatal
     });
   };
-  const refreshAfterSend = makeSendRefresh(deps.herdr, fleetRefresh.waitingPanes, () => {
-    if (stopping) return;
-    void fleetRefresh.refreshFromNow(refreshJob).catch(() => {
-      // non-fatal: the next poll reads again
-    });
-  });
+  const refreshAfterSend = makeSendRefresh(
+    deps.herdr,
+    fleetRefresh.waitingPanes,
+    () => {
+      if (stopping) return;
+      void fleetRefresh.refreshFromNow(refreshJob).catch(() => {
+        // non-fatal: the next poll reads again
+      });
+    },
+    shutdownController.signal
+  );
 
   const refreshFeedForSpaces = (spaceKeys: ReadonlyArray<string>): boolean => {
     if (stopping || spaceKeys.length === 0 || liveSnapshot().spaces.length === 0) return false;
@@ -709,6 +715,7 @@ export function createDeskServer(
     getSnapshot: liveSnapshot,
     async close() {
       stopping = true;
+      shutdownController.abort();
       unsubscribeSecurityMode();
       memoryMonitor?.stop();
       if (pollTimer) clearInterval(pollTimer);

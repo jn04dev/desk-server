@@ -42,6 +42,15 @@ async function until(check: () => boolean, timeoutMs = 3000): Promise<boolean> {
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 /** Desk with polling off, over a stand-in `herdr` whose one idle agent starts working when told to. */
 async function startDesk(opts: { hasAgentWait?: boolean; snapshotSeconds?: number } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-send-refresh-"));
@@ -66,7 +75,7 @@ async function startDesk(opts: { hasAgentWait?: boolean; snapshotSeconds?: numbe
   const waitBranch =
     opts.hasAgentWait === false
       ? `echo "unrecognized subcommand 'wait'" >&2; exit 2`
-      : `while [ ! -e "${file("working")}" ]; do sleep 0.02; done`;
+      : `echo "$$" > "${file("wait.pid")}"; i=0; while [ -d "${dir}" ] && [ ! -e "${file("working")}" ] && [ "$i" -lt 250 ]; do sleep 0.02; i=$((i + 1)); done`;
   fs.writeFileSync(
     file("herdr"),
     `#!/bin/sh
@@ -107,7 +116,7 @@ esac
   await desk.refreshSnapshot();
   await listen(desk.server, port);
   cleanup.push(async () => {
-    fs.writeFileSync(file("working"), "");
+    if (fs.existsSync(dir)) fs.writeFileSync(file("working"), "");
     await desk.close();
     store.close();
   });
@@ -126,6 +135,15 @@ esac
     status: () => desk.getSnapshot().spaces[0]?.panes[0]?.status,
     startWorking: () => fs.writeFileSync(file("working"), ""),
     refuseNextPrompt: () => fs.writeFileSync(file("refuse"), ""),
+    waitPid: () => {
+      try {
+        const raw = fs.readFileSync(file("wait.pid"), "utf8").trim();
+        const pid = Number(raw);
+        return Number.isInteger(pid) && pid > 0 ? pid : null;
+      } catch {
+        return null;
+      }
+    },
     sendPrompt: (requestId = "r1") => post("/api/prompt", { paneId: "w1A:p1", text: "hello", requestId }),
     queuePrompt: () => post(`/api/spaces/${spaceKey("ALPHA")}/queue`, { text: "hello", requestId: "q1" }),
   };
@@ -182,5 +200,16 @@ describe("refresh after a prompt is sent", () => {
     expect((await t.sendPrompt()).status).toBe(500);
     expect(await until(() => t.refreshes() === 1, 1500)).toBe(true);
     expect(t.calls("agent wait")).toBe(0);
+  });
+
+  it("aborts an in-flight agent wait child when the server closes", async () => {
+    const t = await startDesk();
+    expect((await t.sendPrompt()).status).toBe(200);
+    expect(await until(() => t.waitPid() !== null, 1500)).toBe(true);
+    const pid = t.waitPid()!;
+    expect(isPidAlive(pid)).toBe(true);
+
+    await t.desk.close();
+    expect(await until(() => !isPidAlive(pid), 1500)).toBe(true);
   });
 });
