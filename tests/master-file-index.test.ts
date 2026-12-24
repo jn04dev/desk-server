@@ -11,6 +11,7 @@ import {
   createSqliteEventStore,
   defaultMasterFileRoots,
   inferMasterFileProject,
+  MASTER_FILE_DEFAULT_LIMITS,
   makeAskJakeAdapter,
   makeHerdrAdapter,
   makeRolloverAdapter,
@@ -173,6 +174,12 @@ describe("Master File Index scan", () => {
 
     const invalidPattern = await w.service({ privatePathPatterns: ["("] }).query();
     expect(invalidPattern.items).toEqual([]);
+  });
+
+  it("defaults to a 50,000-entry 6-month scan cap with 10s root budget (B1)", () => {
+    expect(MASTER_FILE_DEFAULT_LIMITS.maxEntries).toBe(50_000);
+    expect(MASTER_FILE_DEFAULT_LIMITS.rootBudgetMs).toBe(10_000);
+    expect(MASTER_FILE_DEFAULT_LIMITS.lookbackDays).toBe(180);
   });
 
   it("keeps every recent file and a share of each project's history when the cap is reached", async () => {
