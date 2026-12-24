@@ -146,7 +146,10 @@ function dedupeBurnEntries(entries: Iterable<BurnEntry>, agent: BurnAgent): Burn
       byKey.set(entry.key, { ...entry, ts: Math.max(prev.ts, entry.ts) });
     }
   }
-  return out.concat(...byKey.values());
+  for (const entry of byKey.values()) {
+    out.push(entry);
+  }
+  return out;
 }
 
 /**

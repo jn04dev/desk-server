@@ -35,6 +35,9 @@ export async function readJsonlBackward(
   limits: BackwardReadLimits,
   onLines: (lines: ReadonlyArray<string>) => "continue" | "stop"
 ): Promise<{ readonly hitCeiling: boolean }> {
+  if (!Number.isInteger(limits.chunkBytes) || limits.chunkBytes <= 0 || !Number.isFinite(limits.maxBytes) || limits.maxBytes < 0) {
+    throw new RangeError("Invalid backward read limits: chunkBytes must be a positive integer and maxBytes >= 0");
+  }
   const floor = Math.max(0, size - limits.maxBytes);
   let pos = size;
   // Pieces, in file order, of the line whose start has not been read yet
