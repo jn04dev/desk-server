@@ -315,11 +315,11 @@ export function makeHerdrTerminalActions(ctx: {
       });
     },
 
-    async awaitAgentReaction(paneId: string): Promise<void> {
-      if (fixture || !PANE_ID_RE.test(paneId)) return;
+    async awaitAgentReaction(paneId: string, signal?: AbortSignal): Promise<void> {
+      if (fixture || !PANE_ID_RE.test(paneId) || signal?.aborted) return;
       const args = ["agent", "wait", paneId, "--until", "working", "--until", "blocked", "--timeout", "5000"];
       // Any failure means "do not wait": an older Herdr without this command exits with a usage error.
-      await execFileAsync(herdrBin, args, { timeout: 8000 }).catch(() => {});
+      await execFileAsync(herdrBin, args, { timeout: 8000, signal }).catch(() => {});
     },
 
     respondPermission: permissionResponder.respondPermission,
