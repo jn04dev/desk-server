@@ -25,7 +25,7 @@ const REMOTE_LOCKED_AGENDA_ERROR = "Unlock private local access to modify privat
 
 type JsonBody = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly status: 400 | 413 };
 
-async function readJsonBounded(req: Request, maxBytes: number): Promise<JsonBody> {
+export async function readJsonBounded(req: Request, maxBytes: number): Promise<JsonBody> {
   const declared = Number(req.headers.get("content-length") ?? "");
   if (Number.isFinite(declared) && declared > maxBytes) return { ok: false, status: 413 };
   if (!req.body) return { ok: false, status: 400 };

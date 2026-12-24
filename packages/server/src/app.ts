@@ -17,6 +17,7 @@ import { createPromptQueueService, type PromptQueueServiceApi } from "./adapters
 import type { LicensePoolAdapterApi } from "./adapters/licensePool.js";
 import type { LinearRoadmapAdapterApi } from "./adapters/linearRoadmap.js";
 import type { LinearWriteAdapterApi } from "./adapters/linearWrite.js";
+import type { MasterFileIndexApi } from "./adapters/masterFileIndex.js";
 import type { QuotaBurnServiceApi } from "./adapters/quotaBurn.js";
 import { createReviewQueueService, type ReviewQueueServiceApi } from "./adapters/reviewQueue.js";
 import type { RolloverAdapterApi } from "./adapters/rollover.js";
@@ -43,6 +44,7 @@ import { createCompressionMiddleware } from "./http/compressionMiddleware.js";
 import { registerDeviceAuthRoutes } from "./http/deviceAuthRoutes.js";
 import { registerFilePreviewRoutes } from "./http/filePreviewRoutes.js";
 import { registerLinearRoutes } from "./http/linearRoutes.js";
+import { registerMasterFileIndexRoutes } from "./http/masterFileIndexRoutes.js";
 import { registerPermissionRoutes } from "./http/permissionRoutes.js";
 import { registerQueueRoutes } from "./http/queueRoutes.js";
 import { registerReviewQueueRoutes } from "./http/reviewQueueRoutes.js";
@@ -109,6 +111,7 @@ export interface DeskServerDeps {
   readonly checklist?: ChecklistServiceApi;
   readonly macReleases?: MacReleaseServiceApi;
   readonly filePreview?: FilePreviewServiceApi;
+  readonly masterFileIndex?: MasterFileIndexApi;
   readonly reviewQueue?: ReviewQueueServiceApi;
   readonly agenda?: AgendaServiceApi;
   readonly athenaIndex?: AthenaIndexServiceApi;
@@ -460,6 +463,16 @@ export function createDeskServer(
     isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
       deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
   });
+
+  if (deps.masterFileIndex) {
+    registerMasterFileIndexRoutes(app, {
+      portKind,
+      masterFileIndex: deps.masterFileIndex,
+      localUnlock,
+      isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
+        deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
+    });
+  }
 
   registerReviewQueueRoutes(app, {
     portKind,

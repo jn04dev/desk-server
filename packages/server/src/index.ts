@@ -15,6 +15,7 @@ import { buildDemoLinearRoadmapFixture } from "./adapters/linearRoadmapParser.js
 import { makeLinearWriteAdapter } from "./adapters/linearWrite.js";
 import { createPromptQueueService } from "./adapters/promptQueue.js";
 import { createQuotaBurnService } from "./adapters/quotaBurn.js";
+import { createMasterFileIndexService, defaultMasterFileRoots } from "./adapters/masterFileIndex.js";
 import { createReviewQueueService } from "./adapters/reviewQueue.js";
 import { createAgendaService } from "./adapters/agendaService.js";
 import { createAgendaStore } from "./adapters/agendaStore.js";
@@ -74,6 +75,7 @@ export * from "./adapters/agyApprovalDialogs.js";
 export * from "./adapters/herdrAgentInfo.js";
 export * from "./adapters/promptQueue.js";
 export * from "./adapters/quotaBurn.js";
+export * from "./adapters/masterFileIndex.js";
 export * from "./adapters/reviewQueue.js";
 export * from "./adapters/agendaStore.js";
 export * from "./adapters/agendaService.js";
@@ -261,6 +263,15 @@ export async function startDeskV2(
       : "",
     fixture: useDemo ? { openCount: 0, highPriorityCount: 0, items: [] } : undefined,
   });
+  // One index for both listeners: they share its cached scan and its pins.
+  const masterFileIndex = createMasterFileIndexService({
+    roots: useDemo
+      ? []
+      : defaultMasterFileRoots({ vaultDir: cfg.paths?.vaultDir ?? null, scratchDir: cfg.scratchDir }),
+    stateDir: useDemo ? undefined : cfg.stateDir,
+    previewRoots: cfg.privacy?.previewRoots,
+    privatePathPatterns: cfg.privacy?.privatePathPatterns,
+  });
   const askJake = makeAskJakeAdapter({
     deskV1StateDir: cfg.deskV1StateDir,
     store,
@@ -401,6 +412,7 @@ export async function startDeskV2(
       tokenLedger30d,
       quotaBurn,
       reviewQueue,
+      masterFileIndex,
       agenda,
       athenaIndex,
       linearRoadmap,
@@ -489,6 +501,7 @@ export async function startDeskV2(
         tokenLedger30d,
         quotaBurn,
         reviewQueue,
+        masterFileIndex,
         agenda,
         linearRoadmap,
         linearWrite,
