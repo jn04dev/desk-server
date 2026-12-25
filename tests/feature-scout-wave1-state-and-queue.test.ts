@@ -588,10 +588,13 @@ if (args[0] === "agent" && args[1] === "prompt") {
     });
     const remotePort = await listenServer(remoteSrv.server);
     cleanupHandles.push(async () => {
-      await settleFleet(localFleet, remoteFleet);
-      await remoteSrv.close();
-      await localSrv.close();
-      store.close();
+      try {
+        await settleFleet(localFleet, remoteFleet);
+      } finally {
+        await remoteSrv.close();
+        await localSrv.close();
+        store.close();
+      }
     });
 
     const localBase = `http://127.0.0.1:${localPort}`;

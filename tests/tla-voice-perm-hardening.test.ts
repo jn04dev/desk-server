@@ -349,10 +349,13 @@ async function startDualPermissionServers(opts: {
   });
   const remotePort = await listenServer(remoteSrv.server);
   cleanupHandles.push(async () => {
-    await settleFleet(localFleet, remoteFleet);
-    await remoteSrv.close();
-    await localSrv.close();
-    store.close();
+    try {
+      await settleFleet(localFleet, remoteFleet);
+    } finally {
+      await remoteSrv.close();
+      await localSrv.close();
+      store.close();
+    }
   });
   return {
     store,
