@@ -35,6 +35,7 @@ import {
   type VoiceConfig,
 } from "@desk-v2/server";
 import { packAudioFrame, VOICE_SUBPROTOCOL } from "@desk-v2/schema";
+import { removeTempDir, waitFor } from "./support/sync.js";
 
 const cleanupHandles: Array<() => Promise<void> | void> = [];
 
@@ -166,7 +167,7 @@ describe("Engine C Mac <-> iPhone Seamless Handoff, Collision Guards & Diagnosti
   it("refuses Engine C when Mac agy Live Voice is active (without touching CoreAudio), transfers cleanly on takeover, and restores MDR-1000X input/output/sticky + logs SQLite events", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-v2-handoff-"));
     const stickyPath = path.join(tmpDir, "sticky");
-    cleanupHandles.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    cleanupHandles.push(() => removeTempDir(tmpDir));
 
     // Simulate owner actively talking on Mac with MDR-1000X headphones
     writeAudioInputSticky(stickyPath, { mode: "session", device: "MDR-1000X" }, 60);
@@ -175,6 +176,7 @@ describe("Engine C Mac <-> iPhone Seamless Handoff, Collision Guards & Diagnosti
     let athenaVoiceLive = true;
     const execCalls: Array<{ file: string; args: ReadonlyArray<string> }> = [];
     const stderrLines: string[] = [];
+    const bridges: FakeBridgeProcess[] = [];
 
     const mockDeps: NativeCliExecDeps = {
       platform: "darwin",
@@ -228,10 +230,8 @@ describe("Engine C Mac <-> iPhone Seamless Handoff, Collision Guards & Diagnosti
       },
       spawnBridge: () => {
         const proc = new FakeBridgeProcess();
-        queueMicrotask(() => {
-          proc.emitReady();
-          setTimeout(() => proc.emitSpeech(), 15);
-        });
+        bridges.push(proc);
+        queueMicrotask(() => proc.emitReady());
         return proc as unknown as ChildProcess;
       },
     };
@@ -314,10 +314,14 @@ describe("Engine C Mac <-> iPhone Seamless Handoff, Collision Guards & Diagnosti
       [VOICE_SUBPROTOCOL, `desk-ticket-${takeJson.ticket}`],
       { headers: { Origin: base } }
     );
+    let clientAudioFrames = 0;
     await new Promise<void>((resolve, reject) => {
       ws.once("error", reject);
       ws.on("message", (data, isBin) => {
-        if (isBin) return;
+        if (isBin) {
+          clientAudioFrames++;
+          return;
+        }
         const ev = JSON.parse(data.toString()) as { type?: string };
         if (ev.type === "ready") resolve();
       });
@@ -341,21 +345,22 @@ describe("Engine C Mac <-> iPhone Seamless Handoff, Collision Guards & Diagnosti
     expect(roamIdx).toBeGreaterThan(f7Idx);
     expect(f6Idx).toBeGreaterThan(roamIdx);
 
-    // Send 1 mic frame and wait briefly for 1 bridge speech frame
+    // One frame each way. The bridge speaks only now: whatever it hears before F6 is dropped on purpose.
+    expect(bridges.length).toBe(1);
+    const bridge = bridges[0]!;
     ws.send(packAudioFrame(new Uint8Array(64), 16000));
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(() => bridge.stdin.readableLength > 0, "the mic frame to reach the bridge");
+    bridge.emitSpeech();
+    await waitFor(() => clientAudioFrames > 0, "the bridge speech to reach the client");
 
     // 3) Hang up -> restores BOTH MDR-1000X output AND input AND backdated session sticky (NOT mic desk!)
     const closedDone = new Promise<void>((r) => ws.once("close", () => r()));
     ws.close(1000, "done");
     await closedDone;
-    const waitDeadline = Date.now() + 1000;
-    while (
-      Date.now() < waitDeadline &&
-      !store.recentEvents(30).some((e) => e.kind === "voice_session_closed")
-    ) {
-      await new Promise((r) => setTimeout(r, 15));
-    }
+    await waitFor(
+      () => store.recentEvents(30).some((e) => e.kind === "voice_session_closed"),
+      "the voice_session_closed event"
+    );
 
     expect(currentOutput).toBe("MDR-1000X");
     expect(currentInput).toBe("MDR-1000X");
@@ -387,7 +392,7 @@ describe("Engine C Mac <-> iPhone Seamless Handoff, Collision Guards & Diagnosti
   it("preserves manual user audio rescue on close and falls back cleanly when Bluetooth headset disconnects", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-v2-rescue-"));
     const stickyPath = path.join(tmpDir, "sticky");
-    cleanupHandles.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    cleanupHandles.push(() => removeTempDir(tmpDir));
 
     // Case A: User manually rescued BOTH input & output to MDR-1000X while Engine C was open
     let currentInput = "MDR-1000X";
@@ -517,7 +522,7 @@ describe("Engine C Mac <-> iPhone Seamless Handoff, Collision Guards & Diagnosti
   it("serializes concurrent closeAsync() during in-flight open() so audio never strands on BlackHole", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-v2-race-"));
     const stickyPath = path.join(tmpDir, "sticky");
-    cleanupHandles.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    cleanupHandles.push(() => removeTempDir(tmpDir));
 
     let currentInput = "External Microphone";
     let currentOutput = "MDR-1000X";
@@ -622,7 +627,7 @@ describe("Engine C Mac <-> iPhone Seamless Handoff, Collision Guards & Diagnosti
   it("recovers saved Bluetooth headset input + sticky on SIGKILL startup recovery and supports POST /api/voice action=stop", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-v2-recover-bt-"));
     const stickyPath = path.join(tmpDir, "sticky");
-    cleanupHandles.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    cleanupHandles.push(() => removeTempDir(tmpDir));
 
     writeAudioRestoreState(tmpDir, {
       active: true,
@@ -735,7 +740,7 @@ describe("Engine C Mac <-> iPhone Seamless Handoff, Collision Guards & Diagnosti
 
   it("hard-blocks Engine C even with takeover=true when a private local:true Space has an active Mac voice call, without leaking the private Space label", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-v2-priv-mac-"));
-    cleanupHandles.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    cleanupHandles.push(() => removeTempDir(tmpDir));
 
     const fixture = buildDemoFixture();
     const privSpace = {

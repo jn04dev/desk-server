@@ -15,6 +15,7 @@ import {
   createDeskServer,
   createDeskV1DeviceLookup,
   createFilePreviewService,
+  createFleetRefresh,
   createNativeCliController,
   createSqliteEventStore,
   defaultNativeCliConfig,
@@ -42,6 +43,7 @@ import {
   type NativeCliExecDeps,
   type VoiceConfig,
 } from "@desk-v2/server";
+import { refreshFromNow, removeTempDir, settleFleet } from "./support/sync.js";
 
 const cleanupHandles: Array<() => Promise<void> | void> = [];
 
@@ -65,7 +67,7 @@ function listenServer(server: http.Server): Promise<number> {
 
 function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  cleanupHandles.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  cleanupHandles.push(() => removeTempDir(dir));
   return dir;
 }
 
@@ -307,6 +309,8 @@ async function startDualPermissionServers(opts: {
   });
   const askJake = makeAskJakeAdapter({ deskV1StateDir: opts.tmpDir, store, fixtureDecisions: [] });
   const rollover = makeRolloverAdapter({ seatsDir: opts.tmpDir, store, fixtureMode: true });
+  const localFleet = createFleetRefresh();
+  const remoteFleet = createFleetRefresh();
   let remoteRef: DeskServerHandle | null = null;
   const voice = makeVoiceService({
     cfg: cfg.voice,
@@ -328,12 +332,13 @@ async function startDualPermissionServers(opts: {
       askJake,
       rollover,
       voice,
+      fleetRefresh: localFleet,
       onSnapshot: (s) => remoteRef?.pushExternalSnapshot(s),
     },
     { portKind: "local", pollMs: 0 }
   );
   const remoteSrv = createDeskServer(
-    { cfg: { ...cfg, port: localPort }, guard, store, deviceLookup, herdr, askJake, rollover, voice },
+    { cfg: { ...cfg, port: localPort }, guard, store, deviceLookup, herdr, askJake, rollover, voice, fleetRefresh: remoteFleet },
     { portKind: "remote", pollMs: 0 }
   );
   remoteRef = remoteSrv;
@@ -344,9 +349,13 @@ async function startDualPermissionServers(opts: {
   });
   const remotePort = await listenServer(remoteSrv.server);
   cleanupHandles.push(async () => {
-    await remoteSrv.close();
-    await localSrv.close();
-    store.close();
+    try {
+      await settleFleet(localFleet, remoteFleet);
+    } finally {
+      await remoteSrv.close();
+      await localSrv.close();
+      store.close();
+    }
   });
   return {
     store,
@@ -1116,7 +1125,7 @@ describe("Round 1 Review Hardening: Astra HIGH #1-#6, Astra MEDIUM, and Opus MED
     expect(await staleRes.json()).toMatchObject({ delivered: false, refused: true, reason: "prompt_changed" });
 
     // Refresh snapshot -> P2 (seq 11) MUST have a distinct ID even though screen text is identical
-    await env.localSrv.refreshSnapshot();
+    await refreshFromNow(env.localSrv);
     const permSeq11 = env.localSrv.getSnapshot().permissions.find((p) => p.paneId === "wT1:p1")!;
     expect(permSeq11.id).not.toBe(permSeq10.id);
 
@@ -1152,7 +1161,8 @@ describe("Round 1 Review Hardening: Astra HIGH #1-#6, Astra MEDIUM, and Opus MED
         nextStatusAfterSend: "working",
       })
     );
-    await env.localSrv.refreshSnapshot();
+    // The reply to seq 11 left a refresh in flight that may have read the pane before seq 12 was written.
+    await refreshFromNow(env.localSrv);
     const permSeq12 = env.localSrv.getSnapshot().permissions.find((p) => p.paneId === "wT1:p1")!;
     expect(permSeq12.id).not.toBe(permSeq11.id);
 

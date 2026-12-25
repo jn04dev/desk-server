@@ -36,6 +36,7 @@ import {
   type VoiceConfig,
 } from "@desk-v2/server";
 import { packAudioFrame, unpackAudioFrame, VOICE_SUBPROTOCOL, type Space } from "@desk-v2/schema";
+import { removeTempDir, waitFor } from "./support/sync.js";
 
 const cleanupHandles: Array<() => Promise<void> | void> = [];
 
@@ -341,7 +342,7 @@ describe("Phase 2 Engine C (native_cli), Interactive Terminal API, Bearer Auth, 
 
     // Crash recovery on startup from audio-restore.json
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-v2-restore-"));
-    cleanupHandles.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    cleanupHandles.push(() => removeTempDir(tmpDir));
 
     writeAudioRestoreState(tmpDir, {
       active: true,
@@ -391,7 +392,7 @@ describe("Phase 2 Engine C (native_cli), Interactive Terminal API, Bearer Auth, 
 
   it("runs Engine C full duplex audio, Space switch (f7->f6), singleton lock + takeover, silence gate, and crash restore", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-v2-engine-c-"));
-    cleanupHandles.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    cleanupHandles.push(() => removeTempDir(tmpDir));
 
     const execCalls: Array<{ file: string; args: ReadonlyArray<string> }> = [];
     let currentInput = "External Microphone";
@@ -595,12 +596,18 @@ describe("Phase 2 Engine C (native_cli), Interactive Terminal API, Bearer Auth, 
     // Bidirectional audio: client -> bridge stdin
     const micSamples = new Uint8Array([10, 0, 20, 0, 30, 0, 40, 0]);
     ws1.send(packAudioFrame(micSamples, 16000));
-    await new Promise((r) => setTimeout(r, 30));
+    await waitFor(
+      () => Buffer.concat(bridges[0]!.receivedStdin).length >= micSamples.length,
+      "the mic frame to reach the bridge"
+    );
     expect(Buffer.concat(bridges[0]!.receivedStdin)).toEqual(Buffer.from(micSamples));
 
     // Silence on BlackHole 16ch does NOT trigger "speaking" or spam audio frames
     bridges[0]!.emitAudioPcm16(new Int16Array(160));
-    await new Promise((r) => setTimeout(r, 25));
+    // Frames arrive in order, so anything the silence set off is here before the answer to a later ping.
+    await new Promise((r) => setImmediate(r));
+    ws1.send(JSON.stringify({ type: "ping" }));
+    await waitFor(() => ws1Events.some((e) => e.type === "pong"), "the pong after the silence");
     expect(ws1Audio.length).toBe(0);
     expect(ws1Events.some((e) => e.type === "state" && e.state === "speaking")).toBe(false);
 
@@ -608,7 +615,10 @@ describe("Phase 2 Engine C (native_cli), Interactive Terminal API, Bearer Auth, 
     const speech = new Int16Array(160);
     for (let i = 0; i < speech.length; i++) speech[i] = 4000;
     bridges[0]!.emitAudioPcm16(speech);
-    await new Promise((r) => setTimeout(r, 80));
+    await waitFor(() => {
+      const seen = ws1Events.filter((e) => e.type === "state").map((e) => e.state);
+      return ws1Audio.length > 0 && seen.includes("speaking") && seen[seen.length - 1] === "listening";
+    }, "the speech frame, then speaking and listening again");
     expect(ws1Audio.length).toBeGreaterThan(0);
     expect(unpackAudioFrame(new Uint8Array(ws1Audio[0]!)).sampleRate).toBe(24000);
     expect(ws1Events.some((e) => e.type === "state" && e.state === "speaking")).toBe(true);
@@ -617,13 +627,14 @@ describe("Phase 2 Engine C (native_cli), Interactive Terminal API, Bearer Auth, 
 
     // Space switch: refuse claude-only without dropping active session
     ws1.send(JSON.stringify({ type: "set_target", spaceKey: CLAUDE_ONLY_KEY }));
-    await new Promise((r) => setTimeout(r, 30));
+    await waitFor(() => ws1Events.some((e) => e.code === "no_target"), "the refusal of the claude-only Space");
     expect(ws1Events.some((e) => e.type === "error" && e.code === "no_target")).toBe(true);
     expect(readAudioRestoreState(tmpDir)?.paneId).toBe("w2D:p8S");
 
     // Space switch to another live agy Space (DESK V2 -> w3A:p1): f7 old -> f6 new
     ws1.send(JSON.stringify({ type: "set_target", spaceKey: DESK_V2_KEY }));
-    await new Promise((r) => setTimeout(r, 60));
+    // The server sends `target` once the whole switch is done.
+    await waitFor(() => ws1Events.some((e) => e.type === "target"), "the Space switch to finish");
     expect(execCalls.some((c) => c.args.join(" ") === "pane send-keys w2D:p8S f7")).toBe(true);
     expect(execCalls.some((c) => c.args.join(" ") === "pane send-keys w3A:p1 f6")).toBe(true);
     expect(readAudioRestoreState(tmpDir)?.paneId).toBe("w3A:p1");
@@ -670,13 +681,14 @@ describe("Phase 2 Engine C (native_cli), Interactive Terminal API, Bearer Auth, 
     expect(bridges.length).toBe(3);
 
     bridges[2]!.crash(1);
-    const crashWaitDeadline = Date.now() + 1000;
-    while (
-      Date.now() < crashWaitDeadline &&
-      (readAudioRestoreState(tmpDir) !== null || currentInput !== "External Microphone")
-    ) {
-      await new Promise((r) => setTimeout(r, 15));
-    }
+    await waitFor(
+      () =>
+        ws2Events.some((e) => e.code === "native_bridge_crashed") &&
+        readAudioRestoreState(tmpDir) === null &&
+        currentInput === "External Microphone" &&
+        currentOutput === "External Headphones",
+      "the crash report and the restored desk audio"
+    );
     expect(ws2Events.some((e) => e.type === "error" && e.code === "native_bridge_crashed")).toBe(true);
     expect(currentInput).toBe("External Microphone");
     expect(currentOutput).toBe("External Headphones");
