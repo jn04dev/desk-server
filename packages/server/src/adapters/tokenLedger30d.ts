@@ -62,13 +62,6 @@ function readSmallRegularFile(filePath: string, maxBytes: number): string | null
   }
 }
 
-export async function scanLiveAgyDayTokensAsync(
-  brainDir: string,
-  dayIso: string
-): Promise<{ readonly total: number; readonly turns: number } | null> {
-  return scanLiveAgyDayTokensStreamingAsync(brainDir, dayIso);
-}
-
 function whole(rec: Record<string, unknown> | undefined, key: string): number | null {
   const v = rec?.[key];
   return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER

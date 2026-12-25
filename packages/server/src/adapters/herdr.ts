@@ -2,12 +2,11 @@ import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { Context, Effect, Layer } from "effect";
+import { Effect } from "effect";
 import type {
   AgentKind,
   ArtifactContentResponse,
   ArtifactPreview,
-  FeedItem,
   Pane,
   PaneStatus,
   PermissionPrompt,
@@ -41,7 +40,6 @@ import {
   buildSpaceSummary,
   computeAggregateStatus,
   extractPaneRole,
-  isCoordinatorPane,
   isRetiredPane,
   normalizeAgent,
   normalizeStatus,
@@ -194,11 +192,6 @@ export interface HerdrAdapterApi {
   ) => Effect.Effect<SpaceLifecycleResult>;
   readonly readArtifactContent: (artifactId: string) => Effect.Effect<ArtifactContentResponse>;
 }
-
-export class HerdrAdapter extends Context.Tag("@desk-v2/HerdrAdapter")<
-  HerdrAdapter,
-  HerdrAdapterApi
->() {}
 
 export function makeHerdrAdapter(opts: {
   deskV1StateDir: string;
@@ -768,6 +761,3 @@ export function makeHerdrAdapter(opts: {
     },
   };
 }
-
-export const HerdrAdapterLive = (opts: Parameters<typeof makeHerdrAdapter>[0]) =>
-  Layer.succeed(HerdrAdapter, makeHerdrAdapter(opts));

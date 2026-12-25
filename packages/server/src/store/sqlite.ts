@@ -2,7 +2,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { Context, Effect, Layer } from "effect";
 import type { ChecklistItem, ChecklistSource, QueuedPromptItem } from "@desk-v2/schema";
 import { hashDeviceKey, timingSafeEqualHex, type DeviceLookup, type PairedDevice } from "../security/guard.js";
 
@@ -77,8 +76,6 @@ export interface EventStoreApi extends DeviceLookup {
     actor?: AuditActor
   ) => void;
   readonly recentEvents: (limit?: number) => ReadonlyArray<StoredEvent>;
-  readonly getNote: (spaceKey: string) => string;
-  readonly setNote: (spaceKey: string, text: string) => void;
   readonly getChecklistCache: (spaceKey: string, feedHash: string) => CachedChecklist | null;
   readonly setChecklistCache: (
     spaceKey: string,
@@ -128,7 +125,6 @@ export interface EventStoreApi extends DeviceLookup {
   ) => SpaceStateRecord;
   readonly listQueuedPrompts: (spaceKey?: string) => ReadonlyArray<QueuedPromptItem>;
   readonly listQueuedPromptRecords: (spaceKey?: string) => ReadonlyArray<QueuedPromptRecord>;
-  readonly getQueuedPrompt: (spaceKey: string, id: string) => QueuedPromptItem | null;
   readonly enqueuePrompt: (
     item: QueuedPromptItem,
     meta?: { readonly remoteOrigin?: boolean }
@@ -150,8 +146,6 @@ export interface EventStoreApi extends DeviceLookup {
   readonly db?: DatabaseSync;
   readonly close: () => void;
 }
-
-export class EventStore extends Context.Tag("@desk-v2/EventStore")<EventStore, EventStoreApi>() {}
 
 function shouldTightenDir(dir: string, createdByUs: boolean): boolean {
   if (createdByUs) return true;
@@ -320,10 +314,6 @@ export function createSqliteEventStore(dbPath: string): EventStoreApi {
   );
   const selEvents = db.prepare(
     "SELECT id, kind, space_key, summary, payload_json, device_id, port_kind, is_private, created_at FROM events ORDER BY id DESC LIMIT ?"
-  );
-  const selNote = db.prepare("SELECT text FROM pinned_notes WHERE space_key = ?");
-  const upsNote = db.prepare(
-    "INSERT INTO pinned_notes (space_key, text, updated_at) VALUES (?, ?, ?) ON CONFLICT(space_key) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at"
   );
   const selChecklist = db.prepare(
     "SELECT space_key, feed_hash, items_json, source, updated_at FROM checklist_cache WHERE space_key = ? AND feed_hash = ?"
@@ -511,15 +501,6 @@ export function createSqliteEventStore(dbPath: string): EventStoreApi {
             : Number(r.is_private) !== 0,
         createdAt: Number(r.created_at),
       }));
-    },
-
-    getNote(spaceKey) {
-      const row = selNote.get(spaceKey) as Record<string, unknown> | undefined;
-      return row ? String(row.text) : "";
-    },
-
-    setNote(spaceKey, text) {
-      upsNote.run(spaceKey, text, Date.now());
     },
 
     getChecklistCache(spaceKey, feedHash) {
@@ -764,11 +745,6 @@ export function createSqliteEventStore(dbPath: string): EventStoreApi {
       return rows.map(mapQueueRecord);
     },
 
-    getQueuedPrompt(spaceKey, id) {
-      const row = selQueueOne.get(spaceKey, id) as Record<string, unknown> | undefined;
-      return row ? mapQueueItem(row) : null;
-    },
-
     enqueuePrompt(item, meta = {}) {
       insQueueItem.run(
         item.id,
@@ -818,12 +794,3 @@ export function createSqliteEventStore(dbPath: string): EventStoreApi {
     },
   };
 }
-
-export const EventStoreLive = (dbPath: string) =>
-  Layer.scoped(
-    EventStore,
-    Effect.acquireRelease(
-      Effect.sync(() => createSqliteEventStore(dbPath)),
-      (store) => Effect.sync(() => store.close())
-    )
-  );

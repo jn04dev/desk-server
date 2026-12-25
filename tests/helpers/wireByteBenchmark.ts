@@ -39,13 +39,8 @@ import {
 export {
   listenHttpServer,
   measureHttpEndpoint,
-  measureSingleHttpGet,
   openInstrumentedWs,
   ServerSocketTracker,
-  type HttpEndpointBenchmark,
-  type HttpWireMeasurement,
-  type InstrumentedWsClient,
-  type SocketSnapshot,
 } from "./wireSocketMeter.js";
 
 export interface NbrBenchmarkReport {

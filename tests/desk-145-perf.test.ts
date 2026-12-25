@@ -52,7 +52,6 @@ import {
   TERMINAL_WS_ACTIVE_WINDOW_MS,
   TERMINAL_WS_IDLE_POLL_MS,
   TERMINAL_WS_POST_INPUT_ECHO_MS,
-  TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS,
   type DeskServerHandle,
   type HerdrAdapterApi,
 } from "@desk-v2/server";
@@ -858,7 +857,7 @@ describe("Desk v1.4.5 Perf (Track 2 — desk-server)", () => {
     });
   });
 
-  describe("4. Stable updatedAt in herdr & deflate level 1", () => {
+  describe("4. Stable updatedAt in herdr", () => {
     it("carries forward pane.updatedAt and space.updatedAt when semantic fields are unchanged and updates them on change", () => {
       const baseSpace = makeSpace("athena", makeFeed("athena", 2, 40), 1_797_000_000_000);
       const basePane: Pane = baseSpace.panes[0]!;
@@ -882,10 +881,6 @@ describe("Desk v1.4.5 Perf (Track 2 — desk-server)", () => {
       expect(resolveStableSpaceUpdatedAt(baseSpace, changedSpace, 1_797_000_050_000)).toBe(
         1_797_000_050_000
       );
-    });
-
-    it("configures TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS at zlib level 1", () => {
-      expect(TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS.zlibDeflateOptions?.level).toBe(1);
     });
   });
 });

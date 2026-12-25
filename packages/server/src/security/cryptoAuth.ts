@@ -99,12 +99,6 @@ interface StoredChallenge {
   readonly authenticated: boolean;
 }
 
-interface StoredSession {
-  readonly deviceId: string;
-  readonly deviceKeyHash: string;
-  readonly expiresAt: number;
-}
-
 export type SessionTokenLookupResult =
   | { readonly status: "valid"; readonly device: PairedDevice; readonly expiresAt: number }
   | { readonly status: "expired" }
@@ -138,7 +132,6 @@ export interface HardwareAuthController {
     readonly paths: ReadonlyArray<string>;
   }) => BiometricStepUpResult;
 
-  readonly deviceHasBiometricKey: (deviceId: string | null) => boolean;
   readonly revokeDevice: (deviceId: string) => void;
   readonly prune: () => void;
 }
@@ -368,12 +361,6 @@ export function createHardwareAuthController(opts: {
         };
       }
       return { ok: true, verified: true };
-    },
-
-    deviceHasBiometricKey(deviceId) {
-      if (!deviceId) return false;
-      const dev = getActiveDevice(deviceId);
-      return Boolean(dev?.biometricPublicKey);
     },
 
     revokeDevice(deviceId) {

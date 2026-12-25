@@ -94,10 +94,3 @@ export const MasterFilePinRequest = Schema.Struct({
   label: Schema.optional(Schema.String.pipe(Schema.maxLength(MASTER_FILE_MAX_PIN_LABEL_CHARS))),
 });
 export type MasterFilePinRequest = typeof MasterFilePinRequest.Type;
-
-export const MasterFilePinResponse = Schema.Struct({
-  ok: Schema.Literal(true),
-  pin: MasterFilePin,
-  pins: Schema.Array(MasterFilePin),
-});
-export type MasterFilePinResponse = typeof MasterFilePinResponse.Type;

@@ -20,7 +20,7 @@ import {
   makeSecurityGuard,
   makeVoiceService,
   normalizePermissionPromptFingerprint,
-  parseAgentGetStatus,
+  parseAgentGetInfo,
   resolveOptionSelection,
   resolvePermissionInput,
   ROUTER_AGY_VOICE_ERROR,
@@ -286,18 +286,18 @@ describe("Fix 1: Reliable Permission Confirmation (resolveOptionSelection + post
 
     // Parses real Herdr `agent get` shape
     expect(
-      parseAgentGetStatus(
+      parseAgentGetInfo(
         JSON.stringify({
           id: "cli:agent:get",
           result: { agent: { pane_id: "wF1:p1", agent: "claude", agent_status: "blocked" } },
           type: "agent_info",
         })
-      )
+      ).status
     ).toBe("blocked");
     expect(
-      parseAgentGetStatus(JSON.stringify({ result: { agent: { agent_status: "done" } } }))
+      parseAgentGetInfo(JSON.stringify({ result: { agent: { agent_status: "done" } } })).status
     ).toBe("idle");
-    expect(parseAgentGetStatus("not-json")).toBeNull();
+    expect(parseAgentGetInfo("not-json").status).toBeNull();
 
     // Fallback enter safety: strictly fail-closed unless post-send screen explicitly highlights the exact chosen non-deny digit
     expect(isDigitFallbackEnterSafe("1", unhighlightedCodexMenu, "codex")).toBe(false);

@@ -164,21 +164,6 @@ export const AgendaReconcileRequest = Schema.Struct({
 });
 export type AgendaReconcileRequest = typeof AgendaReconcileRequest.Type;
 
-export const AgendaMutationResponse = Schema.Struct({
-  ok: Schema.Boolean,
-  item: Schema.optional(AgendaItem),
-  created: Schema.optional(Schema.Boolean),
-  changed: Schema.optional(Schema.Boolean),
-  skippedByUserOverride: Schema.optional(Schema.Boolean),
-  skippedTombstoned: Schema.optional(Schema.Boolean),
-  protectedFields: Schema.optional(Schema.Array(Schema.String)),
-  removedIds: Schema.optional(Schema.Array(Schema.String)),
-  agenda: Schema.optional(AgendaSummary),
-  locked: Schema.optional(Schema.Boolean),
-  error: Schema.optional(Schema.String),
-});
-export type AgendaMutationResponse = typeof AgendaMutationResponse.Type;
-
 export const AgendaReconcileResponse = Schema.Struct({
   ok: Schema.Boolean,
   created: Schema.Number,

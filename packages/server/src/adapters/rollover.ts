@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { Context, Effect, Layer } from "effect";
+import { Effect } from "effect";
 import type { RolloverCandidate, RolloverRequest, RolloverResponse, Space } from "@desk-v2/schema";
 import {
   debugCatch,
@@ -33,34 +33,12 @@ export interface RolloverAdapterApi {
   readonly triggerHandover: (req: RolloverRequest, ownerSpace?: Space) => Effect.Effect<RolloverResponse>;
 }
 
-export class RolloverAdapter extends Context.Tag("@desk-v2/RolloverAdapter")<
-  RolloverAdapter,
-  RolloverAdapterApi
->() {}
-
 function slug(label: string): string {
   return label
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
-}
-
-/**
- * Convert an arbitrary human label into a strictly valid Herdr lowercase slug
- * matching ^[a-z][a-z0-9_-]{0,31}$ (or null if no usable characters exist).
- */
-export function toValidHerdrLabel(raw: string): string | null {
-  const cleaned = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^[-_]+|[-_]+$/g, "");
-  if (!cleaned) return null;
-  const prefixed = /^[a-z]/.test(cleaned) ? cleaned : `s-${cleaned}`;
-  const bounded = prefixed.slice(0, 32).replace(/[-_]+$/g, "");
-  return HERDR_LABEL_RE.test(bounded) ? bounded : null;
 }
 
 function realpathWithMissingTail(absTarget: string): string {
@@ -683,6 +661,3 @@ export function makeRolloverAdapter(opts: {
     },
   };
 }
-
-export const RolloverAdapterLive = (opts: Parameters<typeof makeRolloverAdapter>[0]) =>
-  Layer.succeed(RolloverAdapter, makeRolloverAdapter(opts));

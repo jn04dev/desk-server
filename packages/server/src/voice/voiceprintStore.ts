@@ -313,7 +313,6 @@ export interface VoiceprintStoreApi {
   readonly getSettings: () => VoiceprintSettings;
   readonly getConditionSummaries: () => ReadonlyArray<VoiceprintConditionSummary>;
   readonly hasEnrolledConditions: () => boolean;
-  readonly getEmbeddingDim: () => number | null;
   readonly updateSettings: (patch: {
     readonly mode?: unknown;
     readonly allowOwnerInterrupt?: unknown;
@@ -408,11 +407,6 @@ export function createVoiceprintStore(opts: {
     hasEnrolledConditions() {
       syncFromDisk();
       return enrolledCount() > 0;
-    },
-
-    getEmbeddingDim() {
-      syncFromDisk();
-      return getExistingDim();
     },
 
     updateSettings(patch) {

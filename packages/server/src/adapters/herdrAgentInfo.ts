@@ -63,7 +63,3 @@ export function parseAgentGetInfo(stdout: string): {
     return { status: null, stateSeq: null };
   }
 }
-
-export function parseAgentGetStatus(stdout: string): PaneStatus | null {
-  return parseAgentGetInfo(stdout).status;
-}

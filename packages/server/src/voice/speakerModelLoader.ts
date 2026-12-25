@@ -431,8 +431,6 @@ export function createSherpaSpeakerEmbeddingProvider(opts: {
   let worker: Worker | null = null;
   let ready = false;
   let modelAvailable = false;
-  let verifiedModelPath: string | null = null;
-  let verifiedModelHash: string | null = null;
   let activeSnapshotPath: string | null = null;
   let diagnostic: string | null = null;
   let lastLoggedDiagnostic: string | null = null;
@@ -506,8 +504,6 @@ export function createSherpaSpeakerEmbeddingProvider(opts: {
 
     if (!foundPath || !foundHash) {
       modelAvailable = false;
-      verifiedModelPath = null;
-      verifiedModelHash = null;
       diagnostic = lastErr;
       lastFailureAt = nowMs();
       logDiag(lastErr, { candidatesChecked: candidates.length }, "warn");
@@ -525,8 +521,6 @@ export function createSherpaSpeakerEmbeddingProvider(opts: {
       return false;
     }
 
-    verifiedModelPath = foundPath;
-    verifiedModelHash = foundHash;
     modelAvailable = true;
     diagnostic = null;
     return true;

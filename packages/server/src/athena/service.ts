@@ -13,7 +13,6 @@ import {
   safeParseJson,
 } from "./briefStore.js";
 import {
-  ATHENA_PRIVACY_VERSION,
   isAthenaPathDenied,
   parseAthenaHandle,
 } from "./queryPlanner.js";

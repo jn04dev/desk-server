@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { Context, Data, Effect, Layer } from "effect";
+import { Data, Effect } from "effect";
 import { TICKET_PREFIX, VOICE_SUBPROTOCOL } from "@desk-v2/schema";
 import type { TailnetConfig } from "../config.js";
 
@@ -313,11 +313,6 @@ export interface SecurityGuardApi {
     expectedTokenHash?: string | null
   ) => boolean;
 }
-
-export class SecurityGuard extends Context.Tag("@desk-v2/SecurityGuard")<
-  SecurityGuard,
-  SecurityGuardApi
->() {}
 
 export function makeSecurityGuard(opts: {
   localPort: number;
@@ -645,10 +640,3 @@ export function makeSecurityGuard(opts: {
     },
   };
 }
-
-export const SecurityGuardLive = (opts: {
-  localPort: number;
-  devOrigins: ReadonlyArray<string>;
-  tailnet: TailnetConfig;
-  requireHardwareKeys?: boolean;
-}) => Layer.succeed(SecurityGuard, makeSecurityGuard(opts));

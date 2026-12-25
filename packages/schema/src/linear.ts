@@ -77,19 +77,6 @@ export const LinearStageIssueRequest = Schema.Struct({
 });
 export type LinearStageIssueRequest = typeof LinearStageIssueRequest.Type;
 
-export const LinearStageIssueResponse = Schema.Struct({
-  ok: Schema.Boolean,
-  issueId: Schema.optional(Schema.String),
-  identifier: Schema.optional(Schema.String),
-  teamKey: Schema.optional(Schema.String),
-  action: Schema.optional(LinearStagingAction),
-  stateName: Schema.optional(Schema.String),
-  stateType: Schema.optional(Schema.String),
-  labels: Schema.optional(Schema.Array(Schema.String)),
-  error: Schema.optional(Schema.String),
-});
-export type LinearStageIssueResponse = typeof LinearStageIssueResponse.Type;
-
 export const LinearProject = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
