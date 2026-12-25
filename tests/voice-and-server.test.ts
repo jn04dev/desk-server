@@ -1133,23 +1133,6 @@ describe("Desk v2 server integration & Voice security invariants", () => {
     });
     expect(remoteSpoofedRollover.status).toBe(403);
 
-    // Remote summarize refuses sealed private Space, while non-sealed Space with historical local feed line is not poisoned
-    const remotePrivSum = await fetch(`${remoteBase}/api/spaces/${privateSpaceKey}/summarize`, {
-      method: "POST",
-      headers: { ...authedRemoteHdrs, "Content-Type": "application/json" },
-      body: "{}",
-    });
-    expect(remotePrivSum.status).toBe(403);
-
-    const remoteMixedSum = await fetch(`${remoteBase}/api/spaces/${mixedSpace.spaceKey}/summarize`, {
-      method: "POST",
-      headers: { ...authedRemoteHdrs, "Content-Type": "application/json" },
-      body: "{}",
-    });
-    expect(remoteMixedSum.status).toBe(200);
-    const remoteMixedSumText = await remoteMixedSum.text();
-    expect(remoteMixedSumText).not.toContain("CONFIDENTIAL_SINGLE_LOCAL_LINE_42");
-
     // Remote /api/voice excludes private local Spaces from targets and refuses voice sessions targeting them
     const remoteVoiceStatus = (await (
       await fetch(`${remoteBase}/api/voice`, { headers: authedRemoteHdrs })

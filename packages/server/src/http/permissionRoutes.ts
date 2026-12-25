@@ -216,7 +216,7 @@ export function registerPermissionRoutes(
             delivered: false,
             paneId: resolvedPaneId,
             refused: true,
-            error: "Private local permission prompts require local access or Face ID unlock.",
+            error: "Private local permission prompts require local access.",
           },
           403
         );
@@ -375,7 +375,7 @@ export function registerPermissionRoutes(
               return {
                 ok: false as const,
                 status: 403,
-                error: "Private local permission prompts require local access or Face ID unlock.",
+                error: "Private local permission prompts require local access.",
               };
             }
             return { ok: true as const };

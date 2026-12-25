@@ -10,10 +10,7 @@ import { DEFAULT_LINEAR_TEAM_KEY, type LocalLockMode, type VoiceEngineKind } fro
 import {
   createSecuritySettingsController,
   DEFAULT_LOCAL_LOCK_MODE,
-  isValidLocalLockMode,
-  persistLocalLockMode,
   resolveSecurityAndPrivacyConfig,
-  type LocalLockModeChangeEvent,
   type SecuritySettingsController,
 } from "./configPersistence.js";
 import { debugCatch, refuseControlChars } from "./privacy.js";
@@ -21,9 +18,6 @@ import { debugCatch, refuseControlChars } from "./privacy.js";
 export {
   createSecuritySettingsController,
   DEFAULT_LOCAL_LOCK_MODE,
-  isValidLocalLockMode,
-  persistLocalLockMode,
-  type LocalLockModeChangeEvent,
   type SecuritySettingsController,
 };
 

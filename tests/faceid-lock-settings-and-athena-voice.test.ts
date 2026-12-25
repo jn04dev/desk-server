@@ -4,7 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { Effect } from "effect";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { EMPTY_FLEET_TELEMETRY, type DeskSnapshot, type Space } from "@desk-v2/schema";
 import {
@@ -22,9 +22,7 @@ import {
   makeRolloverAdapter,
   makeSecurityGuard,
   makeVoiceService,
-  persistLocalLockMode,
   redactSnapshotForRemote,
-  REMOTE_REDACTED_DECISION_TEXT,
   REMOTE_REDACTED_FEED_TEXT,
   spaceKey,
   validateNativeCliTarget,
@@ -347,63 +345,48 @@ process.stdout.write(JSON.stringify(snap));
 });
 
 describe("Config Defaults, Atomic Persistence & Client-Core", () => {
-  it("defaults localLockMode to off and shareableAthenaHome to true, rejects invalid values, and persists atomically (0600) without clobbering unrelated fields", async () => {
+  it("ignores a stored Face ID lock mode from any older config or env, keeps the rest of the config, and defaults shareableAthenaHome to true", async () => {
     const dir = makeTempDir("desk-v2-sec-cfg-");
-    const fresh = await Effect.runPromise(loadConfig({ stateDir: dir, deskV1StateDir: dir }));
+    const load = () => Effect.runPromise(loadConfig({ stateDir: dir, deskV1StateDir: dir }));
+    const fresh = await load();
     expect(fresh.security?.localLockMode).toBe("off");
     expect(fresh.privacy?.shareableAthenaHome).toBe(true);
 
-    // Write config with unrelated fields + snake_case legacy field
-    const cfgPath = path.join(dir, "config.json");
-    fs.writeFileSync(
-      cfgPath,
-      JSON.stringify(
-        {
-          userName: "Alice",
-          tailnet: { enabled: true, host: "desk.example.ts.net" },
-          security: { requireHardwareKeys: true, local_lock_mode: "background" },
-          features: { vaultBackup: true },
-        },
-        null,
-        2
-      ),
-      { mode: 0o600 }
-    );
-
-    persistLocalLockMode(dir, "off");
-    const st = fs.statSync(cfgPath);
-    expect(st.mode & 0o777).toBe(0o600);
-    const saved = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
-    expect(saved.userName).toBe("Alice");
-    expect((saved.features as { vaultBackup: boolean }).vaultBackup).toBe(true);
-    expect((saved.security as Record<string, unknown>).requireHardwareKeys).toBe(true);
-    expect((saved.security as Record<string, unknown>).localLockMode).toBe("off");
-    expect((saved.security as Record<string, unknown>).local_lock_mode).toBeUndefined();
-
-    const reloaded = await Effect.runPromise(loadConfig({ stateDir: dir, deskV1StateDir: dir }));
-    expect(reloaded.security?.localLockMode).toBe("off");
-
-    // Rejects invalid localLockMode and non-boolean shareableAthenaHome
-    const badDir = makeTempDir("desk-v2-bad-sec-");
-    fs.writeFileSync(path.join(badDir, "config.json"), JSON.stringify({ security: { localLockMode: "never" } }));
-    const badMode = await Effect.runPromise(loadConfig({ stateDir: badDir, deskV1StateDir: badDir }).pipe(Effect.either));
-    expect(badMode._tag).toBe("Left");
-
-    fs.writeFileSync(path.join(badDir, "config.json"), JSON.stringify({ privacy: { shareableAthenaHome: "yes" } }));
-    const badAthena = await Effect.runPromise(loadConfig({ stateDir: badDir, deskV1StateDir: badDir }).pipe(Effect.either));
-    expect(badAthena._tag).toBe("Left");
-
-    // Astra HIGH #2: Persisted tighter lock mode in config.json MUST NOT be overridden by DESK_LOCAL_LOCK_MODE=off on restart
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const prevEnvLock = process.env.DESK_LOCAL_LOCK_MODE;
-    process.env.DESK_LOCAL_LOCK_MODE = "off";
     try {
-      persistLocalLockMode(dir, "background");
-      const reloadedWithEnv = await Effect.runPromise(loadConfig({ stateDir: dir, deskV1StateDir: dir }));
-      expect(reloadedWithEnv.security?.localLockMode).toBe("background");
+      // Every shape an older server could have written, plus junk that used to stop startup
+      for (const lock of [
+        { localLockMode: "background" },
+        { localLockMode: "timeout_15m" },
+        { local_lock_mode: "background" },
+        { localLockMode: "never" },
+        { localLockMode: null },
+      ]) {
+        const raw = JSON.stringify({ security: { requireHardwareKeys: true, ...lock }, features: { vaultBackup: true } });
+        fs.writeFileSync(path.join(dir, "config.json"), raw);
+        const loaded = await load();
+        expect(loaded.security).toEqual({ requireHardwareKeys: true, localLockMode: "off" });
+        expect(loaded.features?.vaultBackup).toBe(true);
+        expect(fs.readFileSync(path.join(dir, "config.json"), "utf8")).toBe(raw);
+      }
+      expect(warn).toHaveBeenCalledTimes(3);
+
+      fs.writeFileSync(path.join(dir, "config.json"), "{}");
+      process.env.DESK_LOCAL_LOCK_MODE = "background";
+      expect((await load()).security?.localLockMode).toBe("off");
+      expect(warn).toHaveBeenCalledTimes(4);
     } finally {
+      warn.mockRestore();
       if (prevEnvLock === undefined) delete process.env.DESK_LOCAL_LOCK_MODE;
       else process.env.DESK_LOCAL_LOCK_MODE = prevEnvLock;
     }
+
+    // Rejects non-boolean shareableAthenaHome
+    const badDir = makeTempDir("desk-v2-bad-sec-");
+    fs.writeFileSync(path.join(badDir, "config.json"), JSON.stringify({ privacy: { shareableAthenaHome: "yes" } }));
+    const badAthena = await Effect.runPromise(loadConfig({ stateDir: badDir, deskV1StateDir: badDir }).pipe(Effect.either));
+    expect(badAthena._tag).toBe("Left");
 
     // Astra R3 HIGH #6: privacy override supplying roots without shareableAthenaHome MUST preserve persisted opt-out (false)
     const optOutDir = makeTempDir("desk-v2-optout-");
@@ -419,29 +402,17 @@ describe("Config Defaults, Atomic Persistence & Client-Core", () => {
       })
     );
     expect(overriddenWithPersistedOptOut.privacy?.shareableAthenaHome).toBe(false);
-
-    // Refuses symlinked config.json
-    const symDir = makeTempDir("desk-v2-sym-cfg-");
-    const outsideTarget = path.join(dir, "outside.json");
-    fs.writeFileSync(outsideTarget, JSON.stringify({ untouched: true }));
-    fs.symlinkSync(outsideTarget, path.join(symDir, "config.json"));
-    expect(() => persistLocalLockMode(symDir, "off")).toThrow();
-    expect(JSON.parse(fs.readFileSync(outsideTarget, "utf8"))).toEqual({ untouched: true });
   });
 
-  it("maintains restart-safe monotonic epoch-ms policy revision in createSecuritySettingsController", async () => {
-    const ctrlA = createSecuritySettingsController({ initialMode: "background" });
-    const firstRev = ctrlA.getRevision();
-    const updatedA = ctrlA.updateLocalLockMode("off");
-    expect(updatedA.revision).toBeGreaterThan(firstRev);
+  it("keeps the security revision from going backwards across restarts", async () => {
+    const before = createSecuritySettingsController().getRevision();
     await new Promise((r) => setTimeout(r, 5));
-    const ctrlAfterRestart = createSecuritySettingsController({ initialMode: "off" });
-    expect(ctrlAfterRestart.getRevision()).toBeGreaterThanOrEqual(updatedA.revision);
+    expect(createSecuritySettingsController().getRevision()).toBeGreaterThan(before);
   });
 });
 
-describe("Lean Security & Lock Mode Backward Compatibility", () => {
-  it("reports requireBiometricStepUp:false, allows zero-friction paired remote operations & ATHENA rollover (even with historical local:true feed rows), preserves lock-mode toggle/tighten revocation, and keeps sealed Voice/files/DESK/shell-escape hard-blocks intact", async () => {
+describe("Lean Security & Retired Lock Backward Compatibility", () => {
+  it("reports requireBiometricStepUp:false, allows zero-friction paired remote operations & ATHENA rollover (even with historical local:true feed rows), refuses to switch the retired lock on, and keeps sealed Voice/files/DESK/shell-escape hard-blocks intact", async () => {
     const dir = makeTempDir("desk-v2-lockmode-e2e-");
     const previewRoot = path.join(dir, "preview");
     const sealedPreviewDir = path.join(previewRoot, "08 Personal", "Health");
@@ -696,10 +667,7 @@ describe("Lean Security & Lock Mode Backward Compatibility", () => {
       })
     );
     const hardwareAuth = createHardwareAuthController({ store, requireHardwareKeys: false });
-    const securitySettings = createSecuritySettingsController({
-      initialMode: "background",
-      persist: (mode) => persistLocalLockMode(dir, mode),
-    });
+    const securitySettings = createSecuritySettingsController();
     const guard = makeSecurityGuard({ localPort: 0, devOrigins: [], tailnet: cfg.tailnet });
     const filePreview = createFilePreviewService({ allowedRoots: [previewRoot], homeDir: dir });
 
@@ -825,36 +793,20 @@ describe("Lean Security & Lock Mode Backward Compatibility", () => {
       (await rawHttpRequest(remotePort, "PATCH", "/api/settings/security", baseRemote, { localLockMode: "off" })).status
     ).toBe(403);
 
-    // 2. When explicitly started in "background" mode, sealed Spaces/decisions/files are locked on remote,
-    // and requireBiometricStepUp is always false under Lean Security
+    // 2. Older apps can still read the security state, on both ports
     const secGet = await rawHttpRequest(remotePort, "GET", "/api/settings/security", phoneHdrs);
     expect(secGet.status).toBe(200);
-    expect(secGet.json).toMatchObject({ ok: true, localLockMode: "background", requireBiometricStepUp: false });
-    const rev1 = (secGet.json as { revision: number }).revision;
-    expect(typeof rev1).toBe("number");
-    expect(rev1).toBeGreaterThan(0);
+    expect(secGet.json).toMatchObject({ ok: true, localLockMode: "off", requireBiometricStepUp: false });
+    const revision = (secGet.json as { revision: number }).revision;
+    expect(revision).toBeGreaterThan(0);
 
-    const lockedSnap = (await rawHttpRequest(remotePort, "GET", "/api/snapshot", phoneHdrs)).json as DeskSnapshot;
-    expect(lockedSnap.security).toMatchObject({ localLockMode: "background", requireBiometricStepUp: false });
-    expect(lockedSnap.spaces.find((s) => s.spaceKey === privSpaceKey)?.feed[0]?.text).toBe(REMOTE_REDACTED_FEED_TEXT);
-    expect(lockedSnap.decisions[0]?.question).toBe(REMOTE_REDACTED_DECISION_TEXT);
-    expect(
-      (await rawHttpRequest(remotePort, "POST", "/api/files/resolve", phoneHdrs, { path: previewFile })).status
-    ).toBe(403);
-    expect(
-      (
-        await rawHttpRequest(remotePort, "POST", "/api/decide", phoneHdrs, {
-          decisionId: "DEC-PRIV-1",
-          answer: "Yes",
-          requestId: "d-locked",
-        })
-      ).status
-    ).toBe(403);
+    const firstSnap = (await rawHttpRequest(remotePort, "GET", "/api/snapshot", phoneHdrs)).json as DeskSnapshot;
+    expect(firstSnap.security).toEqual({ localLockMode: "off", requireBiometricStepUp: false, revision });
 
-    // Even while locked, ATHENA (with historical local:true feed row) stays in rolloverCandidates,
+    // ATHENA (with historical local:true feed row) stays in rolloverCandidates,
     // succeeds on remote Roll Over, and succeeds on Live Voice!
-    expect(lockedSnap.rolloverCandidates.some((c) => c.workspaceId === "w2D" && c.label === "ATHENA")).toBe(true);
-    expect(lockedSnap.rolloverCandidates.some((c) => c.workspaceId === "w9P")).toBe(false);
+    expect(firstSnap.rolloverCandidates.some((c) => c.workspaceId === "w2D" && c.label === "ATHENA")).toBe(true);
+    expect(firstSnap.rolloverCandidates.some((c) => c.workspaceId === "w9P")).toBe(false);
 
     const athenaRollover = await rawHttpRequest(remotePort, "POST", "/api/rollover", phoneHdrs, {
       workspaceId: "w2D",
@@ -890,43 +842,31 @@ describe("Lean Security & Lock Mode Backward Compatibility", () => {
       ).status
     ).toBe(403);
 
-    // Connect a persistent remote push WS while locked (no X-Desk-Local-Unlock)
     const pushWs = new WebSocket(`ws://127.0.0.1:${remotePort}/api/ws`, { headers: phoneHdrs });
     cleanups.push(() => pushWs.close());
-    const firstPush = await waitForWsMessage(pushWs, (m) => m.type === "snapshot");
-    expect((firstPush.snapshot as DeskSnapshot).security?.localLockMode).toBe("background");
+    const firstPush = (await waitForWsMessage(pushWs, (m) => m.type === "snapshot")).snapshot as DeskSnapshot;
+    expect(firstPush.security?.localLockMode).toBe("off");
+    expect(firstPush.spaces.find((s) => s.spaceKey === privSpaceKey)?.feed[0]?.text).toBe("SUPER SECRET TAX MESSAGE");
+
+    // 3. No caller can switch the retired lock on. Confirming "off" still succeeds, for older apps.
+    for (const [port, hdrs] of [
+      [remotePort, phoneHdrs],
+      [remotePort, cookieHdrs],
+      [localPort, localHdrs],
+    ] as const) {
+      for (const localLockMode of ["timeout_15m", "background"]) {
+        const refused = await rawHttpRequest(port, "PATCH", "/api/settings/security", hdrs, { localLockMode });
+        expect(refused.status).toBe(409);
+        expect(refused.json).toMatchObject({ ok: false, localLockMode: "off", requireBiometricStepUp: false, revision });
+      }
+      const confirmed = await rawHttpRequest(port, "PATCH", "/api/settings/security", hdrs, { localLockMode: "off" });
+      expect(confirmed.status).toBe(200);
+      expect(confirmed.json).toEqual({ ok: true, localLockMode: "off", requireBiometricStepUp: false, revision });
+    }
     expect(
-      (firstPush.snapshot as DeskSnapshot).spaces.find((s) => s.spaceKey === privSpaceKey)?.feed[0]?.text
-    ).toBe(REMOTE_REDACTED_FEED_TEXT);
-
-    // 3. Switching to "off" remotely works cleanly WITHOUT biometric step-up, persists, logs audit, and broadcasts live WS snapshot!
-    const nextSnapAfterOff = waitForWsMessage(
-      pushWs,
-      (m) => m.type === "snapshot" && (m.snapshot as DeskSnapshot).security?.localLockMode === "off"
-    );
-    const weakenOk = await rawHttpRequest(remotePort, "PATCH", "/api/settings/security", phoneHdrs, {
-      localLockMode: "off",
-    });
-    expect(weakenOk.status).toBe(200);
-    const rev2 = (weakenOk.json as { revision: number }).revision;
-    expect(rev2).toBeGreaterThan(rev1);
-    expect(weakenOk.json).toMatchObject({ ok: true, localLockMode: "off", requireBiometricStepUp: false, revision: rev2 });
-    expect((await rawHttpRequest(localPort, "GET", "/api/settings/security", localHdrs)).json).toMatchObject({
-      ok: true,
-      localLockMode: "off",
-      requireBiometricStepUp: false,
-      revision: rev2,
-    });
-    const persistedJson = JSON.parse(fs.readFileSync(path.join(dir, "config.json"), "utf8")) as {
-      security: { localLockMode: string };
-    };
-    expect(persistedJson.security.localLockMode).toBe("off");
-
-    const wsUnlockedSnap = (await nextSnapAfterOff).snapshot as DeskSnapshot;
-    expect(wsUnlockedSnap.spaces.find((s) => s.spaceKey === privSpaceKey)?.feed[0]?.text).toBe(
-      "SUPER SECRET TAX MESSAGE"
-    );
-    expect(wsUnlockedSnap.decisions[0]?.question).toBe("Approve private tax filing?");
+      (await rawHttpRequest(remotePort, "PATCH", "/api/settings/security", phoneHdrs, { localLockMode: "never" })).status
+    ).toBe(400);
+    expect(fs.existsSync(path.join(dir, "config.json"))).toBe(false);
 
     // 4. Under localLockMode === "off", authenticated phone accesses Spaces, feed, non-sealed files,
     // decisions, terminal input, "always" approvals, and Space lifecycle WITHOUT biometric or local-unlock headers
@@ -1034,86 +974,25 @@ describe("Lean Security & Lock Mode Backward Compatibility", () => {
     termWs.send(JSON.stringify({ type: "input", keys: ["ctrl+c"] }));
     expect((await wsInputNoBioPromise).ok).toBe(true);
 
-    // Also mint an explicit local-unlock token while mode is "off" (without biometric headers) to prove tightening revokes it too
+    // 5. Older apps can still unlock and lock: a token is issued, and locking closes the private terminal (4403)
     const explicitUnlock = await rawHttpRequest(remotePort, "POST", "/api/local-unlock", phoneHdrs, {});
     expect(explicitUnlock.status).toBe(200);
-    const explicitUnlockToken = (explicitUnlock.json as { localUnlockToken: string }).localUnlockToken;
-
-    // 5. Tightening from "off" -> "timeout_15m" immediately revokes unlock tokens,
-    // closes private terminal WS (4403), invalidates file preview token (403), and broadcasts redacted WS snapshot!
+    expect(typeof (explicitUnlock.json as { localUnlockToken: string }).localUnlockToken).toBe("string");
     const termClosed = new Promise<number>((resolve) => termWs.once("close", (code) => resolve(code)));
-    const nextSnapAfterTighten = waitForWsMessage(
-      pushWs,
-      (m) => m.type === "snapshot" && (m.snapshot as DeskSnapshot).security?.localLockMode === "timeout_15m"
-    );
-
-    const tightenRes = await rawHttpRequest(remotePort, "PATCH", "/api/settings/security", phoneHdrs, {
-      localLockMode: "timeout_15m",
-    });
-    expect(tightenRes.status).toBe(200);
-    const rev3 = (tightenRes.json as { revision: number }).revision;
-    expect(rev3).toBeGreaterThan(rev2);
-    expect(tightenRes.json).toMatchObject({ ok: true, localLockMode: "timeout_15m", requireBiometricStepUp: false, revision: rev3 });
+    const lock = await rawHttpRequest(remotePort, "DELETE", "/api/local-unlock", phoneHdrs);
+    expect(lock.json).toEqual({ ok: true, locked: true });
     expect(await termClosed).toBe(4403);
 
-    const redactedAfterTighten = (await nextSnapAfterTighten).snapshot as DeskSnapshot;
-    expect(redactedAfterTighten.spaces.find((s) => s.spaceKey === privSpaceKey)?.feed[0]?.text).toBe(
-      REMOTE_REDACTED_FEED_TEXT
-    );
+    // Locking does not lock the phone out: with no unlock screen, private Spaces must stay readable
+    const afterLock = (await rawHttpRequest(remotePort, "GET", "/api/snapshot", phoneHdrs)).json as DeskSnapshot;
+    expect(afterLock.spaces.find((s) => s.spaceKey === privSpaceKey)?.feed[0]?.text).toBe("SUPER SECRET TAX MESSAGE");
 
-    // Explicit unlock token minted before tighten is immediately revoked
-    const snapWithOldToken = (
-      await rawHttpRequest(remotePort, "GET", "/api/snapshot", {
-        ...phoneHdrs,
-        "X-Desk-Local-Unlock": explicitUnlockToken,
-      })
-    ).json as DeskSnapshot;
-    expect(snapWithOldToken.spaces.find((s) => s.spaceKey === privSpaceKey)?.feed[0]?.text).toBe(
-      REMOTE_REDACTED_FEED_TEXT
-    );
-
-    // Previously issued file preview capability URL immediately returns 403 locked
-    expect((await rawHttpRequest(remotePort, "GET", fileViewUrl, baseRemote)).status).toBe(403);
-
-    // Also verify: (a) cookie-authenticated remote session CANNOT weaken localLockMode to "off" (403),
-    // while a paired Bearer device CAN cycle off -> tighten -> off without resurrecting pre-tighten fileViewUrl, AND
-    // (b) revoking a device while localLockMode === "off" immediately invalidates its new file preview URL (403)
-    expect(
-      (
-        await rawHttpRequest(remotePort, "PATCH", "/api/settings/security", cookieHdrs, {
-          localLockMode: "off",
-        })
-      ).status
-    ).toBe(403);
-    expect(
-      (
-        await rawHttpRequest(remotePort, "PATCH", "/api/settings/security", phoneHdrs, {
-          localLockMode: "off",
-        })
-      ).status
-    ).toBe(200);
-    // Pre-tighten fileViewUrl stays permanently dead even after returning to "off" (Opus R2 LOW #2)
-    expect((await rawHttpRequest(remotePort, "GET", fileViewUrl, baseRemote)).status).toBe(403);
-    const offFile2 = await rawHttpRequest(remotePort, "POST", "/api/files/resolve", phoneHdrs, { path: previewFile });
-    expect(offFile2.status).toBe(200);
-    const fileViewUrl2 = (offFile2.json as { viewUrl: string }).viewUrl;
-    expect((await rawHttpRequest(remotePort, "GET", fileViewUrl2, baseRemote)).status).toBe(200);
+    // Revoking the device ends its open file preview
+    expect((await rawHttpRequest(remotePort, "GET", fileViewUrl, baseRemote)).status).toBe(200);
     expect(
       (await rawHttpRequest(localPort, "POST", `/api/devices/${hwDevice.device.id}/forget`, localHdrs)).status
     ).toBe(200);
-    expect((await rawHttpRequest(remotePort, "GET", fileViewUrl2, baseRemote)).status).toBe(403);
-
-    // Audit log recorded security_settings_updated events
-    const audit = (await rawHttpRequest(localPort, "GET", "/api/audit-log?limit=20", localHdrs)).json as {
-      ok: boolean;
-      events: Array<{ kind: string; summary: string }>;
-    };
-    expect(audit.ok).toBe(true);
-    const secEvents = audit.events.filter((e) => e.kind === "security_settings_updated");
-    expect(secEvents.length).toBe(3);
-    expect(secEvents.some((e) => e.summary.includes("from background to off"))).toBe(true);
-    expect(secEvents.some((e) => e.summary.includes("from off to timeout_15m"))).toBe(true);
-    expect(secEvents.some((e) => e.summary.includes("from timeout_15m to off"))).toBe(true);
+    expect((await rawHttpRequest(remotePort, "GET", fileViewUrl, baseRemote)).status).toBe(403);
   });
 
   it("scrubs per-row local:true feed, queuedPrompts, and artifacts on non-sealed Spaces during server remote redaction while preserving non-local rows", () => {
