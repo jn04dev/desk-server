@@ -208,12 +208,14 @@ describe("Wave 3 Private-by-Default & Second-User Portability (S4, S8, S9)", () 
     const entry = svc.lookupToken(resolved.body.token!)!;
 
     // Same-directory file allowed
-    expect(svc.resolveViewAsset(entry, "local.css").ok).toBe(true);
+    expect(svc.openViewAsset(entry, "local.css").ok).toBe(true);
     // Explicitly referenced subdirectory asset allowed
-    expect(svc.resolveViewAsset(entry, "assets/chart.png").ok).toBe(true);
+    expect(svc.openViewAsset(entry, "assets/chart.png").ok).toBe(true);
     // Unreferenced files in subdirectories BLOCKED (S9)
-    expect(svc.resolveViewAsset(entry, "other-data/internal.json")).toMatchObject({ ok: false, status: 403 });
-    expect(svc.resolveViewAsset(entry, "assets/unreferenced.txt")).toMatchObject({ ok: false, status: 403 });
+    for (const headOnly of [false, true]) {
+      expect(svc.openViewAsset(entry, "other-data/internal.json", { headOnly })).toMatchObject({ ok: false, status: 403 });
+      expect(svc.openViewAsset(entry, "assets/unreferenced.txt", { headOnly })).toMatchObject({ ok: false, status: 403 });
+    }
   });
 
   it("loads portable config-driven paths and contains zero hardcoded /Users/<name> paths in server/schema src", async () => {

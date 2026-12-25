@@ -1,30 +1,16 @@
-import { execFile } from "node:child_process";
-import os from "node:os";
-import { promisify } from "node:util";
 import {
   DEFAULT_LINEAR_TEAM_KEY,
   type LinearRoadmapSnapshot,
   type LinearStagingAction,
 } from "@desk-v2/schema";
+import { getDefaultKeychainAccount, readLinearApiKeyFromKeychain } from "./linearKeychain.js";
 import { refuseControlChars } from "../privacy.js";
 import type { LinearGraphqlFetch } from "./linearRoadmap.js";
 import { sanitizeExternalUrl, scrubLinearError } from "./linearRoadmapParser.js";
 
-const execFileAsync = promisify(execFile);
-
 export const ALLOWED_LINEAR_WRITE_TEAM_KEY = DEFAULT_LINEAR_TEAM_KEY;
 
 const LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql";
-const KEYCHAIN_SECURITY_BIN = "/usr/bin/security";
-function getDefaultKeychainAccount(): string {
-  try {
-    return os.userInfo().username.toLowerCase() || "user";
-  } catch {
-    return "user";
-  }
-}
-const KEYCHAIN_SERVICE = "linear-api-key";
-const KEYCHAIN_TIMEOUT_MS = 8_000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const RESPONSE_MAX_BYTES = 2 * 1024 * 1024;
 
@@ -256,28 +242,6 @@ class LinearWriteHttpError extends Error {
     super(message);
     this.name = "LinearWriteHttpError";
     this.status = status;
-  }
-}
-
-async function readLinearApiKeyFromKeychain(account = getDefaultKeychainAccount()): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync(
-      KEYCHAIN_SECURITY_BIN,
-      ["find-generic-password", "-a", account, "-s", KEYCHAIN_SERVICE, "-w"],
-      {
-        timeout: KEYCHAIN_TIMEOUT_MS,
-        maxBuffer: 8 * 1024,
-        encoding: "utf8",
-      }
-    );
-    const key = stdout.trim();
-    if (!key) {
-      throw new Error("Linear API key in macOS Keychain is empty.");
-    }
-    return key;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(scrubLinearError(`Could not read Linear API key: ${msg}`));
   }
 }
 

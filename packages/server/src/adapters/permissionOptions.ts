@@ -15,23 +15,20 @@ import {
   stripBoxBorder,
   type PermissionInputPlan,
 } from "./permissionKeys.js";
-import { AGY_APPROVAL_QUESTION_SOURCE } from "./agyApprovalDialogs.js";
+import {
+  CURSOR_OPTION_RE,
+  DECORATION_ONLY_LINE_RE,
+  FOOTER_HINT_RE,
+  MENU_HEADER_RE,
+  NUMBERED_OPTION_RE,
+} from "./permissionPromptPatterns.js";
 
 const MAX_OPTION_LABEL_CHARS = 120;
 const MAX_OPTION_DESC_CHARS = 200;
 const MAX_OPTIONS = 9;
 const SAFE_OPTION_KEY_RE = /^[1-9a-zA-Z]$/;
 
-const DECORATION_ONLY_LINE_RE = /^[\s─━═\-_|│┃║┌┐└┘├┤┬┴┼╭╮╰╯·•]+$/;
-const NUMBERED_OPTION_RE = /^\s*(?:([❯›>*•▸▶])\s*)?([1-9])[.)]\s+(.+)$/;
-const CURSOR_OPTION_RE = /^\s*([❯›▸▶>])\s+(.+)$/;
 const BULLET_OPTION_RE = /^\s*([•◦○●])\s+(.+)$/;
-const FOOTER_HINT_RE =
-  /esc to cancel|enter to confirm|enter confirm|enter to select|tab amend|tab to amend|↑\/↓\s*navigate|arrow keys to navigate/i;
-const PROMPT_HEADER_RE = new RegExp(
-  `${/requesting permission for:|hook\s+pretooluse\b|confirmation\s+required:|^\s*bash\s+command\b|do you want to proceed|would you like|run this command\?|allow command\?|allow access|do you trust|trust this folder|trust this workspace|waiting for user confirmation|choose an option|select an option|how would you like|mcp server\s+["“].+["”]\s+requests/.source}|${AGY_APPROVAL_QUESTION_SOURCE}`,
-  "i"
-);
 const ALLOW_OTHER_OPTION_RE =
   /\bother\b|\btell\s+(?:claude|codex|agent|me)\b|\bsomething\s+else\b|\bcustom\b|\btype\s+(?:a|your|custom)\b|\bamend\b|\bfeedback\b|\bprovide\s+instructions\b|\bdifferently\b/i;
 const ALLOW_OTHER_FOOTER_RE =
@@ -47,7 +44,7 @@ function cleanOptionText(raw: string, maxChars: number): string {
 function isDescriptionContinuation(line: string, prevRawLine: string): boolean {
   const trimmed = line.trim();
   if (!trimmed || DECORATION_ONLY_LINE_RE.test(trimmed)) return false;
-  if (FOOTER_HINT_RE.test(trimmed) || PROMPT_HEADER_RE.test(trimmed)) return false;
+  if (FOOTER_HINT_RE.test(trimmed) || MENU_HEADER_RE.test(trimmed)) return false;
   if (NUMBERED_OPTION_RE.test(line) || CURSOR_OPTION_RE.test(line) || BULLET_OPTION_RE.test(line)) {
     return false;
   }
@@ -77,7 +74,7 @@ export function extractStructuredPromptOptions(
 
   const tail = rawLines.slice(-24);
   const tailJoined = tail.join("\n");
-  const hasHeaderOrFooter = PROMPT_HEADER_RE.test(tailJoined) || FOOTER_HINT_RE.test(tailJoined);
+  const hasHeaderOrFooter = MENU_HEADER_RE.test(tailJoined) || FOOTER_HINT_RE.test(tailJoined);
 
   // 1) Numbered choice menu (e.g. "❯ 1. Allow once", "2) Yes, proceed (y)")
   interface RawNumOpt {
