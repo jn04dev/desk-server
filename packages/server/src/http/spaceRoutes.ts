@@ -7,14 +7,9 @@ import {
   SpaceReorderRequest,
   type DeskSnapshot,
 } from "@desk-v2/schema";
-import { extractDeterministicChecklist, type ChecklistServiceApi } from "../adapters/checklist.js";
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
 import { DEFAULT_SPACE_FEED_ITEMS } from "../adapters/herdrArtifacts.js";
-import {
-  isSpacePrivateForRemote,
-  redactSpaceFeedForRemote,
-  stripLocalRecordsForRemoteSummarize,
-} from "../remotePrivacy.js";
+import { isSpacePrivateForRemote, redactSpaceFeedForRemote } from "../remotePrivacy.js";
 import type { HardwareAuthController } from "../security/cryptoAuth.js";
 import type { PortKind } from "../security/guard.js";
 import type { LocalUnlockController } from "./deviceAuthRoutes.js";
@@ -24,7 +19,6 @@ export function registerSpaceRoutes(
   ctx: {
     readonly portKind: PortKind;
     readonly herdr: HerdrAdapterApi;
-    readonly checklist?: ChecklistServiceApi;
     readonly localUnlock: LocalUnlockController;
     readonly hardwareAuth?: HardwareAuthController;
     readonly isDeviceCredentialActive?: (
@@ -41,7 +35,6 @@ export function registerSpaceRoutes(
   const {
     portKind,
     herdr,
-    checklist,
     localUnlock,
     isDeviceCredentialActive,
     deskWorkspaceLabel = "DESK",
@@ -215,7 +208,7 @@ export function registerSpaceRoutes(
       );
     }
     if (portKind === "remote" && isSpacePrivateForRemote(space) && !localUnlock.isRequestLocalUnlocked(c)) {
-      return c.json({ ok: false, refused: true, error: "Private local Spaces require local access or Face ID unlock." }, 403);
+      return c.json({ ok: false, refused: true, error: "Private local Spaces require local access." }, 403);
     }
     const deviceId = (c.get("authDeviceId" as never) as string | null) ?? null;
     const res = await Effect.runPromise(
@@ -247,7 +240,7 @@ export function registerSpaceRoutes(
       return c.json({ ok: false, refused: true, error: `ATHENA and ${protectedDeskLabel} workspaces are protected and cannot be closed.` }, 403);
     }
     if (portKind === "remote" && isSpacePrivateForRemote(space) && !localUnlock.isRequestLocalUnlocked(c)) {
-      return c.json({ ok: false, refused: true, error: "Private local Spaces require local access or Face ID unlock." }, 403);
+      return c.json({ ok: false, refused: true, error: "Private local Spaces require local access." }, 403);
     }
     const isWorking = space.status === "working" || space.panes.some((p) => p.status === "working");
     if (isWorking && !force) {
@@ -271,42 +264,5 @@ export function registerSpaceRoutes(
     );
     if (res.ok) triggerRefresh();
     return c.json(res, res.ok ? 200 : res.refused ? 400 : 500);
-  });
-
-  app.post("/api/spaces/:spaceKey/summarize", async (c) => {
-    const key = c.req.param("spaceKey");
-    const snap = getSnapshot();
-    const space = snap.spaces.find((s) => s.spaceKey === key);
-    if (!space) {
-      return c.json({ ok: false, source: "live", items: [], reason: "Space not found" }, 404);
-    }
-    if (portKind === "remote" && isSpacePrivateForRemote(space)) {
-      return c.json(
-        {
-          ok: false,
-          source: "live",
-          items: [],
-          reason: "Spaces with private local content can only be summarized on the local Mac.",
-        },
-        403
-      );
-    }
-    const mustStripLocalRows = portKind === "remote" && !localUnlock.isRequestLocalUnlocked(c);
-    const summarizeInput = mustStripLocalRows
-      ? stripLocalRecordsForRemoteSummarize(space, snap.decisions)
-      : { space, decisions: snap.decisions };
-    if (!checklist) {
-      if (mustStripLocalRows) {
-        const safeItems = extractDeterministicChecklist(
-          summarizeInput.space,
-          summarizeInput.decisions.filter((d) => d.spaceKey === space.spaceKey && d.status === "open")
-        );
-        return c.json({ ok: true, source: "live", items: safeItems });
-      }
-      return c.json({ ok: true, source: space.checklistSource, items: space.checklist });
-    }
-    const res = await checklist.triggerSummarize(summarizeInput.space, summarizeInput.decisions, true);
-    triggerRefresh();
-    return c.json(res);
   });
 }

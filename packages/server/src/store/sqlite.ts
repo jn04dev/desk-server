@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { ChecklistItem, ChecklistSource, QueuedPromptItem } from "@desk-v2/schema";
+import type { QueuedPromptItem } from "@desk-v2/schema";
 import { hashDeviceKey, timingSafeEqualHex, type DeviceLookup, type PairedDevice } from "../security/guard.js";
 
 export interface SpaceStateRecord {
@@ -46,14 +46,6 @@ export interface StoredDeviceSession {
   readonly expiresAt: number;
 }
 
-export interface CachedChecklist {
-  readonly spaceKey: string;
-  readonly feedHash: string;
-  readonly items: ReadonlyArray<ChecklistItem>;
-  readonly source: ChecklistSource;
-  readonly updatedAt: number;
-}
-
 export interface TranscriptOffset {
   readonly sessionKey: string;
   readonly inode: string;
@@ -76,13 +68,6 @@ export interface EventStoreApi extends DeviceLookup {
     actor?: AuditActor
   ) => void;
   readonly recentEvents: (limit?: number) => ReadonlyArray<StoredEvent>;
-  readonly getChecklistCache: (spaceKey: string, feedHash: string) => CachedChecklist | null;
-  readonly setChecklistCache: (
-    spaceKey: string,
-    feedHash: string,
-    items: ReadonlyArray<ChecklistItem>,
-    source: ChecklistSource
-  ) => void;
   readonly getTranscriptOffset: (sessionKey: string) => TranscriptOffset | null;
   readonly setTranscriptOffset: (sessionKey: string, inode: string, byteOffset: number) => void;
   readonly clearTranscriptOffsets: () => void;
@@ -214,14 +199,6 @@ export function createSqliteEventStore(dbPath: string): EventStoreApi {
       updated_at INTEGER NOT NULL
     );
 
-    CREATE TABLE IF NOT EXISTS checklist_cache (
-      space_key TEXT PRIMARY KEY,
-      feed_hash TEXT NOT NULL,
-      items_json TEXT NOT NULL,
-      source TEXT NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-
     CREATE TABLE IF NOT EXISTS transcript_offsets (
       session_key TEXT PRIMARY KEY,
       inode TEXT NOT NULL,
@@ -314,12 +291,6 @@ export function createSqliteEventStore(dbPath: string): EventStoreApi {
   );
   const selEvents = db.prepare(
     "SELECT id, kind, space_key, summary, payload_json, device_id, port_kind, is_private, created_at FROM events ORDER BY id DESC LIMIT ?"
-  );
-  const selChecklist = db.prepare(
-    "SELECT space_key, feed_hash, items_json, source, updated_at FROM checklist_cache WHERE space_key = ? AND feed_hash = ?"
-  );
-  const upsChecklist = db.prepare(
-    "INSERT INTO checklist_cache (space_key, feed_hash, items_json, source, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(space_key) DO UPDATE SET feed_hash = excluded.feed_hash, items_json = excluded.items_json, source = excluded.source, updated_at = excluded.updated_at"
   );
   const selOffset = db.prepare(
     "SELECT session_key, inode, byte_offset, updated_at FROM transcript_offsets WHERE session_key = ?"
@@ -501,28 +472,6 @@ export function createSqliteEventStore(dbPath: string): EventStoreApi {
             : Number(r.is_private) !== 0,
         createdAt: Number(r.created_at),
       }));
-    },
-
-    getChecklistCache(spaceKey, feedHash) {
-      const row = selChecklist.get(spaceKey, feedHash) as Record<string, unknown> | undefined;
-      if (!row) return null;
-      try {
-        const parsed = JSON.parse(String(row.items_json)) as ReadonlyArray<ChecklistItem>;
-        if (!Array.isArray(parsed)) return null;
-        return {
-          spaceKey: String(row.space_key),
-          feedHash: String(row.feed_hash),
-          items: parsed,
-          source: row.source === "hydrogen" ? "hydrogen" : "live",
-          updatedAt: Number(row.updated_at),
-        };
-      } catch {
-        return null;
-      }
-    },
-
-    setChecklistCache(spaceKey, feedHash, items, source) {
-      upsChecklist.run(spaceKey, feedHash, JSON.stringify(items), source, Date.now());
     },
 
     getTranscriptOffset(sessionKey) {

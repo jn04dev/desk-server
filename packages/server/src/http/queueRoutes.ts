@@ -46,7 +46,7 @@ export function registerQueueRoutes(
         return {
           ok: false,
           status: 403,
-          error: "Private local Spaces require local access or Face ID unlock.",
+          error: "Private local Spaces require local access.",
         };
       }
       if (isPriv && unlocked) {

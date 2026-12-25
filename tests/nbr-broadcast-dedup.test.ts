@@ -904,18 +904,15 @@ describe("NBR PR2: snapshot semantic hash & broadcast deduplication", () => {
       "Updated Agent Title"
     );
 
-    // 8. Security toggle -> immediate broadcast
+    // 8. The retired Face ID lock cannot be switched on, so a request for it broadcasts nothing
     const secRes = await fetch(`${base}/api/settings/security`, {
       method: "PATCH",
       headers: { Origin: base, "Content-Type": "application/json" },
       body: JSON.stringify({ localLockMode: "background" }),
     });
-    expect(secRes.status).toBe(200);
-    expectedCount += 1;
-    expect(await client.waitForCount(expectedCount)).toBe(true);
-    expect(client.frames[client.frames.length - 1]!.snapshot.security?.localLockMode).toBe(
-      "background"
-    );
+    expect(secRes.status).toBe(409);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(client.frames.length).toBe(expectedCount);
 
     // 9. No-op fast-feed ticks & live voice tailer repeated identical screen -> ZERO redundant broadcasts
     const targetSpaceKey = mutableSpaces[0]!.spaceKey;

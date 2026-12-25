@@ -2,22 +2,13 @@ import { Schema } from "effect";
 import type { Hono } from "hono";
 import { UpdateSecuritySettingsRequest } from "@desk-v2/schema";
 import type { SecuritySettingsController } from "../configPersistence.js";
-import {
-  BIOMETRIC_CHALLENGE_HEADER,
-  BIOMETRIC_SIGNATURE_HEADER,
-  type HardwareAuthController,
-} from "../security/cryptoAuth.js";
 import type { PortKind } from "../security/guard.js";
-import type { EventStoreApi } from "../store/sqlite.js";
 
 export function registerSecuritySettingsRoutes(
   app: Hono,
   ctx: {
     readonly portKind: PortKind;
-    readonly store: EventStoreApi;
     readonly securitySettings: SecuritySettingsController;
-    readonly hardwareAuth?: HardwareAuthController;
-    readonly requireHardwareKeys?: boolean;
     readonly isDeviceCredentialActive?: (
       deviceId: string,
       source: "sqlite" | "legacy_v1",
@@ -25,7 +16,7 @@ export function registerSecuritySettingsRoutes(
     ) => boolean;
   }
 ): void {
-  const { portKind, store, securitySettings, hardwareAuth, requireHardwareKeys, isDeviceCredentialActive } = ctx;
+  const { portKind, securitySettings, isDeviceCredentialActive } = ctx;
 
   const checkRemoteDeviceStillActive = (c: { get: (k: never) => unknown }): boolean => {
     if (portKind !== "remote") return true;
@@ -37,14 +28,15 @@ export function registerSecuritySettingsRoutes(
     return isDeviceCredentialActive(deviceId, deviceSource, deviceTokenHash);
   };
 
+  const currentState = () => ({
+    localLockMode: securitySettings.getLocalLockMode(),
+    requireBiometricStepUp: false,
+    revision: securitySettings.getRevision(),
+  });
+
   app.get("/api/settings/security", (c) => {
     c.header("Cache-Control", "no-store");
-    return c.json({
-      ok: true,
-      localLockMode: securitySettings.getLocalLockMode(),
-      requireBiometricStepUp: false,
-      revision: securitySettings.getRevision(),
-    });
+    return c.json({ ok: true, ...currentState() });
   });
 
   app.patch("/api/settings/security", async (c) => {
@@ -65,86 +57,14 @@ export function registerSecuritySettingsRoutes(
       return c.json({ ok: false, error: "Device credential is no longer active." }, 403);
     }
 
-    const current = securitySettings.getLocalLockMode();
-    const next = decoded.right.localLockMode;
-
-    if (next === current) {
-      return c.json({
-        ok: true,
-        localLockMode: current,
-        requireBiometricStepUp: false,
-        revision: securitySettings.getRevision(),
-      });
-    }
-
-    if (portKind === "remote" && next === "off") {
-      const authMethod = (c.get("authMethod" as never) as string | null) ?? null;
-      if (authMethod !== "bearer") {
-        return c.json(
-          {
-            ok: false,
-            error: "Cookie sessions cannot disable local lock mode; use a paired Bearer client or the local port.",
-          },
-          403
-        );
-      }
-      if (requireHardwareKeys) {
-        if (!hardwareAuth) {
-          return c.json(
-            { ok: false, error: "Disabling local lock mode remotely requires biometric step-up verification." },
-            403
-          );
-        }
-        const deviceId = (c.get("authDeviceId" as never) as string | null) ?? null;
-        const deviceSource: "sqlite" | "legacy_v1" | null =
-          (c.get("authDeviceSource" as never) as "sqlite" | "legacy_v1" | null) ?? null;
-        const deviceTokenHash = (c.get("authDeviceTokenHash" as never) as string | null) ?? null;
-        const bio = hardwareAuth.verifyBiometricStepUp({
-          deviceId,
-          deviceSource,
-          isLegacyDeviceActive:
-            deviceSource === "legacy_v1" && deviceId && isDeviceCredentialActive
-              ? () => isDeviceCredentialActive(deviceId, "legacy_v1", deviceTokenHash)
-              : undefined,
-          challengeId: c.req.header(BIOMETRIC_CHALLENGE_HEADER),
-          signature: c.req.header(BIOMETRIC_SIGNATURE_HEADER),
-          method: "PATCH",
-          paths: ["/api/settings/security"],
-        });
-        if (!bio.ok) {
-          return c.json({ ok: false, error: bio.error, reason: bio.reason }, bio.status);
-        }
-      }
-    }
-
-    let updated;
-    try {
-      updated = securitySettings.updateLocalLockMode(next);
-    } catch {
-      return c.json({ ok: false, error: "Failed to persist security settings." }, 500);
-    }
-
-    const deviceId = (c.get("authDeviceId" as never) as string | null) ?? null;
-    if (updated.changed) {
-      store.logEvent(
-        "security_settings_updated",
-        null,
-        `Updated Face ID lock mode from ${updated.previous} to ${updated.current}`,
-        {
-          from: updated.previous,
-          to: updated.current,
-          deviceId,
-          portKind,
-        },
-        { deviceId, portKind, isPrivate: false }
+    // The Face ID lock is retired. Older apps may still send a mode: confirm the one in force and
+    // refuse any other, so an app never shows a lock that is not there.
+    if (decoded.right.localLockMode !== securitySettings.getLocalLockMode()) {
+      return c.json(
+        { ok: false, error: "The Face ID lock was removed from Desk. The lock mode cannot be changed.", ...currentState() },
+        409
       );
     }
-
-    return c.json({
-      ok: true,
-      localLockMode: updated.current,
-      requireBiometricStepUp: false,
-      revision: updated.revision,
-    });
+    return c.json({ ok: true, ...currentState() });
   });
 }

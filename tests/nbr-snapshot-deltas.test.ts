@@ -11,6 +11,7 @@ import {
   LAZY_BACKGROUND_FEED_TAIL,
   type DeskSnapshot,
   type FeedItem,
+  type LocalLockMode,
   type Space,
   type WsSnapshotDeltaMessage,
 } from "@desk-v2/schema";
@@ -19,7 +20,6 @@ import {
   buildDemoFixture,
   computeSnapshotDelta,
   createDeskServer,
-  createSecuritySettingsController,
   createSqliteEventStore,
   loadConfig,
   makeAskJakeAdapter,
@@ -243,6 +243,21 @@ async function openWs(url: string, headers: Record<string, string>): Promise<{ w
   return { ws, collector };
 }
 
+/** The live server can no longer change lock mode; this drives the fail-closed handling of a lost unlock. */
+function flippableSecuritySettings(initial: LocalLockMode) {
+  let mode = initial;
+  let revision = 1;
+  return {
+    getLocalLockMode: () => mode,
+    getRevision: () => revision,
+    flip(next: LocalLockMode, srv: DeskServerHandle) {
+      mode = next;
+      revision += 1;
+      srv.pushExternalSnapshot(srv.getSnapshot());
+    },
+  };
+}
+
 async function startLocalAndRemoteServers(
   opts: {
     initialLockMode?: "off" | "background";
@@ -269,9 +284,7 @@ async function startLocalAndRemoteServers(
       },
     })
   );
-  const securitySettings = createSecuritySettingsController({
-    initialMode: opts.initialLockMode ?? "background",
-  });
+  const securitySettings = flippableSecuritySettings(opts.initialLockMode ?? "background");
   const guard = makeSecurityGuard({ localPort: 0, devOrigins: [], tailnet: cfg.tailnet });
   const herdr = makeHerdrAdapter({
     deskV1StateDir: cfg.deskV1StateDir,
@@ -582,7 +595,7 @@ describe("NBR PR5: capability-negotiated snapshot deltas & lazy per-Space feed l
     expect(remoteClient.collector.messages).toHaveLength(1);
 
     // Now flip lock mode from "background" -> "off" (unlocks remote client) -> must push a fresh FULL snapshot
-    securitySettings.updateLocalLockMode("off");
+    securitySettings.flip("off", remoteSrv);
     await remoteClient.collector.waitForCount(2);
     const remoteUnlockedMsg = remoteClient.collector.messages[1]!;
     expect(remoteUnlockedMsg.parsed.type).toBe("snapshot");
@@ -590,7 +603,7 @@ describe("NBR PR5: capability-negotiated snapshot deltas & lazy per-Space feed l
     expect(remoteUnlockedMsg.raw).toContain("TOP SECRET TAX NUMBER");
 
     // Flip lock mode back from "off" -> "background" -> must push a fresh FULL REDACTED snapshot!
-    securitySettings.updateLocalLockMode("background");
+    securitySettings.flip("background", remoteSrv);
     await remoteClient.collector.waitForCount(3);
     const remoteRelockedMsg = remoteClient.collector.messages[2]!;
     expect(remoteRelockedMsg.parsed.type).toBe("snapshot");
@@ -719,7 +732,7 @@ describe("NBR PR5: capability-negotiated snapshot deltas & lazy per-Space feed l
     expect(lockedMixedBody.feed[149]!.text).toBe(REMOTE_REDACTED_FEED_TEXT);
 
     // Unlock remote (localLockMode: "off") -> private Space feed succeeds with Cache-Control: no-store
-    securitySettings.updateLocalLockMode("off");
+    securitySettings.flip("off", remoteSrv);
     const unlockedPrivRes = await fetch(`http://127.0.0.1:${remotePort}/api/spaces/delta/feed?limit=150`, {
       headers: remoteHeaders,
     });
@@ -917,7 +930,7 @@ describe("NBR PR5: capability-negotiated snapshot deltas & lazy per-Space feed l
     });
 
     // Now relock ("off" -> "background"): must immediately terminate the backed-up remote client (never flush queued unlocked frames!)
-    securitySettings.updateLocalLockMode("background");
+    securitySettings.flip("background", remoteSrv);
     expect(await waitUntil(() => remoteSrv.getWsClientCount() === 0)).toBe(true);
     expect(remoteSrv.getMaxWsBufferedBytes()).toBe(0);
 

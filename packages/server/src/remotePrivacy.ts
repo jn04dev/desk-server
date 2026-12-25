@@ -49,7 +49,7 @@ export const REMOTE_ARTIFACT_UNAVAILABLE_ERROR = "Artifact content is unavailabl
 
 /**
  * Single shared privacy check for remote endpoints that inspect Space-level content
- * (terminal scrollback, summarize, rollover, permissions, voice): returns true ONLY
+ * (terminal scrollback, rollover, permissions, voice): returns true ONLY
  * if the Space is missing, marked local (sealed), or has any live local/sealed pane.
  * Historical `local: true` feed rows never poison an otherwise non-sealed Space.
  */
@@ -419,34 +419,6 @@ export function redactAgendaForRemote(
   };
 }
 
-export function stripLocalRecordsForRemoteSummarize(
-  space: Space,
-  decisions: ReadonlyArray<DecisionCard>
-): { readonly space: Space; readonly decisions: ReadonlyArray<DecisionCard> } {
-  const hasLocalFeed = space.feed.some((item) => isLocalRecord(item));
-  const nonLocalDecisions = decisions.filter((d) => !isLocalRecord(d));
-  const hasLocalDecision = decisions.some(
-    (d) => d.spaceKey === space.spaceKey && d.status === "open" && isLocalRecord(d)
-  );
-  if (!hasLocalFeed && !hasLocalDecision) {
-    return { space, decisions: nonLocalDecisions };
-  }
-  const nonLocalFeed = space.feed.filter((item) => !isLocalRecord(item));
-  const openNonLocalCount = nonLocalDecisions.filter(
-    (d) => d.spaceKey === space.spaceKey && d.status === "open"
-  ).length;
-  const safeSummary = buildSafeRemoteSummary(space, nonLocalFeed, openNonLocalCount);
-  return {
-    space: {
-      ...space,
-      summary: safeSummary,
-      feed: nonLocalFeed,
-      openDecisionCount: openNonLocalCount,
-    },
-    decisions: nonLocalDecisions,
-  };
-}
-
 /**
  * Redacts all `local !== false` content from a DeskSnapshot before sending it over
  * the remote Tailscale HTTP or WebSocket listener (portKind === "remote").
@@ -521,7 +493,7 @@ export function redactSnapshotForRemote(
     const nonLocalFeed = space.feed.filter((item) => !isLocalRecord(item));
     const nonLocalDecisions = spaceDecisions.filter((d) => !d.local);
     const safeSummary = buildSafeRemoteSummary(space, nonLocalFeed, space.openDecisionCount);
-    // Always rebuild checklist deterministically from non-local items only (even if cached source was hydrogen)
+    // Always rebuild checklist deterministically from non-local items only
     const safeChecklist = extractDeterministicChecklist(
       {
         ...space,

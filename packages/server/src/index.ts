@@ -33,7 +33,6 @@ import {
   DEFAULT_LOCAL_LOCK_MODE,
   defaultNativeCliConfig,
   loadConfig,
-  persistLocalLockMode,
   type DeskConfig,
 } from "./config.js";
 import { buildDemoFixture } from "./fixtures.js";
@@ -160,7 +159,6 @@ export async function startDeskV2(
   });
   const securitySettings = createSecuritySettingsController({
     initialMode: cfg.security?.localLockMode ?? DEFAULT_LOCAL_LOCK_MODE,
-    persist: useDemo ? undefined : (mode) => persistLocalLockMode(cfg.stateDir, mode),
   });
   const deviceLookup = createDeskV1DeviceLookup(cfg.deskV1StateDir, {
     lookupByRawKey: (rawKey) => store.lookupByRawKey(rawKey),
@@ -312,12 +310,7 @@ export async function startDeskV2(
   const here = path.dirname(fileURLToPath(import.meta.url));
   const repoRoot = path.resolve(here, "../../..");
   const serverGitSha = resolveServerGitSha(repoRoot);
-  const checklist = makeChecklistService({
-    stateDir: cfg.stateDir,
-    store,
-    enabled: !useDemo,
-    onUpdated: triggerLocalRefresh,
-  });
+  const checklist = makeChecklistService({ enabled: !useDemo });
   const voiceLogger = createVoiceDiagnosticsLogger({ store });
   const speakerGate = createSpeakerGateController({
     stateDir: cfg.stateDir,

@@ -29,7 +29,6 @@ import { createClientSnapshotView } from "./clientSnapshot.js";
 import {
   createSecuritySettingsController,
   DEFAULT_LOCAL_LOCK_MODE,
-  persistLocalLockMode,
   type DeskConfig,
   type SecuritySettingsController,
 } from "./config.js";
@@ -181,7 +180,6 @@ export function createDeskServer(
     deps.securitySettings ??
     createSecuritySettingsController({
       initialMode: deps.cfg.security?.localLockMode ?? DEFAULT_LOCAL_LOCK_MODE,
-      persist: (mode) => persistLocalLockMode(deps.cfg.stateDir, mode),
     });
   const currentSecurityState = () => ({
     localLockMode: securitySettings.getLocalLockMode(),
@@ -422,32 +420,13 @@ export function createDeskServer(
     onLocalUnlockRevoked: (deviceId) => {
       wsRef?.closeUnlockedClientsForDevice(deviceId);
     },
-    onAllLocalUnlocksRevoked: () => {
-      wsRef?.closeAllUnlockedClients();
-    },
   });
 
   registerSecuritySettingsRoutes(app, {
     portKind,
-    store: deps.store,
     securitySettings,
-    hardwareAuth,
-    requireHardwareKeys: deps.cfg.security?.requireHardwareKeys === true,
     isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
       deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
-  });
-
-  const unsubscribeSecurityMode = securitySettings.onModeChanged(({ previous, current }) => {
-    if (stopping) return;
-    if (portKind === "remote" && previous === "off" && current !== "off") {
-      localUnlock.revokeAllLocalUnlocks();
-    }
-    latestSnapshot = {
-      ...latestSnapshot,
-      generatedAt: Date.now(),
-      security: currentSecurityState(),
-    };
-    wsRef?.broadcastSnapshot(latestSnapshot);
   });
 
   registerAuthHandshakeRoutes(app, {
@@ -576,7 +555,6 @@ export function createDeskServer(
   registerSpaceRoutes(app, {
     portKind,
     herdr: deps.herdr,
-    checklist: deps.checklist,
     localUnlock,
     hardwareAuth,
     isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
@@ -735,7 +713,6 @@ export function createDeskServer(
     async close() {
       stopping = true;
       shutdownController.abort();
-      unsubscribeSecurityMode();
       memoryMonitor?.stop();
       if (pollTimer) clearInterval(pollTimer);
       if (deviceSweepTimer) clearInterval(deviceSweepTimer);
@@ -748,7 +725,6 @@ export function createDeskServer(
         deps.athenaIndex?.stop();
         deps.linearRoadmap?.stop();
       }
-      deps.checklist?.stop();
       await promptQueue.flushPendingDrains();
       await (deps.voice.stopAsync ? deps.voice.stopAsync() : Promise.resolve(deps.voice.stop()));
       if (ownedSpeakerGate) {

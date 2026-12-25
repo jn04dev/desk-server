@@ -93,7 +93,7 @@ export function registerActionRoutes(
             recorded: false,
             decisionId: decoded.right.decisionId,
             refused: true,
-            error: "Private local decisions require local access or Face ID unlock.",
+            error: "Private local decisions require local access.",
           },
           403
         );

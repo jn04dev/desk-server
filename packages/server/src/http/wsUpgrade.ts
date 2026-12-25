@@ -66,7 +66,6 @@ export const TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS: WebSocket.PerMessageDeflateOpt
 export interface DeskWebSocketsApi {
   readonly broadcastSnapshot: (snap: DeskSnapshot) => void;
   readonly closeUnlockedClientsForDevice: (deviceId: string) => void;
-  readonly closeAllUnlockedClients: () => void;
   readonly sweepRevokedSessions: (revokedDeviceId?: string) => void;
   readonly getClientCount: () => number;
   readonly getMaxBufferedBytes: () => number;
@@ -272,24 +271,6 @@ export function attachDeskWebSockets(
     }
     for (const [, meta] of Array.from(terminalClients.entries())) {
       if (meta.deviceId === deviceId && meta.localUnlocked) {
-        meta.close(4403, "local unlock revoked");
-      }
-    }
-  };
-
-  const closeAllUnlockedClients = () => {
-    for (const [ws, meta] of Array.from(pushClients.entries())) {
-      if (meta.explicitUnlockCheck) {
-        removePushClient(ws);
-        try {
-          ws.close(4403, "local unlock revoked");
-        } catch {
-          // ignore
-        }
-      }
-    }
-    for (const [, meta] of Array.from(terminalClients.entries())) {
-      if (meta.localUnlocked) {
         meta.close(4403, "local unlock revoked");
       }
     }
@@ -789,7 +770,6 @@ export function attachDeskWebSockets(
   return {
     broadcastSnapshot,
     closeUnlockedClientsForDevice,
-    closeAllUnlockedClients,
     sweepRevokedSessions,
     getClientCount() {
       return pushClients.size + terminalClients.size;

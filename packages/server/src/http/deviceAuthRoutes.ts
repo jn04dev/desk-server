@@ -29,7 +29,7 @@ const CLAIM_WINDOW_MS = 5 * 60 * 1000;
 const MAX_CLAIM_FAILURES = 10;
 const LOCAL_UNLOCK_TTL_MS = 15 * 60 * 1000;
 const MAX_UNLOCK_TOKENS_PER_DEVICE = 4;
-const MODE_OFF_UNLOCK_PREFIX = "__local_lock_mode_off__:";
+const MODE_OFF_UNLOCK_HASH = "__local_lock_mode_off__";
 
 function isAuthenticatedRemoteDevice(deviceId: string | null, authMethod: string | undefined): boolean {
   return Boolean(deviceId && (authMethod === "bearer" || authMethod === "cookie"));
@@ -68,7 +68,6 @@ export interface LocalUnlockController {
   readonly isUnlockHashActive: (unlockHash: string | null, deviceId: string | null) => boolean;
   readonly getRevokeGeneration: (deviceId: string) => number;
   readonly revokeLocalUnlockForDevice: (deviceId: string) => void;
-  readonly revokeAllLocalUnlocks: () => void;
 }
 
 export function registerDeviceAuthRoutes(
@@ -82,7 +81,6 @@ export function registerDeviceAuthRoutes(
     readonly getLocalLockMode?: () => LocalLockMode;
     readonly onDeviceRevoked?: (deviceId: string) => void;
     readonly onLocalUnlockRevoked: (deviceId: string) => void;
-    readonly onAllLocalUnlocksRevoked?: () => void;
   }
 ): LocalUnlockController {
   const { portKind, cfg, store, voice, hardwareAuth } = ctx;
@@ -95,18 +93,10 @@ export function registerDeviceAuthRoutes(
   ): boolean => portKind === "remote" && isLocalLockModeOff() && isAuthenticatedRemoteDevice(deviceId, authMethod);
   const localUnlockTokens = new Map<string, { readonly deviceId: string; readonly expiresAt: number }>();
   const revokeGenerationByDevice = new Map<string, number>();
-  let globalRevokeGeneration = 0;
   const localUnlockFailuresByDevice = new Map<string, number[]>();
   const claimFailuresByLogin = new Map<string, number[]>();
 
-  const getRevokeGeneration = (deviceId: string): number =>
-    globalRevokeGeneration + (revokeGenerationByDevice.get(deviceId) ?? 0);
-
-  const bumpRevokeGeneration = (deviceId: string): number => {
-    const next = (revokeGenerationByDevice.get(deviceId) ?? 0) + 1;
-    revokeGenerationByDevice.set(deviceId, next);
-    return globalRevokeGeneration + next;
-  };
+  const getRevokeGeneration = (deviceId: string): number => revokeGenerationByDevice.get(deviceId) ?? 0;
 
   const pruneLocalUnlockTokens = () => {
     const now = Date.now();
@@ -173,7 +163,7 @@ export function registerDeviceAuthRoutes(
     const explicit = verifyLocalUnlockHeader(c.req.header("x-desk-local-unlock"), deviceId, authMethod);
     if (explicit) return explicit;
     if (isLocalLockModeOff() && isAuthenticatedRemoteDevice(deviceId, authMethod)) {
-      return `${MODE_OFF_UNLOCK_PREFIX}${globalRevokeGeneration}`;
+      return MODE_OFF_UNLOCK_HASH;
     }
     return null;
   };
@@ -189,26 +179,18 @@ export function registerDeviceAuthRoutes(
   const isUnlockHashActive = (unlockHash: string | null, deviceId: string | null): boolean => {
     if (portKind !== "remote") return true;
     if (!unlockHash || !deviceId) return false;
-    if (unlockHash.startsWith(MODE_OFF_UNLOCK_PREFIX)) {
-      return isLocalLockModeOff() && unlockHash === `${MODE_OFF_UNLOCK_PREFIX}${globalRevokeGeneration}`;
-    }
+    if (unlockHash === MODE_OFF_UNLOCK_HASH) return isLocalLockModeOff();
     pruneLocalUnlockTokens();
     const entry = localUnlockTokens.get(unlockHash);
     return Boolean(entry && entry.deviceId === deviceId && entry.expiresAt > Date.now());
   };
 
   const revokeLocalUnlockForDevice = (deviceId: string) => {
-    bumpRevokeGeneration(deviceId);
+    revokeGenerationByDevice.set(deviceId, getRevokeGeneration(deviceId) + 1);
     for (const [k, entry] of Array.from(localUnlockTokens.entries())) {
       if (entry.deviceId === deviceId) localUnlockTokens.delete(k);
     }
     ctx.onLocalUnlockRevoked(deviceId);
-  };
-
-  const revokeAllLocalUnlocks = () => {
-    globalRevokeGeneration += 1;
-    localUnlockTokens.clear();
-    ctx.onAllLocalUnlocksRevoked?.();
   };
 
   app.get("/api/devices", (c) => {
@@ -558,7 +540,7 @@ export function registerDeviceAuthRoutes(
     store.logEvent(
       "local_unlock",
       null,
-      `Face-ID local unlock granted for ${deviceId}`,
+      `Local unlock granted for ${deviceId}`,
       {
         deviceId,
         expiresAt,
@@ -600,6 +582,5 @@ export function registerDeviceAuthRoutes(
     isUnlockHashActive,
     getRevokeGeneration,
     revokeLocalUnlockForDevice,
-    revokeAllLocalUnlocks,
   };
 }
