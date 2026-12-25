@@ -8,6 +8,7 @@ import { DeskSnapshot, type FeedItem, type Space } from "@desk-v2/schema";
 import {
   buildDemoFixture,
   createDeskServer,
+  createFleetRefresh,
   createPromptQueueService,
   createSpaceStateTracker,
   createSqliteEventStore,
@@ -24,6 +25,7 @@ import {
   spaceKey,
   type DeskServerHandle,
 } from "@desk-v2/server";
+import { refreshFromNow, removeTempDir, settleFleet } from "./support/sync.js";
 
 const cleanupHandles: Array<() => Promise<void> | void> = [];
 
@@ -222,7 +224,7 @@ describe("Wave 1 Features #1-#3: done-unread, blockedSince, lastLine, gitBranch,
 
   it("tracks lastFinishedAt, blockedSince across restarts, non-blocking gitBranch, and TurnReceipt emission + redaction", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "desk-v2-state-"));
-    cleanupHandles.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    cleanupHandles.push(() => removeTempDir(tmp));
 
     const dbPath = path.join(tmp, "desk-v2.db");
     const store1 = createSqliteEventStore(dbPath);
@@ -419,7 +421,7 @@ describe("Wave 1 Features #1-#3: done-unread, blockedSince, lastLine, gitBranch,
 describe("Wave 1 Feature #4: Prompt Queue, Steer, FIFO Auto-Drain, Idempotency & Privacy", () => {
   it("handles queue/steer HTTP lifecycle, dedupe, PATCH/DELETE, remote Face-ID unlock, FIFO auto-drain, and failure preservation", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-v2-queue-"));
-    cleanupHandles.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    cleanupHandles.push(() => removeTempDir(tmpDir));
 
     const stateFile = path.join(tmpDir, "pane-state.json");
     const callsFile = path.join(tmpDir, "herdr-calls.jsonl");
@@ -532,6 +534,8 @@ if (args[0] === "agent" && args[1] === "prompt") {
       retryBackoffMs: 10_000,
     });
 
+    const localFleet = createFleetRefresh();
+    const remoteFleet = createFleetRefresh();
     let remoteSrvRef: DeskServerHandle | null = null;
     const voice = makeVoiceService({
       cfg: cfg.voice,
@@ -556,6 +560,7 @@ if (args[0] === "agent" && args[1] === "prompt") {
         rollover,
         voice,
         promptQueue,
+        fleetRefresh: localFleet,
         onSnapshot: (s) => remoteSrvRef?.pushExternalSnapshot(s),
       },
       { portKind: "local", pollMs: 0 }
@@ -570,6 +575,7 @@ if (args[0] === "agent" && args[1] === "prompt") {
         rollover,
         voice,
         promptQueue,
+        fleetRefresh: remoteFleet,
       },
       { portKind: "remote", pollMs: 0 }
     );
@@ -582,8 +588,7 @@ if (args[0] === "agent" && args[1] === "prompt") {
     });
     const remotePort = await listenServer(remoteSrv.server);
     cleanupHandles.push(async () => {
-      // Closing does not wait for a refresh still running, and its fake Herdr writes into tmpDir.
-      await Promise.all([localSrv.refreshSnapshot(), remoteSrv.refreshSnapshot()]);
+      await settleFleet(localFleet, remoteFleet);
       await remoteSrv.close();
       await localSrv.close();
       store.close();
@@ -662,8 +667,11 @@ if (args[0] === "agent" && args[1] === "prompt") {
 
     // 5) Auto-drain failure preserves item cleanly (NEVER silently drops)
     writeState({ deskV2Status: "idle", failPrompt: true });
-    await localSrv.refreshSnapshot();
+    const callsBeforeFailure = readPromptCalls().length;
+    // The DELETE above left a refresh in flight that may have read the pane while it was still working.
+    await refreshFromNow(localSrv);
     await promptQueue.flushPendingDrains();
+    expect(readPromptCalls().length).toBe(callsBeforeFailure + 1);
     expect(store.listQueuedPrompts(deskV2Key).length).toBe(1);
 
     // 6) After retry backoff, auto-drain succeeds ONCE even under overlapping snapshot refreshes (in-flight lock!)
