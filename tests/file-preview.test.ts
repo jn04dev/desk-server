@@ -252,23 +252,37 @@ describe("File preview adapter security & allowlist/denylist", () => {
       const htmlEntry = svc.lookupToken(htmlRes.body.token!)!;
       expect(htmlEntry).not.toBeNull();
 
-      const assetOk = svc.resolveViewAsset(htmlEntry, "assets/hero.webp");
+      const assetOk = svc.openViewAsset(htmlEntry, "assets/hero.webp");
       expect(assetOk.ok).toBe(true);
       if (assetOk.ok) {
         expect(assetOk.mimeType).toBe("image/webp");
         expect(assetOk.sizeBytes).toBe(4);
+        expect(assetOk.mode).toBe("buffered");
+        if (assetOk.mode === "buffered") expect(assetOk.bytes).toEqual(fs.readFileSync(imgPath));
       }
+      // HEAD requests return metadata only: no bytes, and no fd for the caller to leak
+      const headOk = svc.openViewAsset(htmlEntry, "assets/hero.webp", { headOnly: true });
+      expect(headOk).toMatchObject({ ok: true, mode: "head", mimeType: "image/webp", sizeBytes: 4 });
+      expect(headOk).not.toHaveProperty("bytes");
+      expect(headOk).not.toHaveProperty("fd");
 
       // HTML asset symlink escape & denylist & traversal blocked
-      expect(svc.resolveViewAsset(htmlEntry, "assets/leak.png")).toMatchObject({ ok: false, status: 403 });
-      expect(svc.resolveViewAsset(htmlEntry, ".env")).toMatchObject({ ok: false, status: 403 });
-      expect(svc.resolveViewAsset(htmlEntry, "../notes.md")).toMatchObject({ ok: false, status: 403 });
+      for (const headOnly of [false, true]) {
+        for (const blocked of ["assets/leak.png", ".env", "../notes.md"]) {
+          expect(svc.openViewAsset(htmlEntry, blocked, { headOnly }), `${blocked} headOnly=${headOnly}`).toMatchObject({
+            ok: false,
+            status: 403,
+          });
+        }
+      }
 
       // Markdown resolves, and does NOT allow serving sibling files
       const mdRes = svc.resolveFile(mdPath, scope);
       expect(mdRes.status).toBe(200);
       const mdEntry = svc.lookupToken(mdRes.body.token!)!;
-      expect(svc.resolveViewAsset(mdEntry, "review/index.html")).toMatchObject({ ok: false, status: 403 });
+      for (const headOnly of [false, true]) {
+        expect(svc.openViewAsset(mdEntry, "review/index.html", { headOnly })).toMatchObject({ ok: false, status: 403 });
+      }
 
       // LRU cap (maxTokens=2): resolving Dockerfile evicts oldest (htmlEntry)
       const dockerRes = svc.resolveFile(dockerfilePath, scope);

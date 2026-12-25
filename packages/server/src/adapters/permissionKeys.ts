@@ -7,7 +7,15 @@ import {
   type TerminalAllowedKey,
 } from "@desk-v2/schema";
 import { hasRemoteShellEscape, refuseControlChars, sanitizeForDisplay, stripAnsi } from "../privacy.js";
-import { AGY_APPROVAL_QUESTION_SOURCE, ESC_DISABLED_FILE_REVIEW_RE } from "./agyApprovalDialogs.js";
+import { ESC_DISABLED_FILE_REVIEW_RE } from "./agyApprovalDialogs.js";
+import {
+  APPROVAL_HEADER_RE,
+  CURSOR_OPTION_RE,
+  DECORATION_ONLY_LINE_RE,
+  FOOTER_HINT_RE,
+  MENU_HEADER_RE,
+  NUMBERED_OPTION_RE,
+} from "./permissionPromptPatterns.js";
 
 const execFileAsync = promisify(execFile);
 const PROMPT_HMAC_SECRET = crypto.randomBytes(32);
@@ -55,17 +63,13 @@ export const PERMISSION_DISALLOWED_KEYS = new Set<string>(["ctrl+d", "ctrl+z", "
 const MAX_PERMISSION_TEXT_CHARS = 1000;
 const MAX_PERMISSION_KEYS = 16;
 
-const DECORATION_ONLY_LINE_RE = /^[\s─━═\-_|│┃║┌┐└┘├┤┬┴┼╭╮╰╯·•]+$/;
+// A bare [y/N] marker is an answer format, not a header, but on its own it does mean a prompt is live.
 const PROMPT_HEADER_RE = new RegExp(
-  `${/requesting permission for:|would\s+you\s+like\s+to\s+run|do you want to proceed|run this command\?|allow command\?|allow access|do you trust|trust this folder|trust this workspace|mcp server\s+["“].+["”]\s+requests|waiting for user confirmation|\[[yY]\/[nN](?:\/[aA])?\]|\([yY]\/[nN]\)/.source}|${AGY_APPROVAL_QUESTION_SOURCE}`,
+  `${APPROVAL_HEADER_RE.source}|${/\[[yY]\/[nN](?:\/[aA])?\]|\([yY]\/[nN]\)/.source}`,
   "i"
 );
 const SNIPPET_OUTER_HEADER_RE =
   /^\s*(?:bash\s+command\b|hook\s+pretooluse\b|(?:edit|write|create|update|delete)\s+file\b)/i;
-const NUMBERED_OPTION_RE = /^\s*(?:([❯›>*•▸▶])\s*)?([1-9])[.)]\s+(.+)$/;
-const CURSOR_OPTION_RE = /^\s*([❯›▸▶>])\s+(.+)$/;
-const FOOTER_HINT_RE =
-  /esc to cancel|enter to confirm|enter confirm|enter to select|tab amend|tab to amend|↑\/↓\s*navigate|arrow keys to navigate/i;
 const YN_PROMPT_RE =
   /\[[yY]\/[nN](?:\/[aA])?\]|\([yY]\/[nN](?:\/[aA])?\)|\byes\s*\(y\)|\bproceed\?\s*\([yY]\/[nN]\)/i;
 const YNA_PROMPT_RE = /\[[yY]\/[nN]\/[aA]\]|\([yY]\/[nN]\/[aA]\)/i;
@@ -435,7 +439,8 @@ export function detectPermissionPromptStyle(
       while (
         start > 0 &&
         /^\s{2,}\S/.test(tail[start - 1]!) &&
-        !PROMPT_HEADER_RE.test(tail[start - 1]!)
+        !PROMPT_HEADER_RE.test(tail[start - 1]!) &&
+        !MENU_HEADER_RE.test(tail[start - 1]!)
       ) {
         start--;
       }

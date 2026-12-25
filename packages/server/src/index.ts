@@ -71,6 +71,7 @@ export * from "./adapters/filePreview.js";
 export * from "./adapters/sessionMetadata.js";
 export * from "./adapters/permissionKeys.js";
 export * from "./adapters/permissionOptions.js";
+export * from "./adapters/permissionPromptPatterns.js";
 export * from "./adapters/agyApprovalDialogs.js";
 export * from "./adapters/herdrAgentInfo.js";
 export * from "./adapters/promptQueue.js";
