@@ -1,4 +1,5 @@
 import { looseCommands } from "./looseShell.js";
+import { RUNS_TEXT_RE } from "./shellCommands.js";
 
 const MAX_TEXT = 65_536;
 
@@ -10,7 +11,7 @@ const COMPLEX_USE_RE = /\$\{(?![a-z_]\w*\})|\$(?:[a-z_]\w*|\{\w+\})(?:\[|:[a-z&]
 const ARGUMENT_RE = /\$\{?[\d@*]/;
 /** Commands that give a variable another value, or take it away, without a `NAME=` that says so. */
 const BINDS_RE =
-  /\b(?:read|mapfile|readarray|sysread|getopts|getln|vared|zparseopts|zstat|strftime|zformat|unset|let|local|declare|typeset|integer|float|private|env|exec)\b|\bprintf?\s+-\w*v\b|\bset\s+[-+]A\b/;
+  /\b(?:read|mapfile|readarray|sysread|getopts|getln|vared|zparseopts|zstat|strftime|zformat|unset|let|local|declare|typeset|integer|float|private|env|exec)\b|\bprintf?\b[^;|&\n]*\s-\w*v|\bset\s+[-+]A\b|\(\(|\b(?:for|foreach|select)\s+\w+\s+(?!in\b)\w/;
 
 /** `NAME=value` as a command of its own, at the place where the last one ended. */
 const FIRST_SET_RE =
@@ -18,29 +19,30 @@ const FIRST_SET_RE =
 const FIRST_LOOP_RE = /\s*for\s+([a-z_]\w*)\s+in[ \t]+([^;\n]*)[;\n]\s*do\s/iy;
 /** Every place that sets a variable, wherever it stands. */
 const ANY_SET_RE = /(?<![\w-])([a-z_]\w*)(?:\[[^\]]*\])?\+?=|\b(?:for|foreach|select)\s+([a-z_]\w*)/gi;
+/** Text in which the shell leaves `$NAME` (single quotes) or `\$NAME` as it is, for whoever reads it next. */
+export const QUOTED_RE = /"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]/g;
 const LONGER_PATH_RE = /\bPATH=\S*\$(?:PATH\b|\{PATH\})/g;
 
-/** Set in the queue as well, and never empty: an empty one would join the text around it, as in `p${X}ush`. */
-const ALWAYS_SET = new Set(["HOME", "PWD", "SHELL", "TERM"]);
-const PASSED_ON = new Set(["USER", "LOGNAME", "PATH"]);
-const isKnown = (name: string): boolean => ALWAYS_SET.has(name) || (PASSED_ON.has(name) && Boolean(process.env[name]));
+/** More rounds than this are too many to check one by one. */
+const MAX_LOOP = 50;
 
-/** What a loop variable stands for: `{a,b}` in `for x in a b`. Null when the list is not plain words. */
-function loopValue(list: string): string | null {
-  const words = list.trim().split(/\s+/);
-  if (words.some((w) => !/^[^$`("'\\{},]+$/.test(w))) return null;
-  return words.length === 1 ? words[0]! : `{${words.join(",")}}`;
-}
+/** What `commandRunner.ts` gives every command. An empty one would join the text around it, as in `p${X}ush`. */
+const FIXED = new Map(
+  Object.entries({ TERM: "dumb", USER: process.env.USER, LOGNAME: process.env.LOGNAME }).filter(([, value]) => value)
+);
+/** The checks that read paths know `$HOME` themselves. */
+const isKnown = (name: string): boolean => name === "HOME" || (name === "PATH" && Boolean(process.env.PATH)) || FIXED.has(name);
 
 /**
- * The command with its variables filled in: `R=rm; $R -rf x` becomes `R=rm; rm -rf x`. Only what the command
- * sets first of all counts, as plain text and only once, or as the list of a loop. Anywhere else it may not
- * run, or not in time: `true X=a`, `false && X=a`, `(X=a)`. Null when it uses any other variable. A queued
- * command gets none of its Space's variables, so it would not do what it says in any case.
+ * The command with its variables filled in: `R=rm; $R -rf x` becomes `R=rm; rm -rf x`. A loop gives one text
+ * for each word of its list. Only what the command sets first of all counts, as plain text and only once, or
+ * as the list of a loop. Anywhere else it may not run, or not in time: `true X=a`, `false && X=a`, `(X=a)`.
+ * Null when it uses any other variable. A queued command gets none of its Space's variables, so it would not
+ * do what it says in any case.
  */
-export function fillVariables(command: string): string | null {
+export function fillVariables(command: string): ReadonlyArray<string> | null {
   if (COMPLEX_USE_RE.test(command) || ARGUMENT_RE.test(command)) return null;
-  if (command.search(USES_RE) < 0) return command;
+  if (command.search(USES_RE) < 0) return [command];
   const bare = command.replace(/["'\\]/g, "");
   if (BINDS_RE.test(command) || BINDS_RE.test(bare)) return null;
 
@@ -48,14 +50,17 @@ export function fillVariables(command: string): string | null {
   for (const [, a, b] of bare.replace(LONGER_PATH_RE, "").matchAll(ANY_SET_RE)) {
     timesSet.set((a ?? b)!, (timesSet.get((a ?? b)!) ?? 0) + 1);
   }
+  // Another shell does not get these values: `X=a; bash -c 'echo $X'` prints nothing.
+  const leavesSome = [...command.matchAll(QUOTED_RE)].some(([all]) => (all.startsWith("'") ? all.includes("$") : all.includes("\\$")));
+  const reaches = !leavesSome && !RUNS_TEXT_RE.test(bare);
   const values = new Map<string, string>();
   const fill = (text: string): string | null => {
     let unclear = false;
     const filled = text.replace(USES_RE, (use, a?: string, b?: string) => {
       const name = (a ?? b)!;
-      const value = timesSet.get(name) === 1 ? values.get(name) : undefined;
+      const value = reaches && timesSet.get(name) === 1 ? values.get(name) : undefined;
       unclear ||= value === undefined && (timesSet.has(name) || !isKnown(name));
-      return value ?? use;
+      return value ?? FIXED.get(name) ?? use;
     });
     return unclear || filled.length > MAX_TEXT ? null : filled;
   };
@@ -72,11 +77,18 @@ export function fillVariables(command: string): string | null {
     if (value !== null) values.set(set[1]!, value);
   }
   const loop = next(FIRST_LOOP_RE);
-  const list = loop && loopValue(loop[2]!);
-  if (loop && list) values.set(loop[1]!, list);
-  return fill(command);
+  const list = loop?.[2]!.trim().split(/\s+/) ?? [];
+  if (list.length > MAX_LOOP) return null;
+  if (!loop || !list.every((word) => /^[^$`("'\\{}]+$/.test(word))) {
+    const filled = fill(command);
+    return filled === null ? null : [filled];
+  }
+  const texts = list.map((word) => {
+    values.set(loop[1]!, word);
+    return fill(command);
+  });
+  return texts.some((text) => text === null) ? null : (texts as string[]);
 }
-
 
 /**
  * In zsh and bash, `$'\x2df'` is `-f`. Reads such codes everywhere, wherever the quotes begin or end. Null when
@@ -102,7 +114,7 @@ export function readCodes(command: string): string | null {
 
 /** Words that can stand before the name of a program. */
 const BEFORE_NAME_RE =
-  /^(?:[a-z_]\w*\+?=.*|[{!-]|do|then|else|elif|if|while|until|sudo|doas|exec|command|builtin|env|time|nice|nohup|eval|xargs|caffeinate|noglob|nocorrect)$/is;
+  /^(?:[a-z_]\w*\+?=.*|[{!-]|do|then|else|elif|if|while|until|sudo|doas|exec|command|builtin|env|time|nice|nohup|eval|xargs|caffeinate|noglob|nocorrect|repeat|\d+)$/is;
 
 /** Where the name of a program can stand: `sudo`, `bob` and `rm` in `sudo -u bob rm x`. */
 export function programPlaces(words: ReadonlyArray<string>): ReadonlyArray<number> {

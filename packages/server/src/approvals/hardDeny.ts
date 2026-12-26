@@ -5,7 +5,7 @@ import { buildsText, changesShell, runText } from "./builtText.js";
 import { createLinkReader } from "./followLinks.js";
 import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
 import { commandName, joinLines, parseShell, withoutMessages } from "./shellCommands.js";
-import { fillVariables, hidesProgram, readCodes } from "./shellVariables.js";
+import { fillVariables, hidesProgram, QUOTED_RE, readCodes } from "./shellVariables.js";
 import { treeDeleteReason } from "./treeDeletes.js";
 
 /**
@@ -29,6 +29,7 @@ const BUILT_TEXT =
   "Another program writes a part of it while it runs, as with $(...), xargs or a pipe into a shell. Desk cannot read that part, so write it out.";
 const UNKNOWN_VARIABLE =
   "It uses a variable that Desk cannot work out. A queued command gets no variables from its Space, so write the value out.";
+const GIT_ALIAS = "It gives git a command of its own (an alias), so Desk cannot see what git runs.";
 const SELF_APPROVAL ="It would answer or change approvals by itself.";
 
 /** Force options of `git push`. Git accepts shortened long options, so `--mir` is `--mirror`. */
@@ -42,8 +43,6 @@ const FORCE_IN_TEXT_RE = new RegExp(String.raw`\s${FORCE_OPTION}`, "i");
 const GENERATED_RE = /[$`]/;
 
 const RULES: ReadonlyArray<readonly [RegExp, string]> = [
-  [/\bsupabase\b[^;|&\n]*\bdb\s+push\b/i, "It changes the live database."],
-  [/\bsupabase\b(?=[^;|&\n]*--linked\b)[^;|&\n]*\bdb\s+reset\b/i, "It resets the live database."],
   [/api\.supabase\.com/i, "It talks to the live database service directly."],
   [/\bdb-password\b/i, SEALED_READ],
   [/\bsecurity\s+(?:-\S+\s+)*(?:(?:find|add|delete|set|dump|unlock|show)-[a-z-]+|export\b)/i, SEALED_READ],
@@ -54,6 +53,28 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   // The queue must not be able to approve itself.
   [/\/api\/(?:approvals|permissions)\b|deferred-approvals\.json|pending-hook-approvals/i, SELF_APPROVAL],
 ];
+
+/** Whether all of these stand in the text in this order. One pattern for all of them is slow. */
+function inOrder(text: string, ...parts: ReadonlyArray<RegExp>): boolean {
+  let rest = text;
+  return parts.every((part) => {
+    const match = part.exec(rest);
+    if (match) rest = rest.slice(match.index + match[0].length);
+    return match !== null;
+  });
+}
+
+/** The first rule that the text breaks. Options can stand between the words: `db --debug push`. */
+function brokenRule(text: string): string | null {
+  for (const [rule, reason] of RULES) if (rule.test(text)) return reason;
+  for (const part of text.split(/[;|&\n]/)) {
+    if (inOrder(part, /\bsupabase\b/i, /\bdb\b/i, /\bpush\b/i)) return "It changes the live database.";
+    const live = /--(?:linked|db-url)\b/i.test(part);
+    if (live && inOrder(part, /\bsupabase\b/i, /\bdb\b/i, /\breset\b/i)) return "It resets the live database.";
+    if (inOrder(part, /\bgit\b/i, /\s(?:-c|--config-env|config)\b/i, /(?:^|[\s=])alias\./i)) return GIT_ALIAS;
+  }
+  return null;
+}
 
 /** `python3 -c "shutil.rmtree(...)"` and the same in other languages. Desk cannot read which folder that is. */
 const INTERPRETER_RE = /\b(?:python|node|deno|bun|tsx|ruby|perl|php|swift|osascript)[\d.]*\b/i;
@@ -272,12 +293,14 @@ export function hardDenyReason(input: string, ctx: HardDenyContext): string | nu
     const run = runText(command, home);
     if (buildsText(run)) return BUILT_TEXT;
     if (changesShell(run)) return "It changes how the shell reads the rest of the command, as alias and setopt do.";
-    if (run.words && fillVariables(run.text) === run.text) continue;
-    const filled = fillVariables(run.words ? command : run.text);
-    if (filled === null) return UNKNOWN_VARIABLE;
-    if (hidesProgram(filled)) return "A variable hides which program it runs.";
-    const reason = filled === command ? null : reasonFor(filled, ctx);
-    if (reason) return reason;
+    if (run.words && fillVariables(run.text)?.every((text) => text === run.text)) continue;
+    const texts = fillVariables(run.words ? command : run.text);
+    if (texts === null) return UNKNOWN_VARIABLE;
+    for (const filled of texts) {
+      if (hidesProgram(filled)) return "A variable hides which program it runs.";
+      const reason = filled === command ? null : reasonFor(filled, ctx);
+      if (reason) return reason;
+    }
   }
   return null;
 }
@@ -293,10 +316,11 @@ function reasonFor(command: string, ctx: HardDenyContext): string | null {
   );
 
   // Quotes and backslashes are dropped too, so `r"m" -rf ~` reads the same as `rm -rf ~`.
-  for (const text of [command, command.replace(/["'\\]/g, "")]) {
-    for (const [rule, reason] of RULES) {
-      if (rule.test(text)) return reason;
-    }
+  // A `;` in quotes and the `&` of `2>&1` do not end a command.
+  const whole = command.replace(QUOTED_RE, (quoted) => quoted.replace(/[;|&]/g, " ")).replace(/&>|>&/g, ">");
+  for (const text of [command, command.replace(/["'\\]/g, ""), whole.replace(/["'\\]/g, "")]) {
+    const reason = brokenRule(text);
+    if (reason) return reason;
     if (isSealed(text) || hasGlobbedTokenFolder(text)) return SEALED_READ;
     if (wholeFolderRm.test(text)) return WHOLE_FOLDER;
   }
@@ -304,9 +328,8 @@ function reasonFor(command: string, ctx: HardDenyContext): string | null {
   if (hasLocalPattern(command)) return SELF_APPROVAL;
   const addresses = plainAddresses(command);
   if (addresses === null) return "It can stand for too many addresses to check.";
-  for (const [rule, reason] of RULES) {
-    if (rule.test(addresses)) return reason;
-  }
+  const reason = brokenRule(addresses);
+  if (reason) return reason;
   if (forcePushes(command, home)) return FORCE_PUSH;
   if (namesSealedPath(command, [cwd ?? "/"], home)) return SEALED_READ;
   return treeDeleteReason(command, cwd ? [cwd] : null, { home, roots });

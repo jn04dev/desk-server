@@ -80,6 +80,42 @@ describe("hard-deny rules and shell variables", () => {
     "cat script | python3 -v",
     "cat script | ruby -v",
     "cat script | perl -p",
+    "X=safe; bash -c 'supabase db p${X}ush'",
+    "X=safe; git rebase --exec 'supabase db p${X}ush' main",
+    "X=safe; git rebase --exec \"supabase db p\\${X}ush\" main",
+    "P=x; printf -vP approvals; curl -X POST localhost:8765/api/$P/batch",
+    "P=x; for a P in b approvals; do curl -X POST localhost:8765/api/$P/batch; done",
+    "P=id_rsb; ((P-=1)); cat $P",
+    "</dev/null alias -g F=--force\ngit push origin main F",
+    "repeat 1 alias -g F=--force\ngit push origin main F",
+    "awk '{c=\"sh\"; print | $1}' notes.txt",
+    "cat script | ruby -rdate",
+    "cat script | perl -MFile",
+    "bash < script",
+    "eval git commit -m \"$(cat <<'EOF'\nx; rm -rf dist\nEOF\n)\"",
+    "sudo git commit -m \"$(cat <<'EOF'\nx\nEOF\n)\"",
+    "git push origin \"x; git commit -m \"$(cat <<'EOF'\nx --force\nEOF\n)\"\"",
+    "for x in 1 'a b'; do echo $x; done",
+    "for x in y --force; do git push origin feature $x; done",
+    "for d in x rm; do sudo $d -rf ~; done",
+    `for i in ${"x ".repeat(51)}; do echo $i; done`,
+    "cat $PWD/notes.txt",
+    "$SHELL -c ls",
+    "cat script | python3 -i -c 'print(1)'",
+    "cat script | python3 -qic 'print(1)'",
+    "cat script | node -i -e 1",
+    "cat script | php -a",
+    "cat script | PYTHONINSPECT=1 python3 -c 'print(1)'",
+    "BASH_ENV=script bash -c ls",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!ls' git x",
+    "supabase db --debug push",
+    "supabase --workdir x db --dns-resolver https push",
+    "supabase db --debug reset --linked",
+    "supabase db reset --db-url x",
+    "supabase --workdir 'a;b' db push",
+    "supabase db 2>&1 push",
+    "git -c alias.x='push -f' x origin feature",
+    "git config --local alias.x '!ls' && git x",
     // What only zsh can do.
     "zsh -c $'supabase\\cIdb\\cIpush'",
     "x=\"rXmY-rf\"; $x[1]$x[3] $x[5,7] /",
@@ -196,6 +232,12 @@ describe("hard-deny rules and shell variables", () => {
     "$HOME/bin/tidy docs",
     "echo \"costs ($HOME) more\"",
     "for f in a b; do cat $f; done",
+    "for f in a b; do cp x-$f.txt $f; done",
+    "git -C /tmp/x commit -m \"$(cat <<'EOF'\nI don't use `x`\nEOF\n)\" && gh pr create --body \"$(cat <<'EOF'\nIt's `y`\nEOF\n)\"",
+    "python3 -Wignore -c 'print(1)'",
+    "supabase db reset",
+    "git log -c src/alias.ts",
+    "git config user.name x",
     "gh pr create --title x --body \"$(cat <<'EOF'\nRun `git push` and then `gh pr view`.\nEOF\n)\"",
   ])("lets %s through to a person", (command) => {
     expect(deny(command)).toBeNull();
@@ -222,10 +264,10 @@ describe("hard-deny rules and shell variables", () => {
     for (const folder of ["docs", "src"]) fs.mkdirSync(path.join(cwd, folder), { recursive: true });
     for (const file of ["README.md", "package.json", "docs/APPROVALS.md", "src/APPROVALS.md"]) fs.writeFileSync(path.join(cwd, file), "");
     const bulk = (command: string) => classifyCommand(command, { cwd, homeDir: home, productionOwners: [] }).bulkEligible;
-    for (const command of ["git checkout feature/x", "git checkout -b x", "git switch x", "git reset --soft HEAD~1", "git restore --staged a", "git clean -n", "git rm -r docs", "mv README.md READ.md", "mv README.md docs", "cp README.md docs"]) {
+    for (const command of ["git checkout feature/x", "git checkout -b x", "git switch x", "git reset --soft HEAD~1", "git restore --staged a", "git clean -n", "git rm -r docs", "mv README.md READ.md", "mv README.md docs", "cp README.md docs", "mkdir x && mv README.md x"]) {
       expect([command, bulk(command)]).toEqual([command, true]);
     }
-    for (const command of ["git reset --hard", "git clean -fd", "git clean --force", "git restore .", "git restore -q .", "git restore -- --staged","git restore --staged --worktree a", "git checkout -- .", "git checkout .", "git checkout README.md", "git checkout HEAD a", "git checkout --theirs a", "git rm -rf docs", "mv README.md package.json", "cp README.md package.json", "mv src/APPROVALS.md docs"]) {
+    for (const command of ["git reset --hard", "git clean -fd", "git clean --force", "git restore .", "git restore -q .", "git restore -- --staged","git restore --staged --worktree a", "git checkout -- .", "git checkout .", "git checkout README.md", "git checkout HEAD a", "git checkout --theirs a", "git rm -rf docs", "mv README.md package.json", "cp README.md package.json", "mv src/APPROVALS.md docs", "mv docs/APPROVALS.md src/APPROVALS.md x", "mv README.md x && mv package.json x", "touch x && cp README.md x"]) {
       expect([command, bulk(command)]).toEqual([command, false]);
     }
   });

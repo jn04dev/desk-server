@@ -47,7 +47,7 @@ const alone = (category: DeferredApprovalCategory): CommandClass => ({ category,
 const PRODUCTION_WORD_RE = /(?:^|[^a-z])(?:prod|production|deploy(?:ment|s)?|promote|publish|release|live)(?:$|[^a-z])/i;
 /** Tools that act on live services. Matched on the raw text, so an unreadable command is still labelled. */
 const PRODUCTION_TEXT_RE =
-  /\bgit\b[^;|&\n]*\bpush\b|\bgh\b[^;|&\n]*\b(?:pr\s+merge|release|workflow|api)\b|\b(?:vercel|netlify|wrangler|flyctl|fly|heroku|firebase|gcloud|aws|terraform|pulumi|kubectl|helm|supabase|psql|pg_restore|mysql|mariadb|sqlite3|mongosh|redis-cli|railway|alembic|flyway|liquibase|dbmate|pg_\w+|createdb|dropdb|mysqldump|mongodump|mongorestore)\b|\bprisma\s+db\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bdocker\s+push\b|\bmigrat(?:e|ion)\b/i;
+  /\bgit\b[^;|&\n]*\bpush\b|\bgh\b[^;|&\n]*\b(?:pr\s+merge|release|workflow|api)\b|\b(?:vercel|netlify|wrangler|flyctl|fly|heroku|firebase|gcloud|aws|terraform|pulumi|kubectl|helm|supabase|psql|pg_restore|mysql|mariadb|sqlite3|mongosh|redis-cli|railway|alembic|flyway|liquibase|dbmate|pg_\w+|createdb|dropdb|vacuumdb|reindexdb|clusterdb|drizzle-kit|mysqldump|mongodump|mongorestore)\b|\bprisma\s+db\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bdocker\s+push\b|\bmigrat(?:e|ion)\b/i;
 const LIVE_REFS = new Set(["main", "master", "production", "prod", "live", "release", "releases", "deploy", "head", "gh-pages", "trunk"]);
 const REF_RE = /^\w[\w./-]*(?::\w[\w./-]*)?$/;
 const REMOTE_NAME_RE = /^\w[\w.-]*$/;
@@ -138,7 +138,8 @@ function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: Classif
     // Overwriting a file loses what was in it.
     const exists = (t: string) => fs.existsSync(resolveWord(t, place.here));
     const overFile = moves && exists(last) && !fs.statSync(resolveWord(last, place.here)).isDirectory();
-    if (overFile || written.some(exists)) return alone("local");
+    const sameName = new Set(written.map((t) => t.toLowerCase())).size < written.length;
+    if (overFile || sameName || written.some(exists)) return alone("local");
     const known = !unclear && targets.length > 0 && options.every((o) => FILE_ACTION_OPTIONS.has(o));
     // A copy under another name would hide what is in it.
     if (moves && targets.some((t) => isPrivateFile(t, place))) return alone("local");
@@ -226,6 +227,7 @@ export function classifyCommand(command: string, ctx: ClassifyContext): CommandC
   const certain = parsed.joins.every((join) => join === "&&");
   let here = work;
   let known = true;
+  let changed = false;
   let result: CommandClass | null = null;
   for (const { words } of parsed.commands) {
     if (words[0] === "cd") {
@@ -240,8 +242,12 @@ export function classifyCommand(command: string, ctx: ClassifyContext): CommandC
     }
     const inWorkFolder = known && isProject && here === work;
     const inProject = inWorkFolder || (known && isProject && staysInside(here, work));
-    const verdict = classifySimple(words, { here, inWorkFolder, inProject, roots }, ctx);
+    let verdict = classifySimple(words, { here, inWorkFolder, inProject, roots }, ctx);
     if (verdict === "neutral") continue;
+    // `mv a c && mv b c`: whether a file is overwritten depends on what ran before.
+    const name = commandName(words[0]!);
+    if (changed && (name === "cp" || name === "mv") && verdict.bulkEligible) verdict = alone("local");
+    changed ||= name !== "mkdir";
     if (verdict.category === "production") return PRODUCTION;
     if (!result || (result.bulkEligible && !verdict.bulkEligible)) result = verdict;
   }

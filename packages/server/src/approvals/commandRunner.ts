@@ -73,10 +73,10 @@ export function createCommandRunner(opts: { readonly timeoutMs: number }): Comma
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (killTimer) {
-          clearTimeout(killTimer);
-          signal("SIGKILL");
-        }
+        if (killTimer) clearTimeout(killTimer);
+        // What it left in the background ends here too. Otherwise it would go on while the next command runs in
+        // the same folder, with no time limit and nobody watching.
+        signal("SIGKILL");
         running.delete(child);
         child.stdout.destroy();
         child.stderr.destroy();

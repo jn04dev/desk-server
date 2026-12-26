@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { createCommandRunner, type CommandRunner } from "@desk-v2/server";
 import { anyone, git, makeQueue } from "./support/approvalsKit.js";
 import { until, type Cleanup } from "./support/deskOverHerdr.js";
 
@@ -86,12 +87,12 @@ describe("queueing a command ahead of time", () => {
 describe("approving one command", () => {
   it("runs the exact command in its folder, keeps the outcome and tells the pane", async () => {
     const q = makeQueue(cleanup);
-    const item = await q.queue(`printf '%s' "$PWD" > where.txt; echo done`);
+    const item = await q.queue("pwd > where.txt; echo done");
     expect(item.bulkEligible).toBe(false);
     const res = await q.service.approve(item.id, false, anyone);
     expect(res).toMatchObject({ ok: true, status: 202, item: { status: "running" } });
     expect(await until(() => q.service.get(item.id)?.status === "succeeded")).toBe(true);
-    expect(read(path.join(q.repo, "where.txt"))).toBe(q.repo);
+    expect(read(path.join(q.repo, "where.txt")).trim()).toBe(q.repo);
     expect(q.service.get(item.id)).toMatchObject({ exitCode: 0, outputExcerpt: "done", note: null });
     q.service.observe(q.spaces);
     expect(await until(() => q.sent.length === 1)).toBe(true);
@@ -176,6 +177,15 @@ describe("approving one command", () => {
     await q.service.approve(item.id, false, anyone);
     expect(await until(() => q.service.get(item.id)?.status === "failed", 5000)).toBe(true);
     expect(q.service.get(item.id)?.note).toMatch(/ran too long/);
+    await new Promise((r) => setTimeout(r, 1700));
+    expect(fs.existsSync(path.join(q.repo, "late.txt"))).toBe(false);
+  });
+
+  it("ends what a command left in the background, before the next one starts in that folder", async () => {
+    const q = makeQueue(cleanup);
+    const item = await q.queue("(sleep 1.5; touch late.txt) & echo done");
+    await q.service.approve(item.id, false, anyone);
+    expect(await until(() => q.service.get(item.id)?.status === "succeeded")).toBe(true);
     await new Promise((r) => setTimeout(r, 1700));
     expect(fs.existsSync(path.join(q.repo, "late.txt"))).toBe(false);
   });
@@ -312,7 +322,20 @@ describe("bulk approve", () => {
   });
 
   it("runs safe items one after the other in one folder, each once", async () => {
-    const q = makeQueue(cleanup);
+    const real = createCommandRunner({ timeoutMs: 10_000 });
+    const ran: string[] = [];
+    let now = 0;
+    let most = 0;
+    const run: CommandRunner["run"] = async (command, cwd) => {
+      ran.push(command);
+      most = Math.max(most, ++now);
+      const result = await real.run(command, cwd);
+      // Time for another one to start, if nothing held it back.
+      await new Promise((r) => setTimeout(r, 50));
+      now--;
+      return result;
+    };
+    const q = makeQueue(cleanup, { runner: { run, stopAll: real.stopAll } });
     const ids: string[] = [];
     for (const name of ["a", "b", "c"]) ids.push((await q.queue(`mkdir ${name}`)).id);
     const [first, second] = await Promise.all([
@@ -322,6 +345,7 @@ describe("bulk approve", () => {
     expect([first.ok, second.ok].sort()).toEqual([false, true]);
     expect(await until(() => ids.every((id) => q.service.get(id)?.status === "succeeded"))).toBe(true);
     expect(fs.readdirSync(q.repo).sort()).toEqual([".git", "a", "b", "c"]);
+    expect([ran, most]).toEqual([["mkdir a", "mkdir b", "mkdir c"], 1]);
   });
 
   it("refuses stale, unknown and running items, and leaves out one that drifts on the way", async () => {
