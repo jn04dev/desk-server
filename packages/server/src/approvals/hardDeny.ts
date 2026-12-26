@@ -39,6 +39,9 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/\/api\/(?:approvals|permissions)\b|deferred-approvals\.json|pending-hook-approvals/i, SELF_APPROVAL],
 ];
 
+/** A path on this Mac with a group that is not a plain number range. A second net below `plainAddresses`. */
+const LOCAL_PATTERN_RE = /(?:\blocalhost|\b127\.[\d.]+|\b0\.0\.0\.0|\[::1?\])[^\s?"']*(?:\{|\[(?!\d+-\d+\]))/i;
+
 /** Files and folders with sign-in tokens and keys. Matched on the text and on every path it names. */
 const SEALED_PATHS: ReadonlyArray<RegExp> = [
   /\.keychain(?:-db)?\b|\bKeychains\b/i,
@@ -117,7 +120,10 @@ function namesSealedPath(
   if (start.some((folder) => sealed(folder))) return true;
   const text = command.replace(/\$(?:HOME\b|\{HOME\})/g, home);
   const parsed = parseShell(text, home);
-  const commands = parsed.ok ? parsed.commands.map((c) => c.words) : looseCommands(text, { bracesGroup: true, comments: true });
+  // A brace can group commands or list words, so text with braces is read both ways.
+  const commands = parsed.ok
+    ? parsed.commands.map((c) => c.words)
+    : [true, false].flatMap((bracesGroup) => looseCommands(text, { bracesGroup, comments: true }));
   let folders = [...start];
   for (const words of commands) {
     const paths = words.filter((w) => !w.startsWith("-")).map((w) => w.replace(/^~(?=\/|$)/, home));
@@ -199,6 +205,7 @@ function reasonFor(command: string, ctx: HardDenyContext): string | null {
     if (isSealed(text) || hasGlobbedTokenFolder(text)) return SEALED_READ;
     if (wholeFolderRm.test(text)) return WHOLE_FOLDER;
   }
+  if (LOCAL_PATTERN_RE.test(command)) return SELF_APPROVAL;
   const addresses = plainAddresses(command);
   if (addresses === null) return "It can stand for too many addresses to check.";
   for (const [rule, reason] of RULES) {

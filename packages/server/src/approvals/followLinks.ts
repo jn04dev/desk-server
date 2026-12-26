@@ -16,19 +16,13 @@ function globTest(part: string): ((name: string) => boolean) | null {
   if (!/[*?[]/.test(part)) return null;
   // As in the shell, `*` leaves out hidden names.
   const mayMatch = (name: string): boolean => part.startsWith(".") || !name.startsWith(".");
+  // Brackets have many forms (`[!a]`, `[^a]`, `[[:alpha:]]`), so they count as a match for any text.
+  const simple = part.replace(/\[.*\]/s, "*").replace(/\*+/g, "*");
   // A pattern with many stars is slow to test, so it counts as a match for every name.
-  if (part.replace(/\*+/g, "*").split("*").length - 1 > MAX_STARS) return mayMatch;
-  const source = part
-    .replace(/[.+^${}()|\\]/g, "\\$&")
-    .replace(/\[!/g, "[^")
-    .replace(/\*+/g, ".*")
-    .replace(/\?/g, ".");
-  try {
-    const re = new RegExp(`^${source}$`, "is");
-    return (name) => mayMatch(name) && re.test(name);
-  } catch {
-    return null;
-  }
+  if (simple.split("*").length - 1 > MAX_STARS) return mayMatch;
+  const source = simple.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  const re = new RegExp(`^${source}$`, "is");
+  return (name) => mayMatch(name) && re.test(name);
 }
 
 /**

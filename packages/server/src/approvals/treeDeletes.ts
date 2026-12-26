@@ -136,6 +136,8 @@ interface Reading {
   readonly folders: Folders;
   /** The words come from a pipe as well, so not all targets are in the text. */
   readonly fromInput: boolean;
+  /** The command makes a link before it deletes. Desk cannot follow a link that is not there yet. */
+  readonly afterLink: boolean;
   readonly nested: number;
 }
 
@@ -162,7 +164,7 @@ function commandReason(words: ReadonlyArray<string>, how: Reading, ctx: TreeDele
     }
     const deletes = deletesTrees(names[i]!, args) || (fromInput && names[i] === "trash");
     if (!deletes) continue;
-    if (fromInput) return UNKNOWN_TARGET;
+    if (fromInput || how.afterLink) return UNKNOWN_TARGET;
     const reason = names[i] === "find" ? targetsReason(findFolders(args), how.folders, ctx) : deleteReason(words, i, how, ctx);
     if (reason) return reason;
   }
@@ -202,6 +204,13 @@ function afterMove(name: string, args: ReadonlyArray<string>, folders: Folders, 
   return folders?.map((folder) => resolveWord(to, folder)) ?? null;
 }
 
+/** Whether the shell can be in another folder after this command, as after `builtin -- cd x` or `source x`. */
+function mayMove(words: ReadonlyArray<string>): boolean {
+  // A `.` further on is only a folder, as in `git add .`.
+  const command = words.find((word) => !STARTERS.has(nameOf(word)) && !word.startsWith("-") && !/^\w+=/.test(word));
+  return (command !== undefined && RUNS_HERE.has(command)) || words.some((word) => FOLDER_CHANGES.has(word));
+}
+
 /** For commands with variables, loops and the like: every delete in the text must have plain targets. */
 function unreadableReason(command: string, how: Reading, ctx: TreeDeleteContext): string | null {
   // As the shell reads it, and once more without any quotes, in case Desk misjudged where one ends.
@@ -210,7 +219,7 @@ function unreadableReason(command: string, how: Reading, ctx: TreeDeleteContext)
     ...looseCommands(command, { bracesGroup, comments: true }),
     ...looseCommands(bare, { bracesGroup, comments: false }),
   ]);
-  const moves = commands.some((words) => words.some((word) => FOLDER_CHANGES.has(word)));
+  const moves = commands.some(mayMove);
   for (const words of commands) {
     const reason = commandReason(words, moves ? { ...how, folders: null } : how, ctx);
     if (reason) return reason;
@@ -237,10 +246,8 @@ function scriptReason(command: string, how: Reading, ctx: TreeDeleteContext): st
       if (certain) here = next;
       else here = next && here ? [...new Set([...here, ...next])] : null;
       if (here && here.length > MAX_FOLDERS) here = null;
-    } else {
-      // `builtin -- cd x`. A `.` further on is only a folder, as in `git add .`.
-      const command = words.find((word) => !STARTERS.has(nameOf(word)) && !word.startsWith("-")) ?? "";
-      if (RUNS_HERE.has(command) || withoutMessages(words).some((word) => FOLDER_CHANGES.has(word))) here = null;
+    } else if (mayMove(withoutMessages(words))) {
+      here = null;
     }
   }
   return null;
@@ -248,5 +255,8 @@ function scriptReason(command: string, how: Reading, ctx: TreeDeleteContext): st
 
 /** Returns why a command that deletes whole folders is refused, or null. */
 export function treeDeleteReason(command: string, folders: Folders, ctx: TreeDeleteContext): string | null {
-  return scriptReason(command, { folders, fromInput: false, nested: 0 }, ctx);
+  const bare = command.replace(/["'\\]/g, "");
+  const link = bare.search(/\bln\b/);
+  const afterLink = link >= 0 && /\b(?:rm|find|trash)\b/.test(bare.slice(link));
+  return scriptReason(command, { folders, fromInput: false, afterLink, nested: 0 }, ctx);
 }
