@@ -125,6 +125,10 @@ describe("live pane chrome never becomes a spoken turn", () => {
     ).toEqual([spoken, "assistant:Both calendars are clear today."]);
   });
 
+  it("does not take loose text after a /voice command for a reply", () => {
+    expect(turnsOf("> /voice", "", "Voice chat is starting", "", RULE, ...question)).toEqual([spoken]);
+  });
+
   it("does not show the /voice command or its hint text as conversation", () => {
     expect(
       turnsOf(
@@ -351,6 +355,23 @@ describe("a live row gives way to the transcript exactly once", () => {
     expect(flushed[0]!.local).toBe(true);
   });
 
+  it("keeps a secret hidden through every reprint and every stored line that holds the same words", () => {
+    const one = "Use the staging key I gave you this morning";
+    const two = `${one} for the deploy`;
+    const three = `${two} and then check the calendar.`;
+    const rows = [
+      { ...lv(0, "user", one, "2026-12-26T07:23:33.000Z"), local: true },
+      lv(1, "user", two, "2026-12-26T07:23:36.000Z"),
+      lv(2, "user", three, "2026-12-26T07:23:40.000Z"),
+    ];
+    expect(orderAndCoalesceFeed(rows)).toEqual([{ ...rows[2], local: true }]);
+
+    const said = (step: number, time: string, text: string) =>
+      talkerStep(step, "2026-12-26T07:26:59Z", [`[2026-12-25T23:${time}-08:00] user: "${text}"`]);
+    const flushed = orderAndCoalesceFeed([...said(146, "23:33", one), ...said(147, "23:40", three), ...rows]);
+    expect(flushed.map((f) => [f.text, f.local])).toEqual([[one, true], [three, true]]);
+  });
+
   it("still shows a sentence said a second time that the transcript does not have yet", () => {
     const text = "Both calendars are clear today.";
     const feed = orderAndCoalesceFeed([...talker(text), lv(0, "assistant", text, at), lv(1, "assistant", text, "2026-12-26T07:24:00.000Z")]);
@@ -363,6 +384,12 @@ describe("a live row gives way to the transcript exactly once", () => {
     const feed = orderAndCoalesceFeed([...cut, lv(0, "assistant", whole, at)]);
     expect(feed).toHaveLength(1);
     expect(feed[0]).toMatchObject({ id: cut[0]!.id, text: whole });
+  });
+
+  it("does not repeat words when a cut line says the same opening twice", () => {
+    const cut = talker("I'll check the build and I'll check the");
+    const whole = "I'll check the build and I'll check the calendar for today.";
+    expect(conversation(orderAndCoalesceFeed([...cut, lv(0, "assistant", whole, at)]))).toEqual([`assistant:${whole}`]);
   });
 
   it("matches a written reply to its on-screen rendering, where links look different", () => {

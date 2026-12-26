@@ -144,19 +144,28 @@ function matchLiveTurn(live: FeedItem, stored: FeedItem, storedKind: string | un
 
 /** The stored line plus what the screen shows after its cut, or null when the two do not line up exactly. */
 function completeCutLine(stored: string, live: string): string | null {
-  const pos = stored.lastIndexOf(live.slice(0, MIN_PARTIAL_MATCH_CHARS));
-  return pos >= 0 && live.startsWith(stored.slice(pos)) ? stored.slice(0, pos) + live : null;
+  const head = live.slice(0, MIN_PARTIAL_MATCH_CHARS);
+  // Earliest first: the longest overlap, so words said twice are not printed a third time
+  for (let pos = stored.indexOf(head); pos >= 0; pos = stored.indexOf(head, pos + 1)) {
+    if (live.startsWith(stored.slice(pos))) return truncateEventText(stored.slice(0, pos) + live, MAX_EVENT_TEXT);
+  }
+  return null;
 }
 
-/** agy prints what the user said a second time, in full, when they go on talking. Only the fuller print counts. */
-function findReprintedUserRows(entries: ReadonlyArray<VoiceFeedEntry>): Set<number> {
+/**
+ * agy prints what the user said a second time, in full, when they go on talking. Only the fuller print counts.
+ * Maps each shorter print to the fuller one after it.
+ */
+function findReprintedUserRows(entries: ReadonlyArray<VoiceFeedEntry>): Map<number, number> {
   const rows = entries.flatMap((e, idx) => (e.meta?.kind === "lv" && e.item.role === "user" ? [{ e, idx }] : []));
-  const reprinted = new Set<number>();
+  const reprinted = new Map<number, number>();
   rows.forEach(({ e, idx }, i) => {
     const said = normOf(e.item);
-    const fuller = rows[i + 1]?.e;
-    if (!fuller || said.length < MIN_REPRINT_CHARS || fuller.ms - e.ms > REPRINT_WINDOW_MS) return;
-    if (sameSessionOrPane(e, fuller) && normOf(fuller.item).startsWith(`${said} `)) reprinted.add(idx);
+    const next = rows[i + 1];
+    if (!next) return;
+    const fuller = next.e;
+    if (said.length < MIN_REPRINT_CHARS || fuller.ms - e.ms > REPRINT_WINDOW_MS) return;
+    if (sameSessionOrPane(e, fuller) && normOf(fuller.item).startsWith(`${said} `)) reprinted.set(idx, next.idx);
   });
   return reprinted;
 }
@@ -174,13 +183,27 @@ export function dropSupersededLiveTurns<E extends VoiceFeedEntry>(entries: Reado
     if (normOf(e.item)) stored.push({ idx, usedUpTo: 0 });
   });
 
-  const dropped = findReprintedUserRows(entries);
+  const markLocal = (idx: number) => {
+    const entry = out[idx]!;
+    if (!entry.item.local) out[idx] = { ...entry, item: { ...entry.item, local: true } };
+  };
+
+  const reprinted = findReprintedUserRows(entries);
+  const dropped = new Set(reprinted.keys());
   entries.forEach((lv, i) => {
     if (lv.meta?.kind !== "lv") return;
-    if (dropped.has(i)) {
-      // The fuller print holds the same words, so a secret in either one hides it
-      const next = lv.item.local ? entries.findIndex((e, j) => j > i && e.meta?.kind === "lv" && e.item.role === "user") : -1;
-      if (next >= 0) out[next] = { ...out[next]!, item: { ...out[next]!.item, local: true } };
+    const fuller = reprinted.get(i);
+    if (fuller !== undefined) {
+      // The same words are in the fuller print and in any stored line that matches, so a secret here hides those too
+      if (out[i]!.item.local) {
+        markLocal(fuller);
+        for (const { idx } of stored) {
+          const auth = entries[idx]!;
+          if (auth.item.role !== lv.item.role || !sameSessionOrPane(lv, auth)) continue;
+          if (lv.ms > 0 && auth.ms > 0 && Math.abs(auth.ms - lv.ms) > LIVE_VOICE_DEDUPE_WINDOW_MS) continue;
+          if (matchLiveTurn(lv.item, auth.item, auth.meta?.kind, 0)) markLocal(idx);
+        }
+      }
       return;
     }
     if (!normOf(lv.item)) {

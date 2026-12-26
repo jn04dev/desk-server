@@ -225,7 +225,7 @@ export function parseAgyLiveVoicePane(screenText: string): ParsedLiveVoiceScreen
     if (curRole && curParagraphs.length > 0) {
       const finalized = finalizeLiveTurn(curRole, curParagraphs.join("\n"));
       if (finalized) turns.push(finalized);
-      plainReplyAllowed = curRole === "user";
+      plainReplyAllowed = finalized !== null && curRole === "user";
     }
     curRole = null;
     curParagraphs = [];
