@@ -321,6 +321,26 @@ describe("dismissing", () => {
     expect(q.sent[0]!.text).toMatch(/dismissed and will not run/);
   });
 
+  it("refuses a caller who may not see the item, and tells them nothing about it", async () => {
+    const q = makeQueue(cleanup);
+    const item = await q.queue("touch a.txt");
+    const refused = q.service.dismiss(item.id, { mayAct: () => false });
+    expect(refused).toMatchObject({ ok: false, status: 403, locked: true });
+    expect(refused).not.toHaveProperty("item");
+    expect(q.service.get(item.id)?.status).toBe("pending");
+  });
+
+  it("never sends a message to a pane that now belongs to another Space", async () => {
+    const q = makeQueue(cleanup);
+    const item = await q.queue("touch a.txt");
+    q.service.dismiss(item.id);
+    q.service.observe(q.spaces.map((s) => ({ ...s, spaceKey: "other" })));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(q.sent).toEqual([]);
+    q.service.observe(q.spaces);
+    expect(await until(() => q.sent.length === 1)).toBe(true);
+  });
+
   it("cannot dismiss what is running", async () => {
     const q = makeQueue(cleanup);
     const item = await q.queue("sleep 0.3");

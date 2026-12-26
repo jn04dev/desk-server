@@ -546,6 +546,7 @@ export function createApprovalService(opts: {
     dismiss(id, caller) {
       const item = visible(id);
       if (!item) return notFound();
+      if (caller && !caller.mayAct(id)) return lockedOut();
       if (claimed.has(id) || item.status === "running") {
         return refuse(409, "It was already approved.", { reason: "already_running", item: toPublic(item) });
       }

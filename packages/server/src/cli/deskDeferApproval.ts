@@ -56,7 +56,7 @@ export async function runDeskDeferApproval(argv: ReadonlyArray<string>, io: Desk
   }
   if (positionals.length !== 1) return usage("give the whole command as one quoted argument.");
   const port = io.env.DESK_PORT?.trim() || "8765";
-  if (!/^\d{1,5}$/.test(port)) return usage("DESK_PORT must be a port number.");
+  if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65_535) return usage("DESK_PORT must be a port number.");
 
   const base = `http://127.0.0.1:${port}`;
   try {

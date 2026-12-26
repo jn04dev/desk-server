@@ -88,7 +88,7 @@ export function startApprovals(opts: {
         clock,
         onChanged,
         audit: (summary, prompt) =>
-          audit(summary, { id: "", title: "", spaceKey: prompt.spaceKey, local: prompt.local }),
+          audit(summary, { id: "", title: "", spaceKey: prompt.spaceKey, local: prompt.local || prompt.hint.isPrivate }),
       });
   return {
     approvals,

@@ -285,7 +285,7 @@ describe("desk-defer-approval", () => {
     expect((await run(["rm", "x"])).code).toBe(2);
     expect((await run(["--approve", "x"])).code).toBe(2);
     expect((await run(["-"], { stdin: " " })).code).toBe(2);
-    expect((await run(["ls"], { env: { DESK_PORT: "80;x" } })).code).toBe(2);
+    for (const port of ["80;x", "0", "99999"]) expect((await run(["ls"], { env: { DESK_PORT: port } })).code).toBe(2);
     expect((await run(["--help"])).out).toMatch(/^Usage: desk-defer-approval/);
     const down = await run(["ls"], { fetch: () => Promise.reject(new Error("no")) });
     expect(down).toMatchObject({ code: 1, err: expect.stringMatching(/cannot reach Desk Server/) });

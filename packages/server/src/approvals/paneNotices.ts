@@ -8,7 +8,7 @@ import type { Space } from "@desk-v2/schema";
 export interface PaneNotice {
   readonly key: string;
   readonly paneId: string;
-  /** The Space the pane belonged to. Pane ids can be used again, so both must still match. */
+  /** The Space the pane belonged to. These ids can be used again, so pane, id and key must all still match. */
   readonly spaceId: string;
   readonly spaceKey: string;
   /** The text is about a private Space or command, and the audit log must say so. */
@@ -54,7 +54,7 @@ export function createPaneNotices(opts: {
           settle(notice);
           continue;
         }
-        const space = spaces.find((s) => s.workspaceId === notice.spaceId);
+        const space = spaces.find((s) => s.workspaceId === notice.spaceId && s.spaceKey === notice.spaceKey);
         const pane = space?.panes.find((p) => p.paneId === notice.paneId);
         // A blocked pane would take the text as the answer to its prompt.
         if (!pane || pane.status === "blocked" || pane.status === "waiting" || pane.status === "stopped") continue;
