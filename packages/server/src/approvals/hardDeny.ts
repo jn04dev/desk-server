@@ -21,6 +21,7 @@ export interface HardDenyContext {
 const FORCE_PUSH = "It force-pushes, which can erase work on the server.";
 const SEALED_READ = "It touches sealed sign-in tokens, keys or passwords.";
 const WHOLE_FOLDER = "It would delete a whole protected folder.";
+const SELF_APPROVAL = "It would answer or change approvals by itself.";
 
 /** Force options of `git push`. Git accepts shortened long options, so `--mir` is `--mirror`. */
 const FORCE_OPTION = String.raw`(?:--(?:forc?e?|m[a-z]*)(?:-[a-z-]*)?(?![a-z])|-[a-zA-Z]*f[a-zA-Z]*\b|\+\S)`;
@@ -34,10 +35,9 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bdb-password\b/i, SEALED_READ],
   [/\bsecurity\s+(?:-\S+\s+)*(?:(?:find|add|delete|set|dump|unlock|show)-[a-z-]+|export\b)/i, SEALED_READ],
   // The queue must not be able to approve itself.
-  [
-    /\/api\/(?:approvals|permissions)\b|deferred-approvals\.json|pending-hook-approvals/i,
-    "It would answer or change approvals by itself.",
-  ],
+  [/\/api\/(?:approvals|permissions)\b|deferred-approvals\.json|pending-hook-approvals/i, SELF_APPROVAL],
+  // `curl` expands `{a,b}` and `[a-z]`, so such a path on this Mac can become an approval route.
+  [/(?:\blocalhost|\b127\.[\d.]+|\b0\.0\.0\.0|\[::1?\])[^\s?]*[{[]/i, SELF_APPROVAL],
 ];
 
 /** Files and folders with sign-in tokens and keys. Matched on the text and on every path it names. */
@@ -61,7 +61,8 @@ const SEALED_PATHS: ReadonlyArray<RegExp> = [
 const isSealed = (text: string): boolean => SEALED_PATHS.some((rule) => rule.test(text));
 const MAX_FOLDERS = 16;
 const MAX_NESTED = 4;
-const FOLDER_WORD_RE = new RegExp(`\\b(?:${[...FOLDER_CHANGES].join("|")})\\b`);
+/** A word that can hold a script of its own. `cat<x` needs no space. */
+const SCRIPT_RE = /[\s<>;|&`]/;
 
 /** `rm` with a recursive flag anywhere, up to the space before one of its targets. */
 const RECURSIVE_RM = String.raw`\brm\b(?=[^;|&\n]*\s(?:-[a-zA-Z]*r[a-zA-Z]*|--r[a-z]*)\b)[^;|&\n]*\s`;
@@ -76,38 +77,68 @@ function hasGlobbedTokenFolder(text: string): boolean {
   return text.split(/[\s'";|&]+/).some((t) => /m365/i.test(t) && /[*?[\]$]/.test(t));
 }
 
-/** Whether the path, or what it links to, is sealed. */
-function leadsToSealed(target: string): boolean {
+const NOT_THERE = new Set(["ENOENT", "ENOTDIR", "ENAMETOOLONG"]);
+
+/** The path with all links followed, as far as it exists. Throws when a part cannot be read. */
+function followLinks(target: string, seen: Map<string, string>): string {
+  const known = seen.get(target);
+  if (known !== undefined) return known;
+  let real: string;
+  try {
+    real = fs.realpathSync.native(target);
+  } catch (error) {
+    const parent = path.dirname(target);
+    if (parent === target || !NOT_THERE.has((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    // A new file, or a glob such as `link/*`: the folder above it can still be a link.
+    real = path.join(followLinks(parent, seen), path.basename(target));
+  }
+  seen.set(target, real);
+  return real;
+}
+
+/** Whether the path, or what it links to, is sealed. A path that cannot be checked counts as sealed. */
+function leadsToSealed(target: string, seen: Map<string, string>): boolean {
   if (isSealed(target)) return true;
   try {
-    return isSealed(fs.realpathSync.native(target));
+    return isSealed(followLinks(target, seen));
   } catch {
-    return false;
+    return true;
   }
 }
+
+/** The word itself, and paths inside it: `--file=x`, `if=x`, `@x`, `HEAD:x`. */
+const pathsIn = (word: string): string[] => [word, ...(/[=@:,]/.test(word) ? word.split(/[=@:,]/).filter(Boolean) : [])];
 
 /**
  * Whether a folder, or a path named from it, is sealed: `cat config` in `~/.ssh` shows no sign of that in
  * its own text. Every `cd` counts, also one that may fail. A `cd` to a variable cannot be followed; such a
  * command is never bulk eligible, so a person reads it first.
  */
-function namesSealedPath(command: string, start: ReadonlyArray<string>, home: string, nested = 0): boolean {
-  if (start.some(leadsToSealed)) return true;
+function namesSealedPath(
+  command: string,
+  start: ReadonlyArray<string>,
+  home: string,
+  nested = 0,
+  seen = new Map<string, string>(),
+): boolean {
+  const sealed = (target: string): boolean => leadsToSealed(target, seen);
+  if (start.some(sealed)) return true;
   const text = command.replace(/\$(?:HOME\b|\{HOME\})/g, home);
   const parsed = parseShell(text, home);
   const commands = parsed.ok ? parsed.commands.map((c) => c.words) : looseCommands(text, { bracesGroup: true, comments: true });
   let folders = [...start];
   for (const words of commands) {
     const paths = words.filter((w) => !w.startsWith("-")).map((w) => w.replace(/^~(?=\/|$)/, home));
-    if (folders.some((folder) => paths.some((p) => leadsToSealed(path.resolve(folder, p))))) return true;
+    const named = words.flatMap(pathsIn).map((w) => w.replace(/^~(?=\/|$)/, home));
+    if (folders.some((folder) => named.some((p) => sealed(path.resolve(folder, p))))) return true;
     // `bash -c '...'`
-    const scripts = nested < MAX_NESTED ? paths.filter((p) => /\s/.test(p) && FOLDER_WORD_RE.test(p)) : [];
-    if (scripts.some((script) => namesSealedPath(script, folders, home, nested + 1))) return true;
+    const scripts = nested < MAX_NESTED ? paths.filter((p) => SCRIPT_RE.test(p)) : [];
+    if (scripts.some((script) => namesSealedPath(script, folders, home, nested + 1, seen))) return true;
     const change = paths.findIndex((p) => FOLDER_CHANGES.has(p));
     const to = change < 0 ? undefined : paths[change + 1] ?? home;
     if (to === undefined) continue;
     const reached = folders.map((folder) => path.resolve(folder, to));
-    if (reached.some(leadsToSealed)) return true;
+    if (reached.some(sealed)) return true;
     folders = [...new Set([...folders, ...reached])];
     // Nobody moves through this many folders in one command. Too many to check is a reason to refuse.
     if (folders.length > MAX_FOLDERS) return true;
@@ -142,6 +173,15 @@ function forcePushes(command: string, home: string): boolean {
   });
 }
 
+/** Addresses as a server reads them: `/api/%61b`, `/api//ab` and `/api/x/../ab` are all `/api/ab`. */
+function asUrl(command: string): string {
+  return command
+    .replace(/["'\\]/g, "")
+    .replace(/%([0-7][0-9a-f])/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\/(?:\.?\/)+/g, "/")
+    .replace(/\/[^/\s]+\/\.\.(?=\/)/g, "");
+}
+
 /** Returns why the command is refused, or null when no hard-deny rule matches. */
 export function hardDenyReason(input: string, ctx: HardDenyContext): string | null {
   if (input.includes("\0")) return "It contains a hidden control character.";
@@ -170,6 +210,10 @@ function reasonFor(command: string, ctx: HardDenyContext): string | null {
     }
     if (isSealed(text) || hasGlobbedTokenFolder(text)) return SEALED_READ;
     if (wholeFolderRm.test(text)) return WHOLE_FOLDER;
+  }
+  const url = asUrl(command);
+  for (const [rule, reason] of RULES) {
+    if (rule.test(url)) return reason;
   }
   if (forcePushes(command, home)) return FORCE_PUSH;
   if (namesSealedPath(command, [cwd ?? "/"], home)) return SEALED_READ;

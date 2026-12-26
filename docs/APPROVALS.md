@@ -64,5 +64,5 @@ The queue is `~/.desk-v2/deferred-approvals.json` (`0600`, written to a temporar
 
 ## Known limits
 
-- The local port trusts every program on this Mac, as it does for all of Desk. An agent could call the approve route with `curl`. The hard-deny rules refuse to queue such a command, but the guard must refuse it live.
+- The local port trusts every program on this Mac, as it does for all of Desk. An agent could call the approve route with `curl`. The hard-deny rules refuse to queue such a command, but the guard must refuse it live. They read encoded addresses and `curl` patterns. They cannot see an address that a variable or a script file builds, so such a command goes to a person, who approves it alone.
 - Between the last look at the screen and the `Esc` there are a few milliseconds in which somebody could answer in Terminal. The `Esc` would then interrupt the Space; it cannot approve anything.

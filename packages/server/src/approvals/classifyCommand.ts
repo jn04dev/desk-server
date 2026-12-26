@@ -70,7 +70,8 @@ const SAFE_SCRIPTS = new Set(["build", "test", "lint"]);
 const GIT_READ_ONLY = new Set(["status", "log", "diff", "show", "fetch", "rev-parse"]);
 const GIT_LOCAL = new Set(["add", "commit", "checkout", "switch", "restore", "merge", "rebase", "cherry-pick", "reset", "clean", "pull", "mv", "rm"]);
 const STASH_ACTIONS = new Set(["push", "save", "apply", "pop", "list", "show"]);
-const WORKTREE_ACTIONS = new Set(["add", "remove", "prune", "list"]);
+/** Without `remove`: Git also finds a worktree by the end of its path, so `remove x` can hit one elsewhere. */
+const WORKTREE_ACTIONS = new Set(["add", "prune", "list"]);
 
 function isLiveRef(ref: string): boolean {
   const parts = ref.toLowerCase().split(/[/:]/);
