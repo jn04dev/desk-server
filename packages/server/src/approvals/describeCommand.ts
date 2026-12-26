@@ -38,7 +38,11 @@ function describeOne(words: ReadonlyArray<string>): { readonly title: string; re
     const [sub, ...rest] = plain;
     if (sub === "push") {
       const refs = rest.slice(1);
-      const what = refs.length > 0 ? listOf(refs) : "the current branch";
+      const all = [
+        ...(args.some((a) => a === "--all" || a === "--branches") ? ["every local branch"] : []),
+        ...(args.includes("--tags") ? ["every tag"] : []),
+      ];
+      const what = refs.length + all.length > 0 ? listOf([...refs, ...all]) : "the current branch";
       const deletes = args.includes("--delete") || args.includes("-d");
       return { ...whole, action: `${deletes ? "Deletes" : "Pushes"} ${what} ${deletes ? "on" : "to"} ${rest[0] ?? "the default remote"}` };
     }

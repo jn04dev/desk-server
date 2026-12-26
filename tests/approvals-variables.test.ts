@@ -1,10 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
-import { classifyCommand, hardDenyReason } from "@desk-v2/server";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { classifyCommand, describeCommand, hardDenyReason } from "@desk-v2/server";
 
 // Not in the system's temporary folder: that is `/tmp` on Linux, where everything may be deleted in bulk.
-const root = fs.realpathSync(fs.mkdtempSync(path.join(process.cwd(), "node_modules", "desk-approvals-variables-")));
+let root = "";
+beforeAll(() => {
+  root = fs.realpathSync(fs.mkdtempSync(path.join(process.cwd(), "node_modules", "desk-approvals-variables-")));
+});
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 
 const home = "/Users/alice";
@@ -116,6 +119,43 @@ describe("hard-deny rules and shell variables", () => {
     "supabase db 2>&1 push",
     "git -c alias.x='push -f' x origin feature",
     "git config --local alias.x '!ls' && git x",
+    "supabase db<&0 push",
+    "supabase db >| x push",
+    "supabase db &>> x push",
+    "# it's\ngit push \"x; git commit -m \"$(cat <<'EOF'\nx --force\nEOF\n)\"\"",
+    "# x; git commit -m \"$(cat <<'EOF'\nrm -rf dist\nEOF\n)\"",
+    "cat script | node -e 1 -i",
+    "cat script | node -p 1 --interactive",
+    "eval 'echo \">\" x; alias -g F=--force'",
+    "awk -- '-1 {print \"x\" | \"sh\"}' notes.txt",
+    "awk 'BEGIN{f=\"sys\" \"tem\"; @f(\"ls\")}'",
+    "pyt\"hon\"3 -c \"import shutil; shutil.rmtree('x')\"",
+    "n\\ode -e \"require('fs').rmSync('x', {recursive: true})\"",
+    // The special parameters of the shell. Most are empty or a number.
+    "r$!m -rf ~",
+    "cat ~/.s$!sh/config",
+    "supabase db p$!ush",
+    "supabase db p${!}ush",
+    "bash -c 'supabase db p$!ush'",
+    "curl http://127.$?.0.1:8765/api/x",
+    "echo $$ $# $-",
+    // Syntax that is not on the list of the reader.
+    "cat ~/.e*(.)",
+    "cat ~/.s*(/)/config",
+    "cat ~/*(D)/config",
+    "cat (.ssh|x)/config",
+    "bash -c 'cat ~/.e*(.)'",
+    "cat ~/id_<1-9>",
+    "x=(a b); ls",
+    "cat <<EOF > notes.txt\nx\nEOF",
+    "cat ~bob/notes.txt > x",
+    "cd ~+ > x",
+    "=ls > x",
+    "ls > x \"unfinished",
+    "ls 12> x",
+    "ls\u00a0x > y",
+    "echo $\"x\"",
+    "echo $'a\\'b'",
     // What only zsh can do.
     "zsh -c $'supabase\\cIdb\\cIpush'",
     "x=\"rXmY-rf\"; $x[1]$x[3] $x[5,7] /",
@@ -238,6 +278,18 @@ describe("hard-deny rules and shell variables", () => {
     "supabase db reset",
     "git log -c src/alias.ts",
     "git config user.name x",
+    "# it's\ngit commit -m \"$(cat <<'EOF'\nx\nEOF\n)\"; rm -rf dist # it's",
+    "node script.js -i > log.txt",
+    "awk -F'|' -v x='|' '{print $2}' notes.txt",
+    "sort < a.txt > b.txt 2>&1 # it's fine",
+    "cat <<< 'one line' >> notes.txt",
+    "if true; then (ls); else { pwd; }; fi",
+    "tidy() { ls; }; tidy",
+    "( ls && ! false ) && echo $?",
+    "bash -c 'if true; then ls > x; fi'",
+    "echo 'a (b) <c>' | tee run.sh > x",
+    "[ -f a ] && echo \"it is $HOME\" > x",
+    "# list the folder, don't change it\nls",
     "gh pr create --title x --body \"$(cat <<'EOF'\nRun `git push` and then `gh pr view`.\nEOF\n)\"",
   ])("lets %s through to a person", (command) => {
     expect(deny(command)).toBeNull();
@@ -272,9 +324,18 @@ describe("hard-deny rules and shell variables", () => {
     }
   });
 
+  it("calls database tools production, and says what a push of everything pushes", () => {
+    for (const command of ["dotnet ef database update", "mysqladmin create reporting", "npx knex migrate:latest", "rails db:drop"]) {
+      expect([command, classifyCommand(command, { cwd: home, homeDir: home, productionOwners: [] }).category]).toEqual([command, "production"]);
+    }
+    const say = (command: string) => describeCommand(command, { cwd: home, homeDir: home, category: "production" }).plainSummary;
+    expect(say("git push --all origin")).toMatch(/^Pushes every local branch to origin\./);
+    expect(say("git push --tags origin")).toMatch(/^Pushes every tag to origin\./);
+  });
+
   it("answers quickly on hostile input", () => {
     let slowest = 0;
-    for (const piece of ["a=", "a=$a", "a='", "a=\"", "a=$a$a;", "$a ", "${a", "a=b;$a ", "$'\\x41' ", "${a} $b ", "python ", "/.", "$(git branch ", "bash -c 'x' ", "git commit -m \"$(cat <<EOF\n", "git 'a' ", "for a in ", "sudo -u "]) {
+    for (const piece of ["a=", "a=$a", "a='", "a=\"", "a=$a$a;", "$a ", "${a", "a=b;$a ", "$'\\x41' ", "${a} $b ", "python ", "/.", "$(git branch ", "bash -c 'x' ", "git commit -m \"$(cat <<EOF\n", "git 'a' ", "for a in ", "sudo -u ", "bash 'a b' > x ", "git commit -m \"$(cat <<'EOF'\nx\nEOF\n)\"\n", "# it's\n", "( ls ) ", "f() "]) {
       const started = Date.now();
       deny(piece.repeat(Math.floor(4096 / piece.length)));
       slowest = Math.max(slowest, Date.now() - started);

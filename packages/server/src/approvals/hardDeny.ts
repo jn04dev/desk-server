@@ -1,11 +1,11 @@
 import os from "node:os";
 import path from "node:path";
 import { expandGroups, plainAddresses } from "./addresses.js";
-import { buildsText, changesShell, runText } from "./builtText.js";
+import { buildsText, changesShell, commandsIn, isUnreadable, runText, type RunText } from "./builtText.js";
 import { createLinkReader } from "./followLinks.js";
 import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
 import { commandName, joinLines, parseShell, withoutMessages } from "./shellCommands.js";
-import { fillVariables, hidesProgram, QUOTED_RE, readCodes } from "./shellVariables.js";
+import { fillVariables, hidesProgram, readCodes } from "./shellVariables.js";
 import { treeDeleteReason } from "./treeDeletes.js";
 
 /**
@@ -27,6 +27,8 @@ const SEALED_READ = "It touches sealed sign-in tokens, keys or passwords.";
 const WHOLE_FOLDER = "It would delete a whole protected folder.";
 const BUILT_TEXT =
   "Another program writes a part of it while it runs, as with $(...), xargs or a pipe into a shell. Desk cannot read that part, so write it out.";
+const UNREADABLE =
+  "It uses shell syntax that Desk cannot read, such as a here-document or a bracket pattern. Write it in a simpler way, or put it in a script file.";
 const UNKNOWN_VARIABLE =
   "It uses a variable that Desk cannot work out. A queued command gets no variables from its Space, so write the value out.";
 const GIT_ALIAS = "It gives git a command of its own (an alias), so Desk cannot see what git runs.";
@@ -72,6 +74,15 @@ function brokenRule(text: string): string | null {
     const live = /--(?:linked|db-url)\b/i.test(part);
     if (live && inOrder(part, /\bsupabase\b/i, /\bdb\b/i, /\breset\b/i)) return "It resets the live database.";
     if (inOrder(part, /\bgit\b/i, /\s(?:-c|--config-env|config)\b/i, /(?:^|[\s=])alias\./i)) return GIT_ALIAS;
+  }
+  return null;
+}
+
+/** The same for the words of each command. There, a quoted `;` and the `&` of `2>&1` do not end a command. */
+function brokenInWords(run: RunText): string | null {
+  for (const words of commandsIn(run)) {
+    const reason = brokenRule(words.join(" ").replace(/[;|&\n]/g, " "));
+    if (reason) return reason;
   }
   return null;
 }
@@ -292,13 +303,17 @@ export function hardDenyReason(input: string, ctx: HardDenyContext): string | nu
   for (const command of commands) {
     const run = runText(command, home);
     if (buildsText(run)) return BUILT_TEXT;
+    if (isUnreadable(run)) return UNREADABLE;
+    const broken = brokenInWords(run);
+    if (broken) return broken;
     if (changesShell(run)) return "It changes how the shell reads the rest of the command, as alias and setopt do.";
     if (run.words && fillVariables(run.text)?.every((text) => text === run.text)) continue;
     const texts = fillVariables(run.words ? command : run.text);
     if (texts === null) return UNKNOWN_VARIABLE;
     for (const filled of texts) {
       if (hidesProgram(filled)) return "A variable hides which program it runs.";
-      const reason = filled === command ? null : reasonFor(filled, ctx);
+      if (filled === command) continue;
+      const reason = reasonFor(filled, ctx) ?? brokenInWords(runText(filled, home));
       if (reason) return reason;
     }
   }
@@ -316,15 +331,14 @@ function reasonFor(command: string, ctx: HardDenyContext): string | null {
   );
 
   // Quotes and backslashes are dropped too, so `r"m" -rf ~` reads the same as `rm -rf ~`.
-  // A `;` in quotes and the `&` of `2>&1` do not end a command.
-  const whole = command.replace(QUOTED_RE, (quoted) => quoted.replace(/[;|&]/g, " ")).replace(/&>|>&/g, ">");
-  for (const text of [command, command.replace(/["'\\]/g, ""), whole.replace(/["'\\]/g, "")]) {
+  const bare = command.replace(/["'\\]/g, "");
+  for (const text of [command, bare]) {
     const reason = brokenRule(text);
     if (reason) return reason;
     if (isSealed(text) || hasGlobbedTokenFolder(text)) return SEALED_READ;
     if (wholeFolderRm.test(text)) return WHOLE_FOLDER;
   }
-  if (INTERPRETER_RE.test(command) && DELETES_IN_CODE_RE.test(command)) return DELETES_IN_CODE;
+  if (INTERPRETER_RE.test(bare) && (DELETES_IN_CODE_RE.test(command) || DELETES_IN_CODE_RE.test(bare))) return DELETES_IN_CODE;
   if (hasLocalPattern(command)) return SELF_APPROVAL;
   const addresses = plainAddresses(command);
   if (addresses === null) return "It can stand for too many addresses to check.";

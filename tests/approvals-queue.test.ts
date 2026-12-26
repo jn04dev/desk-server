@@ -250,8 +250,13 @@ describe("a folder that moved on", () => {
     });
     expect(await q.service.approve(item.id, false, anyone)).toMatchObject({ ok: false, status: 409, reason: "stale" });
     git(q.repo, "commit", "-q", "--allow-empty", "-m", "third");
+    q.tick(10_000);
+    expect(await q.service.approve(item.id, true, anyone)).toMatchObject({ ok: false, status: 409, reason: "stale" });
+    // Another device that still shows the state before this one.
+    q.tick(1000);
     expect(await q.service.approve(item.id, true, anyone)).toMatchObject({ ok: false, status: 409, reason: "stale" });
     expect(fs.existsSync(path.join(q.repo, "ran.txt"))).toBe(false);
+    q.tick(10_000);
     expect(await q.service.approve(item.id, true, anyone)).toMatchObject({ ok: true, status: 202 });
     expect(await until(() => q.service.get(item.id)?.status === "succeeded")).toBe(true);
   });

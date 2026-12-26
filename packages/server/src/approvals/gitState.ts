@@ -38,12 +38,15 @@ export async function readGitState(cwd: string): Promise<GitState> {
     return /not a git repository/i.test(stderr) && !hasGitEntry(cwd) ? { kind: "none" } : { kind: "error" };
   }
   try {
-    const branch = await git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => null);
+    const readBranch = () => git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => null);
+    const branch = await readBranch();
     const sha = await git(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"]).catch((err: { code?: unknown }) => {
       // A new repository has a branch but no commit yet. Without a branch as well, HEAD is damaged.
       if (err.code === 1 && branch) return null;
       throw err;
     });
+    // Somebody switched the branch between the two reads.
+    if ((await readBranch()) !== branch) return { kind: "error" };
     return { kind: "repo", sha, branch };
   } catch {
     return { kind: "error" };

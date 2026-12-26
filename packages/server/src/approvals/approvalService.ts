@@ -94,6 +94,8 @@ export interface ApprovalService {
 const MAX_SHOWN_FINISHED = 10;
 const MAX_SUMMARY_BYTES = 96 * 1024;
 const DRIFT_REFRESH_MS = 60_000;
+/** Enough for every device to show the new state, and for a person to look at it. */
+const REVIEW_MS = 5000;
 const NOT_RUNNABLE =
   "Desk kept no runnable copy: the command holds a secret, is too long, or its folder is unknown. Run it yourself, or let the Space ask again.";
 
@@ -145,6 +147,8 @@ export function createApprovalService(opts: {
   const homeDir = opts.homeDir ?? os.homedir();
   /** Approved items, from the tap until the command has ended. Taken without an await in between. */
   const claimed = new Set<string>();
+  /** When a forced approval last found another state than the one that was reviewed. */
+  const renewedAt = new Map<string, number>();
   /** The last approved command per folder. Commands in one folder run one after the other. */
   const folderTail = new Map<string, Promise<void>>();
   let closing = false;
@@ -342,6 +346,7 @@ export function createApprovalService(opts: {
     // A state that cannot be read was not reviewed by anybody, so force does not help there.
     const asReviewed = print !== "error" && print === (how.force ? item.stalePrint : item.gitPrint);
     if (!asReviewed) {
+      if (how.force) renewedAt.set(id, clock());
       const drift = driftText(item.gitPrint, print) ?? "The folder changed again since you reviewed this.";
       return stop(refuse(409, `${drift} Nothing was run.`, { reason: "stale" }), {
         status: "stale",
@@ -393,6 +398,10 @@ export function createApprovalService(opts: {
     if (!item.replayable) return no(item.note ?? NOT_RUNNABLE, "not_replayable");
     if (item.status === "stale" && !allowStale) {
       return no("The folder changed since this was queued. Review it, then use Force approve.", "stale");
+    }
+    // Another device may have asked for the state before this one, and not show the new one yet.
+    if (item.status === "stale" && clock() - (renewedAt.get(item.id) ?? -Infinity) < REVIEW_MS) {
+      return no("The folder changed again a moment ago. Look at it once more, then use Force approve.", "stale");
     }
     return null;
   };

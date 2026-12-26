@@ -7,8 +7,8 @@ const MAX_TEXT = 65_536;
 const USES_RE = /\$(?:\{([a-z_]\w*)\}|([a-z_]\w*))/gi;
 /** `${NAME:-x}`, `${!NAME}` and, in zsh, `$NAME[1,3]`, `$NAME:h` and `$=NAME`: more than only the value. */
 const COMPLEX_USE_RE = /\$\{(?![a-z_]\w*\})|\$(?:[a-z_]\w*|\{\w+\})(?:\[|:[a-z&])|\$[=~^+#]+\{?[a-z_]/i;
-/** `$1` and `$@`. They are empty, or hold what a function or a nested shell was given. */
-const ARGUMENT_RE = /\$\{?[\d@*]/;
+/** `$1`, `$@`, `$!` and the like. They are empty, or hold what a function or a nested shell was given. */
+const ARGUMENT_RE = /\$\{?[\d@*!#$-]|\$\{\?|[\w.]\$\?|\$\?[\w.]/;
 /** Commands that give a variable another value, or take it away, without a `NAME=` that says so. */
 const BINDS_RE =
   /\b(?:read|mapfile|readarray|sysread|getopts|getln|vared|zparseopts|zstat|strftime|zformat|unset|let|local|declare|typeset|integer|float|private|env|exec)\b|\bprintf?\b[^;|&\n]*\s-\w*v|\bset\s+[-+]A\b|\(\(|\b(?:for|foreach|select)\s+\w+\s+(?!in\b)\w/;
@@ -20,7 +20,7 @@ const FIRST_LOOP_RE = /\s*for\s+([a-z_]\w*)\s+in[ \t]+([^;\n]*)[;\n]\s*do\s/iy;
 /** Every place that sets a variable, wherever it stands. */
 const ANY_SET_RE = /(?<![\w-])([a-z_]\w*)(?:\[[^\]]*\])?\+?=|\b(?:for|foreach|select)\s+([a-z_]\w*)/gi;
 /** Text in which the shell leaves `$NAME` (single quotes) or `\$NAME` as it is, for whoever reads it next. */
-export const QUOTED_RE = /"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]/g;
+const QUOTED_RE = /"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]/g;
 const LONGER_PATH_RE = /\bPATH=\S*\$(?:PATH\b|\{PATH\})/g;
 
 /** More rounds than this are too many to check one by one. */

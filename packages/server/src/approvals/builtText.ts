@@ -1,6 +1,7 @@
 import { looseCommands } from "./looseShell.js";
 import { commandName, parseShell, RUNS_TEXT_RE, SHELLS, withoutMessages } from "./shellCommands.js";
-import { programPlaces, QUOTED_RE } from "./shellVariables.js";
+import { endsInTheOpen, readShell } from "./readShell.js";
+import { programPlaces } from "./shellVariables.js";
 
 /**
  * Finds commands whose words are made while they run: by `$(...)`, by `xargs`, or by text that is piped into a
@@ -54,10 +55,11 @@ function withoutLongMessages(command: string): string {
   const text = command.replace(LONG_MESSAGE_RE, (all, start: string, quote: string, end: string, body: string, at: number) => {
     before += command.slice(last, at);
     last = at + all.length;
-    // In `x "a; git commit -m "$(...)""` it stands in quotes, and its words go to `x`.
-    const inQuotes = /["'\\]/.test(before.replace(QUOTED_RE, ""));
+    // In `x "a; git commit -m "$(...)""` it stands in quotes, and its words go to `x`. After a `#`, the lines
+    // of the message are commands.
+    const hidden = !endsInTheOpen(before);
     const endsEarlier = body.split("\n").some((line) => line.trim() === end);
-    const kept = inQuotes || endsEarlier || (quote === "" && /[$`]/.test(body));
+    const kept = hidden || endsEarlier || (quote === "" && /[$`]/.test(body));
     before += kept ? all : `${start}text`;
     return kept ? all : `${start}text`;
   });
@@ -80,21 +82,37 @@ export function runText(command: string, home: string): RunText {
   return { text: text.join("\n"), words };
 }
 
+const withoutQuotes = (text: string): string => text.replace(/["'\\]/g, "");
+
 /** The commands in the text. When it holds a script of its own, also as they read without any quotes. */
-function commandsIn({ text, words }: RunText): ReadonlyArray<ReadonlyArray<string>> {
-  const loose = (from: string) =>
-    [true, false].flatMap((bracesGroup) => looseCommands(from.replace(REDIRECT_RE, " "), { bracesGroup, comments: true }));
-  const commands = [...(words ?? loose(text))];
-  const bare = text.replace(/["'\\]/g, "");
+export function commandsIn({ text, words }: RunText): ReadonlyArray<ReadonlyArray<string>> {
+  const split = (from: string) => [true, false].flatMap((bracesGroup) => looseCommands(from, { bracesGroup, comments: true }));
+  // Without its quotes, `">"` looks like a redirect that hides the next word, so such text is read both ways.
+  const splitBoth = (from: string) => [...split(from), ...split(from.replace(REDIRECT_RE, " "))];
+  const read = (from: string) => {
+    const plain = readShell(from);
+    return plain === null ? splitBoth(from) : split(plain);
+  };
+  const commands = [...(words ?? read(text))];
+  const bare = withoutQuotes(text);
   if (!RUNS_TEXT_RE.test(bare)) return commands;
-  commands.push(...loose(bare));
+  commands.push(...splitBoth(bare));
   // `bash -c '...'`: the script is one word here. This also visits the commands that it adds.
   for (const command of commands) {
-    for (const word of command) if (/\s/.test(word)) commands.push(...loose(word));
+    for (const word of command) if (/\s/.test(word)) commands.push(...read(word));
     // Too much to check counts as something that cannot be read.
     if (commands.length > MAX_COMMANDS) return [["xargs"]];
   }
   return commands;
+}
+
+/** Whether the text, or a script inside it, uses shell syntax that Desk does not know. */
+export function isUnreadable(run: RunText): boolean {
+  if (!run.words && readShell(run.text) === null) return true;
+  if (!RUNS_TEXT_RE.test(withoutQuotes(run.text))) return false;
+  return commandsIn(run).some(
+    (words) => RUNS_TEXT_RE.test(words.join(" ")) && words.some((w) => /[\s;|&<>()]/.test(w) && readShell(w) === null)
+  );
 }
 
 /** After these, a word can stand for another one: `alias -g F=--force`, `hash ls=/bin/rm`. */
@@ -113,7 +131,17 @@ export function changesShell(run: RunText): boolean {
 }
 
 /** An `awk` program that starts other programs, or one that is in a file. */
-const AWK_RUNS_RE = /\bsystem\b|\bgetline\b|^[^-].*(?<!\|)\|(?!\|)|^-f|^--file/s;
+const AWK_RUNS_RE = /\bsystem\b|\bgetline\b|@\w+\s*\(|^-[fiEl]|^--(?:file|include|load|exec)/;
+const AWK_PIPE_RE = /.(?<!\|)\|(?!\|)/s;
+
+function awkRuns(args: ReadonlyArray<string>): boolean {
+  const end = args.indexOf("--");
+  return args.some((arg, i) => {
+    // `-F'|'` and `-v x='|'`. After `--`, a program can begin with `-` too.
+    const option = (/^-[Fv]/.test(arg) || /^-[Fv]$/.test(args[i - 1] ?? "")) && (end < 0 || i < end);
+    return AWK_RUNS_RE.test(arg) || (!option && AWK_PIPE_RE.test(arg));
+  });
+}
 
 /** `... | sh`, `... | python3 -`, `bash -s x`, `... | xargs git` */
 function readsInput(words: ReadonlyArray<string>): boolean {
@@ -131,8 +159,10 @@ function readsInput(words: ReadonlyArray<string>): boolean {
     // Only what stands before the first script or value counts: in `sh -s x -c`, `-c` is for the script.
     for (let i = at + 1; i < words.length; i++) {
       const word = words[i]!;
-      if (Object.hasOwn(ASKS_FOR_MORE, language) && ASKS_FOR_MORE[language]!.test(word)) return true;
-      if (ownScript.test(word)) return false;
+      const asksForMore = (w: string) => Object.hasOwn(ASKS_FOR_MORE, language) && ASKS_FOR_MORE[language]!.test(w);
+      if (asksForMore(word)) return true;
+      // `node -e 1 -i`. What follows the script of `python3 -c` is not for Python.
+      if (ownScript.test(word)) return language !== "python" && words.slice(i + 1).some(asksForMore);
       if (word === "-" || (shell && /^-[a-z]*s[a-z]*$/.test(word))) return true;
       if ((shell ? SHELL_VALUE_RE : TAKES_VALUE_RE).test(word)) i++;
       // `deno run -`
@@ -149,6 +179,6 @@ export function buildsText(run: RunText): boolean {
   if (SUBSTITUTION_RE.test(words || runsText ? text : text.replace(/\\[\s\S]/g, "__"))) return true;
   return commandsIn(run).some((command) => {
     const awk = command.findIndex((word) => AWK_RE.test(commandName(word) ?? ""));
-    return readsInput(command) || (awk >= 0 && command.slice(awk + 1).some((word) => AWK_RUNS_RE.test(word)));
+    return readsInput(command) || (awk >= 0 && awkRuns(command.slice(awk + 1)));
   });
 }

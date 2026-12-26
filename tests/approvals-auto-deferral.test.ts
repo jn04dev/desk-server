@@ -124,7 +124,12 @@ describe("deferring a prompt nobody answers", () => {
     });
     const prompts = [
       promptFor(s.repo, "rm -rf dist"),
-      promptFor(s.repo, "rm -rf dist", { paneId: "w1B:p1", workspaceId: "w1B", confirmTag: "a1b2c3-00000002" }),
+      {
+        ...promptFor(s.repo, "rm -rf dist", { paneId: "w1B:p1", workspaceId: "w1B", confirmTag: "a1b2c3-00000002" }),
+        spaceId: "w1B",
+        spaceKey: "yard",
+        spaceLabel: "YARD",
+      },
     ];
     for (let t = 0; t < 5 * MINUTE; t += 10_000) {
       s.auto.observe(prompts);
