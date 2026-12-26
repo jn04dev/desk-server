@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# cost: one short-lived node process per call, no daemon; review_by: 2027-05-18
+# desk-server-pair: create a one-time device pairing code from a terminal. Safe to symlink into ~/.local/bin.
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "${SOURCE}" ]]; do
+  DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+  SOURCE="$(readlink "${SOURCE}")"
+  [[ "${SOURCE}" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+ROOT="$(cd -P "$(dirname "${SOURCE}")/.." && pwd)"
+ENTRY="${ROOT}/packages/server/dist/companion/headlessPair.js"
+
+if [[ ! -f "${ENTRY}" ]]; then
+  echo "desk-server-pair: CLI build missing at ${ENTRY}; run 'pnpm build' first." >&2
+  exit 1
+fi
+
+exec node "${ENTRY}" "$@"

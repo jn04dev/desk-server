@@ -84,6 +84,7 @@ You can point `ATHENA_ENTITIES_JSON` at a local JSON file to customize vault fol
 - `packages/audio-bridge`: Swift CoreAudio loopback and capture bridge for macOS Live Voice.
 - `scripts/athena-indexer.py` & `scripts/athena_extract.py`: Incremental SQLite FTS5 Markdown indexer with privacy and secret filters.
 - `bin/desk-server` & `bin/desk-voice-enroll`: Daemon launcher and local CAM++ speaker enrollment CLI.
+- `bin/desk-server-pair` & `bin/desk-companion-sync`: Terminal pairing, and optional feed and Agenda sync with an always-on Linux host ([runbook](docs/headless-linux-pi.md)).
 
 ## Development and Testing
 
