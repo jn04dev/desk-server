@@ -303,6 +303,15 @@ describe("talker transcript lines read as whole turns", () => {
     expect(orderAndCoalesceFeed(once)).toEqual(once);
   });
 
+  it("joins a reply the user talked over, because its second half starts mid-sentence", () => {
+    const rows = talkerStep(9, "2026-12-26T07:40:00Z", [
+      `${T("30:01")} talker: "I'll check your notes on Desk, Odoo 20,"`,
+      `${T("30:02")} user: "Yeah."`,
+      `${T("30:03")} talker: "and the vault."`,
+    ]);
+    expect(conversation(orderAndCoalesceFeed(rows))).toEqual(["assistant:I'll check your notes on Desk, Odoo 20, and the vault.", "user:Yeah."]);
+  });
+
   it("keeps replies apart when a sentence ended, a real user line sits between, or the gap is long", () => {
     const joined = (...lines: string[]) => conversation(orderAndCoalesceFeed(talkerStep(9, "2026-12-26T07:40:00Z", lines))).length;
     expect(joined(`${T("30:01")} talker: "Both calendars are clear."`, `${T("30:02")} talker: "The build is green."`)).toBe(2);
@@ -323,6 +332,23 @@ describe("a live row gives way to the transcript exactly once", () => {
       lv(2, "assistant", "I'll gather the review links now.", at),
     ]);
     expect(feed.map((f) => f.id)).toEqual([talker("I'll check your calendar for today. To catch you up, the takeover is complete. I'll gather the review links now.")[0]!.id]);
+  });
+
+  it("shows what the user said once when agy prints it again in full", () => {
+    const start = "Give me all my links so I can review and approve.";
+    const full = `${start} Also, I like that my feed is rolling with the live voice.`;
+    const rows = [
+      { ...lv(0, "user", start, "2026-12-26T07:23:33.000Z"), local: true },
+      lv(1, "assistant", "Both calendars are clear today.", "2026-12-26T07:23:36.000Z"),
+      lv(2, "user", full, "2026-12-26T07:23:50.000Z"),
+    ];
+    const live = orderAndCoalesceFeed(rows);
+    expect(conversation(live)).toEqual(["assistant:Both calendars are clear today.", `user:${full}`]);
+    expect(live[1]!.local).toBe(true);
+    const stored = talkerStep(146, "2026-12-26T07:26:59Z", [`[2026-12-25T23:23:33-08:00] user: "${full}"`]);
+    const flushed = orderAndCoalesceFeed([...stored, ...rows]);
+    expect(conversation(flushed)).toEqual([`user:${full}`, "assistant:Both calendars are clear today."]);
+    expect(flushed[0]!.local).toBe(true);
   });
 
   it("still shows a sentence said a second time that the transcript does not have yet", () => {

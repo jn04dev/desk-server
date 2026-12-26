@@ -5,7 +5,10 @@ import { MAX_EVENT_TEXT, truncateEventText } from "./transcriptParser.js";
 const LIVE_VOICE_DEDUPE_WINDOW_MS = 30 * 60_000;
 /** Every real split of one spoken sentence in 649 recorded voice steps sits within this gap. */
 const TALKER_SPLIT_GAP_MS = 3_000;
+const STARTS_MID_SENTENCE_RE = /^\p{Ll}/u;
 const MIN_PARTIAL_MATCH_CHARS = 12;
+const MIN_REPRINT_CHARS = 24;
+const REPRINT_WINDOW_MS = 2 * 60_000;
 const MIN_RENDERED_WORD_PAIRS = 8;
 const RENDERED_PAIR_SHARE = 0.7;
 
@@ -55,7 +58,8 @@ function joinFragments(first: FeedItem, next: FeedItem): FeedItem {
 
 /**
  * agy writes one spoken reply as several `talker:` lines when a tool call starts mid-sentence. Join a `v-*` reply
- * that stops mid-sentence with the one that follows it, under the first one's id, unless the user spoke in between.
+ * that stops mid-sentence with the one that follows it, under the first one's id. When the user spoke in between, only
+ * a line that itself starts mid-sentence is the rest of the same reply: the user talked over it.
  */
 export function joinSplitTalkerReplies<E extends VoiceFeedEntry>(entries: ReadonlyArray<E>): E[] {
   const spoken = entries
@@ -63,23 +67,27 @@ export function joinSplitTalkerReplies<E extends VoiceFeedEntry>(entries: Readon
     // A live row is stamped when it was first seen, not when it was said, so it cannot tell who spoke in between
     .filter(({ entry }) => (entry.item.role === "user" ? entry.meta?.kind !== "lv" : entry.item.role === "assistant" && entry.meta?.kind === "v"))
     .sort((a, b) => a.entry.ms - b.entry.ms || a.entry.seq - b.entry.seq);
-  const open = new Map<string, { idx: number; lastMs: number }>();
+  const open = new Map<string, { idx: number; lastMs: number; userSpoke: boolean }>();
   const replaced = new Map<number, FeedItem>();
   const absorbed = new Set<number>();
   for (const { entry, idx } of spoken) {
     if (entry.item.role === "user") {
-      open.clear();
+      for (const reply of open.values()) reply.userSpoke = true;
       continue;
     }
     const speaker = `${entry.meta?.sessionKey ?? ""}|${entry.item.paneId ?? ""}`;
     const prev = open.get(speaker);
     const prevItem = prev ? (replaced.get(prev.idx) ?? entries[prev.idx]!.item) : null;
-    if (prev && prevItem && entry.ms - prev.lastMs <= TALKER_SPLIT_GAP_MS && !endsSentence(prevItem.text)) {
+    const continues =
+      prev !== undefined &&
+      entry.ms - prev.lastMs <= TALKER_SPLIT_GAP_MS &&
+      (!prev.userSpoke || STARTS_MID_SENTENCE_RE.test(entry.item.text));
+    if (prev && prevItem && continues && !endsSentence(prevItem.text)) {
       replaced.set(prev.idx, joinFragments(prevItem, entry.item));
       absorbed.add(idx);
       prev.lastMs = entry.ms;
     } else {
-      open.set(speaker, { idx, lastMs: entry.ms });
+      open.set(speaker, { idx, lastMs: entry.ms, userSpoke: false });
     }
   }
   if (absorbed.size === 0) return [...entries];
@@ -140,6 +148,19 @@ function completeCutLine(stored: string, live: string): string | null {
   return pos >= 0 && live.startsWith(stored.slice(pos)) ? stored.slice(0, pos) + live : null;
 }
 
+/** agy prints what the user said a second time, in full, when they go on talking. Only the fuller print counts. */
+function findReprintedUserRows(entries: ReadonlyArray<VoiceFeedEntry>): Set<number> {
+  const rows = entries.flatMap((e, idx) => (e.meta?.kind === "lv" && e.item.role === "user" ? [{ e, idx }] : []));
+  const reprinted = new Set<number>();
+  rows.forEach(({ e, idx }, i) => {
+    const said = normOf(e.item);
+    const fuller = rows[i + 1]?.e;
+    if (!fuller || said.length < MIN_REPRINT_CHARS || fuller.ms - e.ms > REPRINT_WINDOW_MS) return;
+    if (sameSessionOrPane(e, fuller) && normOf(fuller.item).startsWith(`${said} `)) reprinted.add(idx);
+  });
+  return reprinted;
+}
+
 /**
  * Suppress provisional pane-tailed live voice items (`lv-*`) once an authoritative transcript entry (`v-*`, `u-*`,
  * `a-*`, etc.) with matching role & text is present. One stored line can cover several on-screen parts.
@@ -153,9 +174,15 @@ export function dropSupersededLiveTurns<E extends VoiceFeedEntry>(entries: Reado
     if (normOf(e.item)) stored.push({ idx, usedUpTo: 0 });
   });
 
-  const dropped = new Set<number>();
+  const dropped = findReprintedUserRows(entries);
   entries.forEach((lv, i) => {
     if (lv.meta?.kind !== "lv") return;
+    if (dropped.has(i)) {
+      // The fuller print holds the same words, so a secret in either one hides it
+      const next = lv.item.local ? entries.findIndex((e, j) => j > i && e.meta?.kind === "lv" && e.item.role === "user") : -1;
+      if (next >= 0) out[next] = { ...out[next]!, item: { ...out[next]!.item, local: true } };
+      return;
+    }
     if (!normOf(lv.item)) {
       dropped.add(i);
       return;
@@ -193,7 +220,7 @@ export function dropSupersededLiveTurns<E extends VoiceFeedEntry>(entries: Reado
       if (whole) item = { ...item, text: whole };
     }
     // Preserve fail-closed local=true if the provisional item detected a secret or private scope
-    if (lv.item.local && !item.local) item = { ...item, local: true };
+    if (out[i]!.item.local && !item.local) item = { ...item, local: true };
     if (item !== target.item) out[turn.idx] = { ...target, item };
   });
   return out.filter((_, idx) => !dropped.has(idx));
