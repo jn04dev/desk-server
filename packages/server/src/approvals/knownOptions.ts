@@ -6,6 +6,8 @@
 
 const words = (text: string): ReadonlySet<string> => new Set(text.split(" "));
 
+// Left out on purpose: `reset --hard`, `clean -f`, `rm -f` and `restore --worktree` throw away work that was never
+// committed. Nothing brings it back, so a person approves each of them on its own.
 const GIT_OPTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
   status: words("-s --short -b --branch --porcelain -u -uno"),
   log: words("--oneline --stat --graph --all --decorate -p -n --name-only --name-status"),
@@ -15,17 +17,17 @@ const GIT_OPTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
   "rev-parse": words("--abbrev-ref --short --show-toplevel --verify -q"),
   add: words("-A --all -u --update -v"),
   commit: words("-m --message -a --all -am --amend --no-edit --allow-empty -q --quiet -s --signoff"),
-  checkout: words("-b -q --quiet --ours --theirs"),
+  checkout: words("-b -q --quiet"),
   switch: words("-c --create -q --quiet --detach"),
-  restore: words("--staged --worktree -S -W"),
+  restore: words("--staged -S"),
   merge: words("--no-ff --ff-only --squash --no-edit --abort --continue -m -q --quiet"),
   rebase: words("--continue --abort --skip --autostash --onto -q --quiet"),
   "cherry-pick": words("-x -n --no-commit --continue --abort --skip"),
-  reset: words("--hard --soft --mixed --keep -q --quiet"),
-  clean: words("-f -d -n -fd -df --force --dry-run -q"),
+  reset: words("--soft --mixed --keep -q --quiet"),
+  clean: words("-d -n --dry-run -q"),
   pull: words("--ff-only --rebase --no-rebase --no-edit --prune -q --quiet"),
   mv: words("-k -v"),
-  rm: words("-r -f -rf -fr --cached -q --quiet"),
+  rm: words("-r --cached -q --quiet"),
   branch: words("-d -D -m -M --delete --list -a -r -v -vv --show-current"),
   stash: words("-u -m --include-untracked --message -q --quiet"),
   worktree: words("-b --detach"),

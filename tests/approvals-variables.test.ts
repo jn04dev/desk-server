@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hardDenyReason } from "@desk-v2/server";
+import { classifyCommand, hardDenyReason } from "@desk-v2/server";
 
 const home = "/Users/alice";
 const vault = `${home}/Documents/Vault`;
@@ -37,7 +37,43 @@ describe("hard-deny rules and shell variables", () => {
     // Nobody can say what these run.
     "$TOOL -rf dist",
     "read R < name; sudo $R dist",
-    "for r in rm; do $r dist; done",
+    "for r in rm; do $r -rf ~; done",
+    "for r in rm; do nice $r -rf ~; done",
+    "for p in x approvals; do curl -X POST localhost:8765/api/$p/batch; done",
+    "for p in $(cat names); do curl -X POST localhost:8765/api/$p/batch; done",
+    "P=$(cat name); curl -X POST localhost:8765/api/$P/batch",
+    "P=`cat name`; curl -X POST localhost:8765/api/$P/batch",
+    "P=(x approvals); curl -X POST localhost:8765/api/${P[1]}/batch",
+    "P=x; read P < name; curl -X POST localhost:8765/api/$P/batch",
+    "printf -v P %s approvals; curl -X POST localhost:8765/api/$P/batch",
+    "curl -X POST localhost:8765/api/${P:-approvals}/batch",
+    "f() { curl -X POST localhost:8765/api/$1/batch; }; f approvals",
+    "bash -c 'curl -X POST localhost:8765/api/$1/batch' x approvals",
+    "bash -c $'git push\\t--force'",
+    "r${X:-m} -rf /",
+    // Words that another program writes.
+    "echo `rm -rf dist`",
+    "rm -rf dist; echo $(date)",
+    "curl -X POST localhost:8765/api/approv$()als/batch",
+    "supabase db p$(true)ush",
+    "cat ~/.s`echo s`h/config",
+    "cat \"$(printf '%s/.%s/id_%s' \"$HOME\" ssh rsa)\"",
+    "bash -c \"cat ~/.s\\`echo s\\`h/config\"",
+    "git commit -m \"$(cat <<'EOF'\na\nEOF\ntouch b\nEOF\n)\"",
+    "git commit -m \"$(cat <<EOF\n$(touch b)\nEOF\n)\"",
+    "source <(cat script)",
+    "printf '%s -rf /' rm|sh",
+    "printf '%s -rf /' rm | sh -s arg",
+    "printf \"%s -rf /\\n\" rm | sudo bash 2>/dev/null",
+    "bash -c 'cat script | zsh'",
+    "cat script | python3 -",
+    "cat script | node",
+    "sh /dev/stdin < script",
+    "ls | xargs rm -f",
+    "echo push --force | sudo xargs git",
+    // Empty in the queue, so the command would not do what it says.
+    "cp a.txt $DEST",
+    "rm -f ${FILE}",
     "f() { $X push -f origin main; }; X=git; f",
     "f() { $1 db push; }; f supabase",
     "f(){ ${1} db push; }; f supabase",
@@ -73,9 +109,16 @@ describe("hard-deny rules and shell variables", () => {
   it.each([
     "git push -u origin HEAD",
     "git -C $HOME/Code/acme push origin feature",
-    "git push origin feature && echo $USER $(date)",
-    "cp ${A} $B",
-    "ls | xargs -I {} cp {} $DEST",
+    "git push origin feature && echo $USER",
+    "git commit -m \"$(cat <<'EOF'\nUse `x`, not $(y) or $Z\nEOF\n)\" && git push origin feature",
+    "git commit -m \"use \\`x\\`\"",
+    "bash scripts/tidy.sh --all 2>/dev/null",
+    "bash --version && node --version",
+    "python3 -m pytest | tail -5",
+    "git log | grep bash",
+    "A=a.txt; B=b.txt; cp ${A} $B",
+    "ls -l | awk '{print $1, $NF}'",
+    "for i in 1 2 3; do echo $i; done",
     "git remote -v && git remote set-url origin x",
     "grep 'end$' notes.txt | sed 's/\\./x/'",
     "printf $'a\\tb\\n'",
@@ -87,7 +130,7 @@ describe("hard-deny rules and shell variables", () => {
     "A=1 pnpm build && A=2 pnpm build",
     "OUT=dist/app; mkdir -p $OUT && cp a.txt $OUT/",
     "$HOME/bin/tidy docs",
-    "echo \"costs ($X) more\"",
+    "echo \"costs ($HOME) more\"",
     "for f in a b; do cat $f; done",
     "gh pr create --title x --body \"$(cat <<'EOF'\nRun `git push` and then `gh pr view`.\nEOF\n)\"",
   ])("lets %s through to a person", (command) => {
@@ -98,9 +141,20 @@ describe("hard-deny rules and shell variables", () => {
     expect(deny(command)).toEqual(expect.any(String));
   });
 
+  it("approves git and file work in bulk only when no change can get lost", () => {
+    const bulk = (command: string) =>
+      classifyCommand(command, { cwd: process.cwd(), homeDir: home, productionOwners: [] }).bulkEligible;
+    for (const command of ["git checkout feature/x", "git checkout -b x", "git switch x", "git reset --soft HEAD~1", "git restore --staged a", "git clean -n", "git rm -r docs", "mv README.md READ.md", "mv README.md docs", "cp README.md docs"]) {
+      expect([command, bulk(command)]).toEqual([command, true]);
+    }
+    for (const command of ["git reset --hard", "git clean -fd", "git clean --force", "git restore .", "git restore --staged --worktree a", "git checkout -- .", "git checkout .", "git checkout README.md", "git checkout HEAD a", "git checkout --theirs a", "git rm -rf docs", "mv README.md package.json", "cp README.md package.json", "mv src/APPROVALS.md docs"]) {
+      expect([command, bulk(command)]).toEqual([command, false]);
+    }
+  });
+
   it("answers quickly on hostile input", () => {
     let slowest = 0;
-    for (const piece of ["a=", "a=$a", "a='", "a=\"", "a=$a$a;", "$a ", "${a", "a=b;$a ", "$'\\x41' ", "${a} $b ", "python ", "/.", "$(git branch ", "bash -c 'x' "]) {
+    for (const piece of ["a=", "a=$a", "a='", "a=\"", "a=$a$a;", "$a ", "${a", "a=b;$a ", "$'\\x41' ", "${a} $b ", "python ", "/.", "$(git branch ", "bash -c 'x' ", "git commit -m \"$(cat <<EOF\n", "git 'a' ", "for a in ", "sudo -u "]) {
       const started = Date.now();
       deny(piece.repeat(Math.floor(4096 / piece.length)));
       slowest = Math.max(slowest, Date.now() - started);

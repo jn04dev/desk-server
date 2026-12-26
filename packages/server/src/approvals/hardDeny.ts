@@ -1,6 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { expandGroups, plainAddresses } from "./addresses.js";
+import { buildsText, runText } from "./builtText.js";
 import { createLinkReader } from "./followLinks.js";
 import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
 import { commandName, joinLines, parseShell, withoutMessages } from "./shellCommands.js";
@@ -24,7 +25,11 @@ const FORCE_PUSH =
   "It force-pushes, which can erase work on the server, or a variable hides whether it does. Write the branch name out, or use HEAD.";
 const SEALED_READ = "It touches sealed sign-in tokens, keys or passwords.";
 const WHOLE_FOLDER = "It would delete a whole protected folder.";
-const SELF_APPROVAL = "It would answer or change approvals by itself.";
+const BUILT_TEXT =
+  "Another program writes a part of it while it runs, as with $(...), xargs or a pipe into a shell. Desk cannot read that part, so write it out.";
+const UNKNOWN_VARIABLE =
+  "It uses a variable that Desk cannot work out. A queued command gets no variables from its Space, so write the value out.";
+const SELF_APPROVAL ="It would answer or change approvals by itself.";
 
 /** Force options of `git push`. Git accepts shortened long options, so `--mir` is `--mirror`. */
 const FORCE_OPTION = String.raw`(?:--(?:forc?e?|m[a-z]*)(?:-[a-z-]*)?(?![a-z])|-[a-zA-Z0-9]*f[a-zA-Z0-9]*\b|\+\S)`;
@@ -255,15 +260,20 @@ export function hardDenyReason(input: string, ctx: HardDenyContext): string | nu
     if (read === null) return "It hides a quote or a backslash in a code.";
     commands.add(read);
   }
-  for (const command of [...commands]) {
-    if (command.includes("\0")) return "It contains a hidden control character.";
-    const filled = fillVariables(command);
-    if (filled === null) return "Desk cannot tell what its variables stand for. Set each one only once, or write the value out.";
-    if (hidesProgram(filled)) return "A variable hides which program it runs.";
-    commands.add(filled);
-  }
   for (const command of commands) {
+    if (command.includes("\0")) return "It contains a hidden control character.";
     const reason = reasonFor(command, ctx);
+    if (reason) return reason;
+  }
+  const home = path.resolve(ctx.homeDir ?? os.homedir());
+  for (const command of commands) {
+    const run = runText(command, home);
+    if (buildsText(run)) return BUILT_TEXT;
+    if (run.words && fillVariables(run.text) === run.text) continue;
+    const filled = fillVariables(run.words ? command : run.text);
+    if (filled === null) return UNKNOWN_VARIABLE;
+    if (hidesProgram(filled)) return "A variable hides which program it runs.";
+    const reason = filled === command ? null : reasonFor(filled, ctx);
     if (reason) return reason;
   }
   return null;

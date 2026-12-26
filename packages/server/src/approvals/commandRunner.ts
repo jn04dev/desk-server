@@ -22,7 +22,7 @@ const KILL_GRACE_MS = 3000;
 /** How long output may still arrive after the command itself has ended. */
 const DRAIN_MS = 500;
 /** Nothing else of the server's environment reaches a command: no Herdr pane, no Desk settings, no keys. */
-const PASSED_ENV = ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TMPDIR", "SSH_AUTH_SOCK"];
+export const PASSED_ENV = ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TMPDIR", "SSH_AUTH_SOCK"];
 
 function excerptOf(tail: string, truncated: boolean): string | null {
   // The first line may start in the middle of a secret, where no pattern would recognise it.

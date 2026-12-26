@@ -130,8 +130,8 @@ describe("approving one command", () => {
 
   it("checks the hard-deny rules and the guard again right before it runs", async () => {
     const q = makeQueue(cleanup);
-    const a = await q.queue("touch a.txt; true $X");
-    const b = await q.queue("touch b.txt; true $X");
+    const a = await q.queue("touch a.txt; true $USER");
+    const b = await q.queue("touch b.txt; true $USER");
     q.setGuard(async () => ({ kind: "unavailable" }));
     expect(await q.service.approve(a.id, false, anyone)).toMatchObject({ ok: false, status: 503, item: { status: "pending" } });
     q.setGuard(async () => ({ kind: "denied", reason: "new rule" }));
@@ -186,10 +186,10 @@ describe("approving one command", () => {
     process.env.HERDR_PANE_ID = "w1:p1";
     try {
       const q = makeQueue(cleanup);
-      const item = await q.queue('echo "[$DESK_TEST_KEY_X][$HERDR_PANE_ID]"');
+      const item = await q.queue('env | grep -E "DESK_TEST_KEY_X|HERDR_PANE_ID" || echo none');
       await q.service.approve(item.id, false, anyone);
       expect(await until(() => q.service.get(item.id)?.status === "succeeded")).toBe(true);
-      expect(q.service.get(item.id)?.outputExcerpt).toBe("[][]");
+      expect(q.service.get(item.id)?.outputExcerpt).toBe("none");
     } finally {
       delete process.env.DESK_TEST_KEY_X;
       if (paneBefore === undefined) delete process.env.HERDR_PANE_ID;

@@ -133,10 +133,15 @@ function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: Classif
   if (FILE_ACTIONS.has(name)) {
     const last = targets[targets.length - 1] ?? "";
     // `cp x folder` writes to `folder/x`, and that may be a link.
-    const written = name === "cp" ? targets.slice(0, -1).map((t) => path.join(last, path.basename(t))) : [];
+    const moves = name === "cp" || name === "mv";
+    const written = moves ? targets.slice(0, -1).map((t) => path.join(last, path.basename(t))) : [];
+    // Overwriting a file loses what was in it.
+    const exists = (t: string) => fs.existsSync(resolveWord(t, place.here));
+    const overFile = moves && exists(last) && !fs.statSync(resolveWord(last, place.here)).isDirectory();
+    if (overFile || written.some(exists)) return alone("local");
     const known = !unclear && targets.length > 0 && options.every((o) => FILE_ACTION_OPTIONS.has(o));
     // A copy under another name would hide what is in it.
-    if ((name === "cp" || name === "mv") && targets.some((t) => isPrivateFile(t, place))) return alone("local");
+    if (moves && targets.some((t) => isPrivateFile(t, place))) return alone("local");
     return known && [...targets, ...written].every((t) => isSafeTarget(t, place)) ? safe("local") : alone("local");
   }
   if (name === "git") return classifyGit(args, ctx, place);
@@ -182,6 +187,12 @@ function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: P
   // Even `git status` can run a program that the settings of that folder name.
   if (!place.inWorkFolder) return alone("git");
   if (GIT_READ_ONLY.has(sub)) return "neutral";
+  // Both can overwrite files with changes that were never committed: `git restore x`, `git checkout x`.
+  if (sub === "restore" && options.length === 0) return alone("git");
+  if (sub === "checkout" && !options.includes("-b")) {
+    const branch = names.length === 1 && !options.includes("--") && REF_RE.test(names[0]!);
+    if (!branch || fs.existsSync(resolveWord(names[0]!, place.here))) return alone("git");
+  }
   if (GIT_LOCAL.has(sub)) return safe("git");
   if (sub === "branch") return names.length > 0 && !names.some(isLiveRef) ? safe("git") : alone("git");
   if (sub === "stash") return names.length === 0 || STASH_ACTIONS.has(names[0]!) ? safe("git") : alone("git");

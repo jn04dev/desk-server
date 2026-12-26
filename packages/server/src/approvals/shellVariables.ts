@@ -1,3 +1,4 @@
+import { PASSED_ENV } from "./commandRunner.js";
 import { looseCommands } from "./looseShell.js";
 
 const MAX_TEXT = 65_536;
@@ -9,30 +10,59 @@ const SETS_RE = /(?<=^|[\s;|&({`"'])([a-z_]\w*)(\+?=)((?:"[^"]*"|'[^']*'|\\[\s\S
 /** `$NAME` and `${NAME}`. */
 const USES_RE = /\$(?:\{([a-z_]\w*)\}|([a-z_]\w*))/gi;
 
+/** `${NAME:-x}`, `${!NAME}` and other forms that do more than name a variable. */
+const COMPLEX_USE_RE = /\$\{(?![a-z_]\w*\})/i;
+/** `$1` and `$@`, where a function or a nested shell can give them a value. Elsewhere they belong to `awk`. */
+const ARGUMENT_RE = /\$\{?[\d@*]/;
+const TAKES_ARGUMENTS_RE = /\(\s*\)|\bfunction\b|\bset\b|\b(?:ba|z|da|k)?sh\b/;
+/** Commands that give a variable a value which is not in the text. */
+const BINDS_RE = /\b(?:read|mapfile|readarray|getopts|vared|zparseopts|unset|let)\b|\bprintf\s+-v\b/;
+const LOOP_RE = /\b(?:for|foreach|select)\s+([a-z_]\w*)(?:\s+in\s+([^;\n]*))?/gi;
+
+/** What the runner passes on, what every shell sets, and the fields of `awk`. All others are empty in the queue. */
+const KNOWN_NAMES = new Set([...PASSED_ENV, "SHELL", "TERM", "PWD", "NF", "NR"]);
+
+/** What a loop variable stands for: `{a,b}` in `for x in a b`. Undefined when the list is not plain words. */
+function loopValue(list: string | undefined): string | undefined {
+  const words = list?.trim().split(/\s+/) ?? [];
+  if (words.length === 0 || words.some((w) => !/^[^$`("'\\{},]+$/.test(w))) return undefined;
+  return words.length === 1 ? words[0] : `{${words.join(",")}}`;
+}
+
 /** What the command sets its variables to. Undefined when only the shell knows, as for one that is set twice. */
 function valuesIn(command: string): Map<string, string | undefined> | null {
   const values = new Map<string, string | undefined>();
+  const set = (name: string, value: string | undefined) => values.set(name, values.has(name) ? undefined : value);
   // A value can be a script that sets variables of its own.
   const texts = [command];
   for (let i = 0; i < texts.length; i++) {
     if (i > MAX_NESTED_VALUES) return null;
-    for (const [, name, operator, value] of texts[i]!.matchAll(SETS_RE)) {
-      const bare = value!.replace(/["'\\]/g, "");
+    const text = texts[i]!;
+    for (const [, name, list] of text.matchAll(LOOP_RE)) set(name!, loopValue(list));
+    for (const match of text.matchAll(SETS_RE)) {
+      const [all, name, operator, value] = match as unknown as [string, string, string, string];
+      const bare = value.replace(/["'\\]/g, "");
       if (bare.includes("=")) texts.push(bare);
-      const known = bare.replace(USES_RE, (use, a?: string, b?: string) => ((a ?? b) === name ? "" : use));
-      // `X+=b` and `X=${X}b` add to a value that may not be in the command. `PATH=$PATH:/x` is common and harmless.
-      const adds = operator === "+=" || (known !== bare && !name!.endsWith("PATH"));
-      values.set(name!, adds || values.has(name!) ? undefined : known);
+      const usesItself = [...bare.matchAll(USES_RE)].some(([, a, b]) => (a ?? b) === name);
+      // `PATH=$PATH:/x` is common, and what it adds cannot turn into anything else.
+      if (usesItself && name === "PATH" && !values.has(name)) continue;
+      // Not plain text: `X+=b`, `X=$(cat x)`, `X=(a b)`.
+      const generated = operator === "+=" || /[(`]/.test(value) || text[match.index + all.length] === "`";
+      set(name, usesItself || generated ? undefined : bare);
     }
   }
   return values;
 }
 
 /**
- * The command with the variables that it sets itself filled in, wherever they are set: `R=rm; $R -rf x` becomes
- * `R=rm; rm -rf x`. Other variables stay as they are. Null when Desk cannot tell what a variable stands for.
+ * The command with its variables filled in, wherever they are set: `R=rm; $R -rf x` becomes `R=rm; rm -rf x`.
+ * Null when it uses a variable whose value is not in the text. A queued command gets no variables from its
+ * Space, so such a command would not do what it says in any case.
  */
 export function fillVariables(command: string): string | null {
+  const uses = command.search(USES_RE) >= 0;
+  if (COMPLEX_USE_RE.test(command) || (uses && BINDS_RE.test(command))) return null;
+  if (ARGUMENT_RE.test(command) && TAKES_ARGUMENTS_RE.test(command)) return null;
   const values = valuesIn(command);
   if (!values) return null;
   let text = command;
@@ -40,7 +70,7 @@ export function fillVariables(command: string): string | null {
     let unclear = false;
     const next = text.replace(USES_RE, (use, a?: string, b?: string) => {
       const name = (a ?? b)!;
-      if (!values.has(name)) return use;
+      if (!values.has(name) && KNOWN_NAMES.has(name)) return use;
       unclear ||= values.get(name) === undefined;
       return values.get(name) ?? "";
     });
@@ -59,8 +89,10 @@ export function readCodes(command: string): string | null {
   if (!command.includes("$'")) return command;
   let hidesQuote = false;
   const text = command.replace(
-    /\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|([0-7]{1,3}))/g,
-    (_, x?: string, u?: string, U?: string, octal?: string) => {
+    /\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|([0-7]{1,3})|[fnrtv])/g,
+    (all, x?: string, u?: string, U?: string, octal?: string) => {
+      // `\n`, `\t` and the like: what counts is that the word can be split there.
+      if (!(x ?? u ?? U ?? octal)) return all === "\\n" ? "\n" : " ";
       const code = octal === undefined ? parseInt((x ?? u ?? U)!, 16) : parseInt(octal, 8) & 0xff;
       const char = code > 0x10ffff ? "" : String.fromCodePoint(code);
       hidesQuote ||= /["'\\]/.test(char);
@@ -74,17 +106,22 @@ export function readCodes(command: string): string | null {
 const BEFORE_NAME_RE =
   /^(?:[a-z_]\w*\+?=.*|[{!-]|do|then|else|elif|if|while|until|sudo|doas|exec|command|builtin|env|time|nice|nohup|eval|xargs|caffeinate|noglob|nocorrect)$/is;
 
-function namesVariable(words: ReadonlyArray<string>): boolean {
+/** Where the name of a program can stand: `sudo`, `bob` and `rm` in `sudo -u bob rm x`. */
+export function programPlaces(words: ReadonlyArray<string>): ReadonlyArray<number> {
+  const places: number[] = [];
   let afterOption = false;
-  for (const word of words) {
-    if (/^\$[^$]/.test(word)) return !word.startsWith("$HOME/");
-    // `sudo -u bob $X`: the word after an option can be its value, so the name may still follow.
+  for (const [i, word] of words.entries()) {
     const option = word.startsWith("-");
-    if (!option && !afterOption && !BEFORE_NAME_RE.test(word)) return false;
+    if (!option) places.push(i);
+    // The word after an option can be its value, so the name may still follow.
+    if (!option && !afterOption && !BEFORE_NAME_RE.test(word)) break;
     afterOption = option;
   }
-  return false;
+  return places;
 }
+
+const namesVariable = (words: ReadonlyArray<string>): boolean =>
+  programPlaces(words).some((at) => /^\$[^$]/.test(words[at]!) && !words[at]!.startsWith("$HOME/"));
 
 /**
  * True when a variable stands where the name of a program belongs, so nobody can say what runs. A variable
