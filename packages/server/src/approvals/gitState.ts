@@ -1,0 +1,59 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+export type GitState =
+  | { readonly kind: "repo"; readonly sha: string | null; readonly branch: string | null }
+  | { readonly kind: "none" }
+  | { readonly kind: "error" };
+
+async function git(cwd: string, args: ReadonlyArray<string>): Promise<string> {
+  const { PATH, HOME } = process.env;
+  const { stdout } = await execFileAsync("git", ["-C", cwd, ...args], {
+    timeout: 5000,
+    maxBuffer: 256 * 1024,
+    // A clean environment: GIT_DIR and friends would point at another repository.
+    env: { PATH, HOME, LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
+  });
+  return stdout.trim();
+}
+
+export async function readGitState(cwd: string): Promise<GitState> {
+  try {
+    await git(cwd, ["rev-parse", "--git-dir"]);
+  } catch (err) {
+    const stderr = String((err as { stderr?: unknown }).stderr ?? "");
+    return /not a git repository/i.test(stderr) ? { kind: "none" } : { kind: "error" };
+  }
+  try {
+    const branch = await git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => null);
+    const sha = await git(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"]).catch((err: { code?: unknown }) => {
+      if (err.code === 1) return null; // no commit yet
+      throw err;
+    });
+    return { kind: "repo", sha, branch };
+  } catch {
+    return { kind: "error" };
+  }
+}
+
+/** One string per state, so "has anything moved?" is one comparison. */
+export function gitPrint(state: GitState): string {
+  return state.kind === "repo" ? `repo:${state.sha ?? "unborn"}:${state.branch ?? "detached"}` : state.kind;
+}
+
+/** Push address per remote. A remote that pushes to several places is left out. */
+export async function readPushRemotes(cwd: string): Promise<ReadonlyMap<string, string>> {
+  const remotes = new Map<string, string>();
+  const unclear = new Set<string>();
+  const out = await git(cwd, ["remote", "-v"]).catch(() => "");
+  for (const line of out.split("\n")) {
+    const m = /^(\S+)\t(\S+) \(push\)/.exec(line);
+    if (!m) continue;
+    if (remotes.has(m[1]!)) unclear.add(m[1]!);
+    remotes.set(m[1]!, m[2]!);
+  }
+  for (const name of unclear) remotes.delete(name);
+  return remotes;
+}

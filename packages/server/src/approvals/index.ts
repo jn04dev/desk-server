@@ -1,0 +1,13 @@
+export { createApprovalService, type ApprovalCaller, type ApprovalResult, type ApprovalService } from "./approvalService.js";
+export { DEFAULT_APPROVALS_CONFIG, resolveApprovalsConfig, type ApprovalsConfig } from "./approvalsConfig.js";
+export { APPROVALS_FILE, createApprovalStore, type ApprovalStore, type StoredApproval } from "./approvalStore.js";
+export { createAutoDeferral, type AutoDeferral, type CancelPrompt, type VisibleHookPrompt } from "./autoDeferral.js";
+export { classifyCommand, type ClassifyContext } from "./classifyCommand.js";
+export { createCommandRunner, type CommandRunner, type RunResult } from "./commandRunner.js";
+export { describeCommand } from "./describeCommand.js";
+export { exactHookCommand } from "./exactCommand.js";
+export { createGuardScript, type CommandGuard, type GuardVerdict } from "./guardScript.js";
+export { hardDenyReason } from "./hardDeny.js";
+export { createPaneNotices, type PaneNotices } from "./paneNotices.js";
+export { parseShell } from "./shellCommands.js";
+export { startApprovals } from "./startApprovals.js";

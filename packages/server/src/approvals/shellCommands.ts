@@ -1,0 +1,152 @@
+import os from "node:os";
+import path from "node:path";
+
+/**
+ * A deliberately small shell reader for the Deferred Approvals policy. It understands plain commands
+ * joined by `&&`, `||`, `;`, `|` or a new line, with quotes and simple globs. Anything else (variables,
+ * substitutions, heredocs, loops, redirects into files, background jobs) is reported as unreadable, and
+ * the policy then treats the command as something only a person may approve, one at a time.
+ */
+
+export interface SimpleCommand {
+  readonly words: ReadonlyArray<string>;
+}
+
+export type ParsedShell =
+  | { readonly ok: true; readonly commands: ReadonlyArray<SimpleCommand> }
+  | { readonly ok: false; readonly why: string };
+
+const HARMLESS_REDIRECT_RE = /^>\s*(?:&[12]|\/dev\/null)(?=[\s;|&]|$)/;
+const HARMLESS_BOTH_REDIRECT_RE = /^&>\s*\/dev\/null(?=[\s;|&]|$)/;
+const RESERVED_WORDS = new Set([
+  "if", "then", "else", "elif", "fi", "for", "foreach", "while", "until", "do", "done", "case", "esac",
+  "select", "repeat", "function", "time", "coproc", "nocorrect", "noglob", "!", "[[", "end",
+]);
+const ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
+
+export const GLOB_RE = /[*?[\]]/;
+
+export function parseShell(command: string, homeDir = os.homedir()): ParsedShell {
+  const commands: SimpleCommand[] = [];
+  let words: string[] = [];
+  let word = "";
+  let inWord = false;
+  let quoted = false;
+  const no = (why: string): ParsedShell => ({ ok: false, why });
+
+  const endWord = () => {
+    if (inWord) words.push(word);
+    word = "";
+    inWord = false;
+    quoted = false;
+  };
+  const endCommand = () => {
+    endWord();
+    if (words.length > 0) commands.push({ words });
+    words = [];
+  };
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    const next = command[i + 1] ?? "";
+    if (ch === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end < 0) return no("unbalanced quotes");
+      word += command.slice(i + 1, end);
+      inWord = quoted = true;
+      i = end;
+    } else if (ch === '"') {
+      let j = i + 1;
+      for (; j < command.length && command[j] !== '"'; j++) {
+        const c = command[j]!;
+        if (c === "$" || c === "`" || c === "!") return no("a variable or substitution");
+        if (c === "\\") {
+          const escaped = command[j + 1] ?? "";
+          if (!['"', "\\", "$", "`"].includes(escaped)) return no("an unusual escape");
+          word += escaped;
+          j++;
+        } else word += c;
+      }
+      if (j >= command.length) return no("unbalanced quotes");
+      inWord = quoted = true;
+      i = j;
+    } else if (ch === "\\") {
+      if (!next || next === "\n") return no("a line continuation");
+      word += next;
+      inWord = quoted = true;
+      i++;
+    } else if (ch === " " || ch === "\t") {
+      endWord();
+    } else if (ch === "\n" || ch === ";") {
+      if (ch === ";" && next === ";") return no("a case block");
+      endCommand();
+    } else if (ch === "&") {
+      const redirect = HARMLESS_BOTH_REDIRECT_RE.exec(command.slice(i));
+      if (redirect) {
+        endWord();
+        i += redirect[0].length - 1;
+      } else if (next === "&") {
+        endCommand();
+        i++;
+      } else return no("a background job");
+    } else if (ch === "|") {
+      if (next === "&") return no("an unusual pipe");
+      endCommand();
+      if (next === "|") i++;
+    } else if (ch === ">") {
+      const redirect = HARMLESS_REDIRECT_RE.exec(command.slice(i));
+      if (!redirect) return no("a redirect into a file");
+      if (inWord && !quoted && /^[012]$/.test(word)) {
+        word = "";
+        inWord = false;
+      }
+      endWord();
+      i += redirect[0].length - 1;
+    } else if (ch === "{" && next === "}") {
+      // `find -exec ... {}`: the shell passes this pair on as it is.
+      word += "{}";
+      inWord = true;
+      i++;
+    } else if ("<$`(){}".includes(ch)) {
+      return no("a variable, substitution, group or input redirect");
+    } else if (ch === "#" && !inWord) {
+      return no("a comment");
+    } else if (ch === "=" && !inWord) {
+      return no("a command path expansion");
+    } else if (ch === "~" && !inWord) {
+      if (next && !/[/\s;|&]/.test(next)) return no("another user's home folder");
+      word = homeDir;
+      inWord = true;
+    } else if (ch < " " || ch === "\x7f") {
+      return no("a control character");
+    } else {
+      word += ch;
+      inWord = true;
+    }
+  }
+  endCommand();
+  if (commands.length === 0) return no("no command");
+  for (const { words: w } of commands) {
+    if (RESERVED_WORDS.has(w[0]!)) return no("a shell block");
+    if (ASSIGNMENT_RE.test(w[0]!)) return no("an environment change");
+  }
+  return { ok: true, commands };
+}
+
+/** The absolute path a word names when used in `cwd`, without following links. */
+export function resolveWord(word: string, cwd: string): string {
+  return path.resolve(cwd, word);
+}
+
+/** True when `target` is strictly below `root`. */
+export function isInside(target: string, root: string): boolean {
+  const rel = path.relative(root, target);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+/** A command name, when it is a bare word or lives in a standard bin folder. Null for anything else. */
+export function commandName(word: string): string | null {
+  if (!word.includes("/")) return word;
+  const m = /^(?:\/usr)?(?:\/local)?\/s?bin\/([^/]+)$|^\/opt\/homebrew\/bin\/([^/]+)$/.exec(word);
+  return m ? m[1] ?? m[2] ?? null : null;
+}

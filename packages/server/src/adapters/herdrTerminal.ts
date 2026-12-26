@@ -64,11 +64,14 @@ export function isBlockedByPermissionError(detail: string): boolean {
   return BLOCKED_ERROR_RE.test(detail);
 }
 
-function formatSentWrapper(userName: string, text: string): string {
+/** Says who writes: an agent must never take a message Desk sends by itself for the user's own words. */
+function formatSentWrapper(userName: string, text: string, automatic = false): string {
   const now = new Date();
   const hh = String(now.getHours()).padStart(2, "0");
   const mm = String(now.getMinutes()).padStart(2, "0");
-  return `${userName} (via Desk v2, ${hh}:${mm}): "${text}"`;
+  return automatic
+    ? `Desk v2 (automatic message, ${hh}:${mm}): "${text}"`
+    : `${userName} (via Desk v2, ${hh}:${mm}): "${text}"`;
 }
 
 export interface HerdrRuntimeState {
@@ -146,6 +149,7 @@ export function makeHerdrTerminalActions(ctx: {
         readonly portKind?: "local" | "remote";
         readonly spaceKey?: string | null;
         readonly isPrivate?: boolean;
+        readonly automatic?: boolean;
       }
     ): Effect.Effect<SendPromptResponse> {
       const auditActor = {
@@ -168,7 +172,7 @@ export function makeHerdrTerminalActions(ctx: {
         const cached = store.getDedupe<SendPromptResponse>("send", requestId);
         if (cached) return cached;
 
-        const wrapped = formatSentWrapper(userName, trimmed);
+        const wrapped = formatSentWrapper(userName, trimmed, audit?.automatic);
         const bad = refuseControlChars(trimmed, wrapped);
         if (bad) {
           return { delivered: false, paneId, refused: true, error: `prompt refused: contains ${bad}` };

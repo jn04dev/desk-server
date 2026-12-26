@@ -1,0 +1,103 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { DeferredApproval, Space } from "@desk-v2/schema";
+import {
+  createApprovalService,
+  createApprovalStore,
+  createCommandRunner,
+  createPaneNotices,
+  type CommandGuard,
+  type CommandRunner,
+} from "@desk-v2/server";
+import type { Cleanup } from "./deskOverHerdr.js";
+
+export const anyone = { mayAct: () => true };
+
+export function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", ["-C", cwd, "-c", "user.name=T", "-c", "user.email=t@example.com", ...args], {
+    encoding: "utf8",
+  }).trim();
+}
+
+/** The queue over real files, real git and real commands. Only time, messages and the guard are stand-ins. */
+export function makeQueue(cleanup: Cleanup, opts: { guard?: CommandGuard; timeoutMs?: number; runner?: CommandRunner } = {}) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "desk-approvals-")));
+  const repo = path.join(dir, "garage");
+  const stateDir = path.join(dir, "state");
+  fs.mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "feature");
+  git(repo, "commit", "-q", "--allow-empty", "-m", "first");
+  git(repo, "remote", "add", "origin", "git@github.com:jn04dev/garage.git");
+
+  let now = 1_800_000_000_000;
+  const sent: Array<{ paneId: string; text: string }> = [];
+  const audits: string[] = [];
+  let changes = 0;
+  const guardCalls: string[] = [];
+  let guard: CommandGuard = opts.guard ?? (async () => ({ kind: "ok" }));
+
+  const start = () => {
+    const store = createApprovalStore({ stateDir, clock: () => now });
+    const notices = createPaneNotices({
+      clock: () => now,
+      send: async (paneId, text) => {
+        sent.push({ paneId, text });
+        return true;
+      },
+    });
+    const service = createApprovalService({
+      store,
+      notices,
+      runner: opts.runner ?? createCommandRunner({ timeoutMs: opts.timeoutMs ?? 10_000 }),
+      guard: (command, cwd) => {
+        guardCalls.push(command);
+        return guard(command, cwd);
+      },
+      privacy: { shareableRoots: [dir], privatePathPatterns: [] },
+      productionOwners: ["flora-farms"],
+      homeDir: path.join(dir, "home"),
+      clock: () => now,
+      onChanged: () => changes++,
+      audit: (summary) => audits.push(summary),
+    });
+    return { store, notices, service };
+  };
+  const first = start();
+  cleanup.push(async () => {
+    await first.service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const spaces = [
+    {
+      spaceKey: "garage",
+      workspaceId: "w1A",
+      label: "GARAGE",
+      local: false,
+      panes: [{ paneId: "w1A:p1", workspaceId: "w1A", status: "idle", local: false }],
+    },
+  ] as unknown as ReadonlyArray<Space>;
+
+  return {
+    ...first,
+    dir,
+    repo,
+    stateDir,
+    file: path.join(stateDir, "deferred-approvals.json"),
+    spaces,
+    sent,
+    audits,
+    guardCalls,
+    changes: () => changes,
+    setGuard: (next: CommandGuard) => (guard = next),
+    tick: (ms: number) => (now += ms),
+    restart: start,
+    async queue(command: string, cwd = repo): Promise<DeferredApproval> {
+      const res = await first.service.defer({ command, cwd, paneId: "w1A:p1" }, spaces);
+      if (!res.ok || !res.item) throw new Error(`not queued: ${JSON.stringify(res)}`);
+      return res.item;
+    },
+  };
+}
