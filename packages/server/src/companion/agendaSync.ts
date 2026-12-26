@@ -5,6 +5,7 @@
  */
 import crypto from "node:crypto";
 import type { AgendaItem, AgendaLink, Space } from "@desk-v2/schema";
+import { spaceKey } from "../privacy.js";
 import { isSpacePrivateForRemote } from "../remotePrivacy.js";
 import { loopbackJson } from "./localDesk.js";
 
@@ -32,19 +33,23 @@ export type AgendaHashes = Readonly<Record<string, string>>;
 const portableLinks = (links: ReadonlyArray<AgendaLink>) =>
   links.filter((l) => l.kind === "url" || l.kind === "linear").map(({ kind, label, target }) => ({ kind, label, target }));
 
-/** True for an item tied to a Space named in `excludeSpaces`. */
-function excludedBy(excludeSpaces: ReadonlyArray<string>): (i: AgendaItem) => boolean {
-  const labels = new Set(excludeSpaces.map((l) => l.trim().toLowerCase()));
-  return (i) => i.spaceLabel !== null && labels.has(i.spaceLabel.trim().toLowerCase());
+/**
+ * True for an item assigned or linked to a Space whose key is withheld (private or excluded on either
+ * host). The server fills in a live Space's label on both, and marks an item local when its Space is gone.
+ */
+function tiedTo(withheld: ReadonlySet<string>): (i: AgendaItem) => boolean {
+  return (i) =>
+    (i.spaceLabel !== null && withheld.has(spaceKey(i.spaceLabel))) ||
+    i.links.some((l) => l.kind === "space" && withheld.has(spaceKey(l.label)));
 }
 
 export function shareableAgendaItems(
   items: ReadonlyArray<AgendaItem>,
-  excludeSpaces: ReadonlyArray<string> = []
+  withheld: ReadonlySet<string>
 ): SharedAgendaItem[] {
-  const excluded = excludedBy(excludeSpaces);
+  const tied = tiedTo(withheld);
   const shareable = (i: AgendaItem) =>
-    i.local === false && i.dismissedAt === null && Boolean(i.sourceRef) && !excluded(i);
+    i.local === false && i.dismissedAt === null && Boolean(i.sourceRef) && !tied(i);
   const byId = new Map(items.map((i) => [i.id, i]));
   const out: SharedAgendaItem[] = [];
   for (const item of items) {
@@ -122,26 +127,36 @@ export async function readAgenda(port: number): Promise<AgendaItem[]> {
   return res.json.items as AgendaItem[];
 }
 
-/** Writes incoming items to this host. Returns the hashes of those written in full. */
+/**
+ * Writes incoming items to this host. Returns the hashes of those written in full. An item that belongs to
+ * a Space is written only if that Space is open and public here: without its Space it would lose the
+ * Space's privacy on this host.
+ */
 export async function applyAgenda(
   port: number,
   incoming: ReadonlyArray<SharedAgendaItem>,
   spaces: ReadonlyArray<Space>,
-  excludeSpaces: ReadonlyArray<string> = []
+  withheld: ReadonlySet<string>
 ): Promise<{ written: Record<string, string>; skipped: number }> {
   const written: Record<string, string> = {};
   let skipped = 0;
   if (incoming.length === 0) return { written, skipped };
   const current = new Map<string, AgendaItem>();
   for (const item of await readAgenda(port)) if (item.sourceRef) current.set(item.sourceRef, item);
-  const publicLabels = new Set(spaces.filter((s) => !isSpacePrivateForRemote(s)).map((s) => s.label.toLowerCase()));
-  const excluded = excludedBy(excludeSpaces);
-  const untouchable = (i: AgendaItem) => i.local !== false || i.dismissedAt !== null || excluded(i);
+  const openKeys = new Set(spaces.filter((s) => !isSpacePrivateForRemote(s)).map((s) => spaceKey(s.label)));
+  const tied = tiedTo(withheld);
+  const untouchable = (i: AgendaItem) => i.local !== false || i.dismissedAt !== null || tied(i);
+  const refusedSpace = (label: string | null) =>
+    label !== null && (withheld.has(spaceKey(label)) || !openKeys.has(spaceKey(label)));
 
   for (const item of incoming) {
     const existing = current.get(item.sourceRef);
     const parent = item.parentRef ? current.get(item.parentRef) : undefined;
-    if ((existing && untouchable(existing)) || (item.parentRef && !(parent && !untouchable(parent)))) {
+    if (
+      refusedSpace(item.spaceLabel) ||
+      (existing && untouchable(existing)) ||
+      (item.parentRef && !(parent && !untouchable(parent)))
+    ) {
       skipped++;
       continue;
     }
@@ -159,9 +174,7 @@ export async function applyAgenda(
       rank: item.rank,
       curator: item.curator,
       ...(linksChanged ? { links: [...keptLinks, ...item.links] } : {}),
-      ...(!existing && item.spaceLabel && publicLabels.has(item.spaceLabel.toLowerCase())
-        ? { space: item.spaceLabel }
-        : {}),
+      ...(!existing && item.spaceLabel ? { space: item.spaceLabel } : {}),
       actor: item.byPerson ? "user" : "agent",
     });
     const j = res.json;

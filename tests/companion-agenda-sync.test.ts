@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgendaItem } from "@desk-v2/schema";
+import { spaceKey } from "../packages/server/src/privacy.js";
 import {
+  applyAgenda,
   contentHash,
   planAgendaSync,
   readAgenda,
@@ -16,7 +18,7 @@ afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
 });
 
-async function pair() {
+async function pair(opts: { macExcludes?: string[]; piExcludes?: string[] } = {}) {
   const mac = await startCompanionHost();
   const pi = await startCompanionHost();
   cleanups.push(mac.close, pi.close);
@@ -27,15 +29,24 @@ async function pair() {
     const response = await handlePeerRequest(JSON.parse(sent) as PeerRequest, {
       stateDir: pi.stateDir,
       port: pi.port,
-      excludeSpaces: [],
+      excludeSpaces: opts.piExcludes ?? [],
     });
     const received = JSON.stringify(response);
     wire.push(received);
     return JSON.parse(received);
   };
   const sync = async (dryRun = false) =>
-    (await runSync({ stateDir: mac.stateDir, port: mac.port, excludeSpaces: [], peer, dryRun, feeds: false, agenda: true }))
-      .agenda!;
+    (
+      await runSync({
+        stateDir: mac.stateDir,
+        port: mac.port,
+        excludeSpaces: opts.macExcludes ?? [],
+        peer,
+        dryRun,
+        feeds: false,
+        agenda: true,
+      })
+    ).agenda!;
   return { mac, pi, wire, sync };
 }
 
@@ -141,13 +152,57 @@ describe("companion agenda sync", () => {
     expect((await bySourceRef(pi, "t-1"))?.title).toBe("pi private version");
   });
 
-  it("leaves out items tied to an excluded Space", async () => {
+  it("leaves out items assigned or linked to a withheld Space", async () => {
     const { mac } = await pair();
     await upsert(mac, { title: "Excluded work", sourceRef: "x-1", space: "DESK V2" });
     await upsert(mac, { title: "Its sub-task", sourceRef: "x-2", parent: "x-1" });
+    await upsert(mac, { title: "Linked only", sourceRef: "x-3", links: [{ kind: "space", target: "DESK V2" }] });
     await upsert(mac, { title: "Other work", sourceRef: "ok-1" });
-    const shared = shareableAgendaItems(await readAgenda(mac.port), ["desk v2"]);
+    const shared = shareableAgendaItems(await readAgenda(mac.port), new Set([spaceKey("desk v2")]));
     expect(shared.map((i) => i.sourceRef)).toEqual(["ok-1"]);
+  });
+
+  it.each([
+    ["sealed on the companion", { sealPi: true }],
+    ["excluded on the companion", { piExcludes: ["AURORA BOOKING"] }],
+    ["excluded on this host", { macExcludes: ["aurora booking"] }],
+  ])("never sends an item of a Space that is %s, in either direction", async (_name, how) => {
+    const { mac, pi, wire, sync } = await pair(how);
+    if ("sealPi" in how) pi.seal("AURORA BOOKING");
+    await upsert(mac, { title: "PRIVATE-MAC-ITEM", sourceRef: "m-1", space: "AURORA BOOKING" });
+    await upsert(mac, { title: "PRIVATE-MAC-LINKED", sourceRef: "m-2", links: [{ kind: "space", target: "AURORA BOOKING" }] });
+    if (!("sealPi" in how)) await upsert(pi, { title: "PRIVATE-PI-ITEM", sourceRef: "p-1", space: "AURORA BOOKING" });
+    expect(await sync()).toEqual({ pulled: 0, pushed: 0, skipped: 0 });
+    expect(wire.join("\n")).not.toContain("PRIVATE-");
+    expect(await bySourceRef(pi, "m-1")).toBeUndefined();
+  });
+
+  it("refuses on the writing side an item whose Space is not open and public there", async () => {
+    const { mac, pi } = await pair();
+    pi.seal("AURORA BOOKING");
+    await upsert(mac, { title: "Template", sourceRef: "t" });
+    const [template] = shareableAgendaItems(await readAgenda(mac.port), new Set());
+    const incoming = ["AURORA BOOKING", "Not open on the pi", "DESK V2", "CORE API WORKER"].map((spaceLabel, i) => ({
+      ...template!,
+      sourceRef: `in-${i}`,
+      spaceLabel,
+    }));
+    const spaces = pi.server.getSnapshot().spaces;
+    const result = await applyAgenda(pi.port, incoming, spaces, new Set([spaceKey("CORE API WORKER")]));
+    expect(result.skipped).toBe(3);
+    expect(Object.keys(result.written)).toEqual(["in-2"]);
+    expect((await bySourceRef(pi, "in-2"))?.spaceLabel).toBe("DESK V2");
+  });
+
+  it("syncs no Agenda items while Herdr is offline on either host", async () => {
+    const { mac, pi, sync } = await pair();
+    await upsert(mac, { title: "Task", sourceRef: "t-1" });
+    pi.setHerdrOnline(false);
+    await expect(sync()).rejects.toThrow(/Herdr is offline/);
+    pi.setHerdrOnline(true);
+    mac.setHerdrOnline(false);
+    await expect(sync()).rejects.toThrow(/Herdr is offline/);
+    expect(await bySourceRef(pi, "t-1")).toBeUndefined();
   });
 
   it("merges three ways, falling back to the newer edit only when both sides changed", () => {

@@ -9,7 +9,7 @@ import {
   type AgendaHashes,
 } from "./agendaSync.js";
 import { appendFeedRecords, indexFeeds, pickRecords, planFeedSync } from "./feedSync.js";
-import { readFeedState, readLiveSpaces, type HostContext, type Peer } from "./peer.js";
+import { readAgendaGate, readFeedState, type HostContext, type Peer } from "./peer.js";
 
 export interface SyncOptions extends HostContext {
   readonly peer: Peer;
@@ -65,16 +65,17 @@ function readHashes(file: string): AgendaHashes {
 async function syncAgenda(opts: SyncOptions): Promise<NonNullable<SyncReport["agenda"]>> {
   const stateFile = path.join(opts.stateDir, "companion-agenda.json");
   const last = readHashes(stateFile);
-  const mine = shareableAgendaItems(await readAgenda(opts.port), opts.excludeSpaces);
-  const theirs = (await opts.peer({ op: "agenda-export" })).items ?? [];
-  const plan = planAgendaSync(mine, theirs, last);
+  const gate = await readAgendaGate(opts);
+  const remote = await opts.peer({ op: "agenda-export", privateKeys: [...gate.withheld] });
+  const withheld = new Set([...gate.withheld, ...(remote.privateKeys ?? [])]);
+  const mine = shareableAgendaItems(await readAgenda(opts.port), withheld);
+  const plan = planAgendaSync(mine, remote.items ?? [], last);
   if (opts.dryRun) return { pulled: plan.toMine.length, pushed: plan.toTheirs.length, skipped: 0 };
 
-  const { spaces } = await readLiveSpaces(opts.port);
-  const here = await applyAgenda(opts.port, plan.toMine, spaces, opts.excludeSpaces);
+  const here = await applyAgenda(opts.port, plan.toMine, gate.live.spaces, withheld);
   const there =
     plan.toTheirs.length > 0
-      ? await opts.peer({ op: "agenda-apply", items: plan.toTheirs })
+      ? await opts.peer({ op: "agenda-apply", items: plan.toTheirs, privateKeys: [...withheld] })
       : { written: {}, skipped: 0 };
   const refs = { ...last, ...plan.same, ...here.written, ...there.written };
   fs.mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });

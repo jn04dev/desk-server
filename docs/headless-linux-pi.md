@@ -108,7 +108,8 @@ or the non-interactive `PATH`.
 
 - A Space counts as private if either host sees it as sealed, or if it is not open and its newest record is
   private. Add any other Space label to `excludeSpaces`.
-- If Herdr is offline on either host, no feeds sync.
+- An Agenda item assigned to a Space syncs only while that Space is open and public on the receiving host.
+- If Herdr is offline on either host, nothing syncs.
 - Feeds are only ever appended to. Older history is not back-filled.
 - A Space is matched by its label, so keep labels the same on both hosts.
 

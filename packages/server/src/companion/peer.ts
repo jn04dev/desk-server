@@ -45,8 +45,12 @@ export type PeerRequest =
       readonly records: Readonly<Record<string, ReadonlyArray<WireRecord>>>;
       readonly privateKeys: ReadonlyArray<string>;
     }
-  | { readonly op: "agenda-export" }
-  | { readonly op: "agenda-apply"; readonly items: ReadonlyArray<SharedAgendaItem> };
+  | { readonly op: "agenda-export"; readonly privateKeys: ReadonlyArray<string> }
+  | {
+      readonly op: "agenda-apply";
+      readonly items: ReadonlyArray<SharedAgendaItem>;
+      readonly privateKeys: ReadonlyArray<string>;
+    };
 
 export interface PeerResponse {
   readonly ok: boolean;
@@ -82,6 +86,17 @@ export async function readFeedState(ctx: HostContext, callerPrivate: ReadonlyArr
   return { scans, privateKeys };
 }
 
+/**
+ * Spaces whose Agenda items must not move: sealed live or excluded here or by the caller. Throws when
+ * Herdr is offline, like the feed side.
+ */
+export async function readAgendaGate(ctx: HostContext, callerPrivate: ReadonlyArray<string> = []) {
+  const live = await readLiveSpaces(ctx.port);
+  const withheld = privateSpaceKeys(live, new Map(), ctx.excludeSpaces);
+  for (const key of callerPrivate) withheld.add(key);
+  return { live, withheld };
+}
+
 export async function handlePeerRequest(req: PeerRequest, ctx: HostContext): Promise<PeerResponse> {
   const ok = { ok: true, v: PEER_PROTOCOL } as const;
   switch (req.op) {
@@ -103,11 +118,14 @@ export async function handlePeerRequest(req: PeerRequest, ctx: HostContext): Pro
       }
       return { ...ok, appended };
     }
-    case "agenda-export":
-      return { ...ok, items: shareableAgendaItems(await readAgenda(ctx.port), ctx.excludeSpaces) };
+    case "agenda-export": {
+      const { withheld } = await readAgendaGate(ctx, req.privateKeys);
+      const items = shareableAgendaItems(await readAgenda(ctx.port), withheld);
+      return { ...ok, privateKeys: [...withheld], items };
+    }
     case "agenda-apply": {
-      const { spaces } = await readLiveSpaces(ctx.port);
-      return { ...ok, ...(await applyAgenda(ctx.port, req.items, spaces, ctx.excludeSpaces)) };
+      const { live, withheld } = await readAgendaGate(ctx, req.privateKeys);
+      return { ...ok, ...(await applyAgenda(ctx.port, req.items, live.spaces, withheld)) };
     }
     default:
       return { ok: false, v: PEER_PROTOCOL, error: "unknown request" };
