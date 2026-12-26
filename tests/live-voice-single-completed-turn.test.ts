@@ -232,6 +232,31 @@ describe("a live turn reaches the feed once, when it is complete", () => {
     expect(call.items()).toHaveLength(4);
   });
 
+  it("keeps both exchanges when the user gives the same short answer twice", async () => {
+    const call = startCall();
+    const first = ["> Yes.", "", "  Starting the overnight build on the office mini."];
+    const second = ["> Yes.", "", "  Sending the calendar summary to your notes."];
+    await call.show(0, ...first);
+    await call.show(2500, ...first);
+    await call.show(1000, "● Ran (mini-run status)", "", RULE, ...second);
+    await call.show(2500, "● Ran (mini-run status)", "", RULE, ...second);
+    expect(call.texts()).toEqual([
+      "Yes.",
+      "Starting the overnight build on the office mini.",
+      "Yes.",
+      "Sending the calendar summary to your notes.",
+    ]);
+    expect(new Set(call.items().map((i) => i.id)).size).toBe(4);
+  });
+
+  it.each(["Both calendars are clear today", "Done"])("replaces a printing ellipsis with the final full stop: %s", async (text) => {
+    const call = startCall();
+    await call.show(0, ...ask, `  ${text}...`);
+    await call.show(1000, ...ask, `  ${text}.`);
+    expect(await call.show(2500, ...ask, `  ${text}.`)).toEqual(["athena"]);
+    expect(call.texts()[1]).toBe(`${text}.`);
+  });
+
   it("delivers what is held as soon as the call ends", async () => {
     const call = startCall();
     await call.show(0, ...ask, "  I'll analyze the policy");

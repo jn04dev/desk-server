@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type { FeedItem } from "@desk-v2/schema";
-import { endsSentence, normalizeVoiceTurnText, stripTrailingEllipsis } from "./agyFeedIds.js";
+import { endsSentence, hasTrailingEllipsis, normalizeVoiceTurnText, stripTrailingEllipsis } from "./agyFeedIds.js";
 import { finalizeLiveTurn, type ParsedLiveVoiceTurn } from "./liveVoiceScreenParser.js";
 
 const MAX_TRACKED_TURNS_PER_PANE = 120;
@@ -46,24 +46,26 @@ function commonPrefixLength(a: string, b: string): number {
  */
 export function stitchReadings(earlier: string, later: string, mayLeadWithOther = false): string | null {
   const next = stripTrailingEllipsis(later);
+  const known = stripTrailingEllipsis(earlier);
   const head = next.slice(0, STITCH_HEAD_CHARS);
   if (head.length < MIN_STITCH_CHARS) return null;
   let bestPos = -1;
   let bestShared = 0;
-  for (let pos = earlier.indexOf(head); pos >= 0; pos = earlier.indexOf(head, pos + 1)) {
-    const shared = commonPrefixLength(earlier.slice(pos), next);
+  for (let pos = known.indexOf(head); pos >= 0; pos = known.indexOf(head, pos + 1)) {
+    const shared = commonPrefixLength(known.slice(pos), next);
     if (shared > bestShared) {
       bestShared = shared;
       bestPos = pos;
     }
   }
   if (bestPos >= 0) {
-    // The later reading only repeats what is already known
-    return bestShared === next.length ? earlier : earlier.slice(0, bestPos) + later;
+    // The later reading only repeats what is already known, unless it shows that the text stops here after all
+    const addsNothing = bestShared === next.length && (next !== later || bestPos + next.length < known.length);
+    return addsNothing ? earlier : known.slice(0, bestPos) + later;
   }
   if (mayLeadWithOther) {
-    const known = stripTrailingEllipsis(earlier).slice(0, STITCH_HEAD_CHARS);
-    const pos = known.length >= MIN_STITCH_CHARS ? later.indexOf(known) : -1;
+    const opening = known.slice(0, STITCH_HEAD_CHARS);
+    const pos = opening.length >= MIN_STITCH_CHARS ? later.indexOf(opening) : -1;
     if (pos > 0) return later.slice(pos);
   }
   return null;
@@ -91,12 +93,14 @@ function matchesStored(prev: TrackedTurn, inc: IncomingTurn, allowClippedLeading
 }
 
 /**
- * The newest stored turn may have been reprinted since the last reading. In place right after a turn that still
- * matches it is the same turn whatever it says now; alone on screen it must share text with the stored one.
+ * The newest stored turn may have been reprinted since the last reading. While it is still being printed, one in
+ * the same place is the same turn whatever it says now. Once shown, or alone on screen, it must share text: a short
+ * answer such as "Yes." said twice looks like the same place.
  */
 function newestTurnWasReprinted(prev: TrackedTurn, inc: IncomingTurn, isFirstOnScreen: boolean): boolean {
   if (prev.role !== inc.turn.role) return false;
-  return !isFirstOnScreen || stitchReadings(prev.text, inc.turn.text, true) !== null;
+  if (!isFirstOnScreen && prev.shown === null) return true;
+  return stitchReadings(prev.text, inc.turn.text, isFirstOnScreen) !== null;
 }
 
 /** Start of the longest run of newest stored turns that lines up with the top of the screen, or -1. */
@@ -195,8 +199,15 @@ export class LiveVoiceTurnTracker {
     // Fallback: find the latest visible turn that already exists in this call so mid-scroll edits/clips never duplicate
     const match = findNewestStoredMatch(this.turns, incoming);
     if (match) {
-      this.update(match.storedIdx, incoming[match.incomingIdx]!, match.incomingIdx === 0, nowMs);
-      this.append(incoming.slice(match.incomingIdx + 1), nowMs);
+      // The same words from the user, now with another answer under them, were said a second time
+      const answer = this.turns[match.storedIdx + 1];
+      const saidAgain =
+        incoming[match.incomingIdx]!.turn.role === "user" &&
+        incoming[match.incomingIdx + 1]?.turn.role === "assistant" &&
+        answer?.role === "assistant" &&
+        answer.shown !== null;
+      if (!saidAgain) this.update(match.storedIdx, incoming[match.incomingIdx]!, match.incomingIdx === 0, nowMs);
+      this.append(incoming.slice(match.incomingIdx + (saidAgain ? 0 : 1)), nowMs);
     } else if (incoming.length > 1 || !isClippedFragmentOfStored(this.turns, incoming[0]!)) {
       this.append(incoming, nowMs);
     }
@@ -250,10 +261,11 @@ export class LiveVoiceTurnTracker {
     if (text === null) {
       const grew = inc.turn.text.length > prev.text.length;
       const extendsStored = inc.norm.startsWith(prev.norm);
+      const finished = inc.norm === prev.norm && !hasTrailingEllipsis(inc.turn.text) && hasTrailingEllipsis(prev.text);
       // Never overwrite a clean stored turn with a viewport-clipped top fragment (e.g. clipped user tail merged into assistant)
       if (isFirstOnScreen && !extendsStored) return;
       // A stored turn with turns after it is finished; only the newest can still be rewritten to something shorter
-      if (!grew && (index < this.turns.length - 1 || prev.norm.startsWith(inc.norm))) return;
+      if (!grew && !finished && (index < this.turns.length - 1 || prev.norm.startsWith(inc.norm))) return;
       text = inc.turn.text;
     }
     if (text === prev.text) return;

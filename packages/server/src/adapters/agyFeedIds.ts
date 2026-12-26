@@ -51,6 +51,10 @@ export function normalizeVoiceTurnText(text: string): string {
     .trim();
 }
 
+export function hasTrailingEllipsis(text: string): boolean {
+  return TRAILING_ELLIPSIS_RE.test(text);
+}
+
 export function stripTrailingEllipsis(text: string): string {
   return text.replace(TRAILING_ELLIPSIS_RE, "");
 }
