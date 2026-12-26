@@ -223,7 +223,7 @@ describe("Native Transcript Feed Reader (standalone Desk v2 ingestion)", () => {
     }
   });
 
-  it("handles cutoff talker fragments, untimestamped synthetic user lines, and non-voice prompts cleanly", () => {
+  it("handles cutoff talker fragments, drops untimestamped synthetic user lines, and handles non-voice prompts cleanly", () => {
     const fallback = "2026-11-29T00:36:09Z";
     const sid = "athena-voice-session-2";
     const mixedVoice = JSON.stringify({
@@ -254,11 +254,6 @@ describe("Native Transcript Feed Reader (standalone Desk v2 ingestion)", () => {
       {
         role: "user",
         text: "Okay, great.",
-        at: "2026-11-29T00:35:11Z",
-      },
-      {
-        role: "user",
-        text: "Investigate bidirectional approval sync between Desk and Antigravity.",
         at: "2026-11-29T00:35:11Z",
       },
       {
@@ -391,10 +386,9 @@ describe("Native Transcript Feed Reader (standalone Desk v2 ingestion)", () => {
         .split("\n")
         .map((l) => JSON.parse(l) as { id: string; role: string; text: string; at: string });
 
-      expect(items.length).toBe(5);
+      expect(items.length).toBe(4);
       expect(items.map((i) => `${i.role}:${i.text}`)).toEqual([
         "user:Okay, great.",
-        "user:Check permission menu matching.",
         "assistant:I will check permissionKeys now.",
         "user:Sounds good, ship it.",
         "assistant:Shipping the permission fix now.",

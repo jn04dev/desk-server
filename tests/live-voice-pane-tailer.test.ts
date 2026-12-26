@@ -196,18 +196,14 @@ describe("Track 1: Live Voice Pane-Tailer Sync", () => {
 
     const activeCand = makeCandidate({ isVoiceActive: true });
 
-    // Tick 1: initial spoken user + partial streaming assistant reply
+    // Tick 1: the user's turn is complete, the assistant reply is still streaming -> held back
     const changed1 = await tailer.syncPanes([activeCand]);
     expect(changed1).toEqual(["athena"]);
     expect(tailer.getActivePaneIds()).toEqual(["w1A:p1"]);
     const items1 = tailer.getItemsForSpace("athena");
-    expect(items1).toHaveLength(2);
-    expect(items1[0]!.role).toBe("user");
-    expect(items1[1]!.role).toBe("assistant");
-    expect(items1[1]!.text).toBe("Checking the latest");
-    const firstAsstId = items1[1]!.id;
+    expect(items1.map((i) => i.role)).toEqual(["user"]);
 
-    // Tick 2: assistant reply streams longer in place -> MUST keep same ID (zero duplicate bubble)
+    // Tick 2: assistant reply streams longer in place, then stops changing -> ONE complete bubble
     nowMs += 1_000;
     screen = [
       "You: How is the Project Aurora investor dossier looking?",
@@ -218,11 +214,13 @@ describe("Track 1: Live Voice Pane-Tailer Sync", () => {
       "  ● Live 00:19 · listening · f6 mute · f7 hang up",
       "Gemini 4 Neon (XHigh) · ctx 18%",
     ].join("\n");
+    expect(await tailer.syncPanes([activeCand])).toEqual([]);
+    nowMs += 2_500;
     const changed2 = await tailer.syncPanes([activeCand]);
     expect(changed2).toEqual(["athena"]);
     const items2 = tailer.getItemsForSpace("athena");
     expect(items2).toHaveLength(2);
-    expect(items2[1]!.id).toBe(firstAsstId);
+    const firstAsstId = items2[1]!.id;
     expect(items2[1]!.text).toBe("Checking the latest Project Aurora investor dossier now, all three checks passed.");
 
     // Tick 3: screen scrolls so turn 1 scrolls off top and turn 3+4 appear
@@ -239,6 +237,8 @@ describe("Track 1: Live Voice Pane-Tailer Sync", () => {
     ].join("\n");
     const changed3 = await tailer.syncPanes([activeCand]);
     expect(changed3).toEqual(["athena"]);
+    nowMs += 2_500;
+    await tailer.syncPanes([activeCand]);
     const items3 = tailer.getItemsForSpace("athena");
     expect(items3).toHaveLength(4);
     expect(items3.map((i) => i.role)).toEqual(["user", "assistant", "user", "assistant"]);
@@ -313,7 +313,7 @@ describe("Track 1: Live Voice Pane-Tailer Sync", () => {
     await feedReader.syncFromPanes([paneRef]);
 
     // Live Voice call starts; screen shows pre-call turn PLUS two new spoken turns (not yet in transcript.jsonl!)
-    const nowMs = Date.parse("2026-12-08T10:05:00Z");
+    let nowMs = Date.parse("2026-12-08T10:05:00Z");
     const liveScreen = [
       "> Earlier text prompt before call",
       "",
@@ -338,8 +338,10 @@ describe("Track 1: Live Voice Pane-Tailer Sync", () => {
     cleanupTasks.push(() => tailer.stop());
 
     await tailer.syncPanes([makeCandidate({ sessionId: sid, isVoiceActive: true })]);
+    nowMs += 6_500;
+    await tailer.syncPanes([makeCandidate({ sessionId: sid, isVoiceActive: true })]);
 
-    // Mid-call feed: pre-call turns are NOT duplicated, and the 5 new live turns appear immediately!
+    // Mid-call feed: pre-call turns are NOT duplicated, and the 5 new live turns appear once settled!
     const midCallFeed = readSpaceFeed(v1Dir, stateDir, "athena", 150, tailer.getItemsForSpace("athena"));
     expect(midCallFeed.map((f) => `${f.role}:${f.text}`)).toEqual([
       "user:Earlier text prompt before call",
@@ -401,8 +403,9 @@ describe("Track 1: Live Voice Pane-Tailer Sync", () => {
       "Gemini 4 Neon (XHigh) · ctx 11%",
     ].join("\n");
 
+    let nowMs = Date.parse("2026-12-08T10:20:00Z");
     const tailer = createLiveVoicePaneTailer({
-      clock: () => Date.parse("2026-12-08T10:20:00Z"),
+      clock: () => nowMs,
       execFile: async (_file, args) => {
         readCalls.push(String(args[2] ?? ""));
         return { stdout: secretScreen, stderr: "" };
@@ -431,6 +434,8 @@ describe("Track 1: Live Voice Pane-Tailer Sync", () => {
     const changed = await tailer.syncPanes([makeCandidate({ paneId: "w1A:p1", isVoiceActive: true })]);
     expect(changed).toEqual(["athena"]);
     expect(readCalls).toEqual(["w1A:p1"]);
+    nowMs += 2_500;
+    await tailer.syncPanes([makeCandidate({ paneId: "w1A:p1", isVoiceActive: true })]);
     const items = tailer.getItemsForSpace("athena");
     expect(items).toHaveLength(2);
     expect(items[0]!.text).not.toContain("superSecretPass");
@@ -561,6 +566,7 @@ describe("Track 1: Live Voice Pane-Tailer Sync", () => {
 
     let localHandleRef: ReturnType<typeof createDeskServer> | null = null;
     const tailer = createLiveVoicePaneTailer({
+      settleMs: 0,
       execFile: async () => ({ stdout: screen, stderr: "" }),
       onFastFeedUpdate: (keys) => {
         localHandleRef?.refreshFeedForSpaces?.(keys);
@@ -650,6 +656,8 @@ describe("Track 1: Live Voice Pane-Tailer Sync", () => {
     // Initial full view: indented markdown blockquote `  > Quoted spec line` must stay part of assistant turn, NOT role=user
     const cand = makeCandidate({ sessionId: "sess:bad/chars!1234567890", isVoiceActive: true });
     await tailer.syncPanes([cand]);
+    nowMs += 2_500;
+    await tailer.syncPanes([cand]);
     const items1 = tailer.getItemsForSpace("athena");
     expect(items1).toHaveLength(2);
     expect(items1[0]!.role).toBe("user");
@@ -678,6 +686,8 @@ describe("Track 1: Live Voice Pane-Tailer Sync", () => {
       "Gemini 4 Neon (XHigh) · ctx 21%",
     ].join("\n");
     await tailer.syncPanes([cand]);
+    nowMs += 2_500;
+    await tailer.syncPanes([cand]);
     const items2 = tailer.getItemsForSpace("athena");
     expect(items2).toHaveLength(4);
     expect(items2.map((i) => i.role)).toEqual(["user", "assistant", "user", "assistant"]);
@@ -696,6 +706,8 @@ describe("Track 1: Live Voice Pane-Tailer Sync", () => {
       "  ● Live 01:18 · listening · f6 mute · f7 hang up",
       "Gemini 4 Neon (XHigh) · ctx 21%",
     ].join("\n");
+    await tailer.syncPanes([cand]);
+    nowMs += 2_500;
     await tailer.syncPanes([cand]);
     const items3 = tailer.getItemsForSpace("athena");
     expect(items3).toHaveLength(5);

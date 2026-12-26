@@ -1,89 +1,8 @@
 import type { FeedItem } from "@desk-v2/schema";
-import { stripAnsi, stripBidi } from "../privacy.js";
+import { parseAgyFeedId, type ParsedAgyFeedId } from "./agyFeedIds.js";
+import { dropSupersededLiveTurns, joinSplitTalkerReplies } from "./liveVoiceFeedMerge.js";
 
-const AGY_STEP_ID_RE = /^agy:(?:([A-Za-z0-9._-]+):)?(a|act|u)-(\d+)$/;
-const AGY_VOICE_ID_RE = /^agy:(?:([A-Za-z0-9._-]+):)?v-[A-Za-z0-9._-]+$/;
-const AGY_LIVE_VOICE_ID_RE = /^agy:(?:([A-Za-z0-9._-]+):)?lv-[A-Za-z0-9._-]+$/;
-const LIVE_VOICE_DEDUPE_WINDOW_MS = 30 * 60_000;
-
-export interface ParsedAgyFeedId {
-  readonly sessionKey: string;
-  readonly kind: "a" | "act" | "u" | "v" | "lv";
-  readonly stepIndex: number | null;
-}
-
-export function parseAgyFeedId(id: string): ParsedAgyFeedId | null {
-  const stepMatch = AGY_STEP_ID_RE.exec(id);
-  if (stepMatch) {
-    const step = Number(stepMatch[3]);
-    if (!Number.isSafeInteger(step)) return null;
-    return {
-      sessionKey: stepMatch[1] ?? "",
-      kind: stepMatch[2] as "a" | "act" | "u",
-      stepIndex: step,
-    };
-  }
-  const voiceMatch = AGY_VOICE_ID_RE.exec(id);
-  if (voiceMatch) {
-    return {
-      sessionKey: voiceMatch[1] ?? "",
-      kind: "v",
-      stepIndex: null,
-    };
-  }
-  const liveVoiceMatch = AGY_LIVE_VOICE_ID_RE.exec(id);
-  if (liveVoiceMatch) {
-    return {
-      sessionKey: liveVoiceMatch[1] ?? "",
-      kind: "lv",
-      stepIndex: null,
-    };
-  }
-  return null;
-}
-
-export function normalizeVoiceTurnText(text: string): string {
-  return stripBidi(stripAnsi(text))
-    .toLowerCase()
-    .replace(/[\u2018\u2019]/g, "'")
-    .replace(/[\u201c\u201d]/g, '"')
-    .replace(/[^\p{L}\p{N}$%#]+/gu, " ")
-    .trim();
-}
-
-// Rows read from disk keep their identity between feed rebuilds, which come every second or so
-// during a voice call. Weak keys, so a row's normalised text goes away with the row itself.
-const storedTurnTextCache = new WeakMap<FeedItem, string>();
-
-function normalizedStoredTurnText(item: FeedItem): string {
-  let norm = storedTurnTextCache.get(item);
-  if (norm === undefined) {
-    norm = normalizeVoiceTurnText(item.text);
-    storedTurnTextCache.set(item, norm);
-  }
-  return norm;
-}
-
-function liveVoiceTextMatches(lvNorm: string, authNorm: string): boolean {
-  if (!lvNorm || !authNorm) return false;
-  if (lvNorm === authNorm) return true;
-  const shorterLen = Math.min(lvNorm.length, authNorm.length);
-  if (shorterLen >= 12 && (authNorm.includes(lvNorm) || lvNorm.includes(authNorm))) {
-    return true;
-  }
-  return false;
-}
-
-function sameSessionOrPaneForDedupe(
-  lv: { readonly item: FeedItem; readonly meta: ParsedAgyFeedId | null },
-  auth: { readonly item: FeedItem; readonly meta: ParsedAgyFeedId | null }
-): boolean {
-  const lvSid = lv.meta?.sessionKey ?? "";
-  const authSid = auth.meta?.sessionKey ?? "";
-  if (lvSid && authSid && lvSid !== authSid) return false;
-  if (lv.item.paneId && auth.item.paneId && lv.item.paneId !== auth.item.paneId) return false;
-  return true;
-}
+export { normalizeVoiceTurnText, parseAgyFeedId, type ParsedAgyFeedId } from "./agyFeedIds.js";
 
 interface SortEntry {
   readonly item: FeedItem;
@@ -279,60 +198,8 @@ export function orderAndCoalesceFeed(
     effMs: ms,
   }));
 
-  // Suppress provisional pane-tailed live voice items (`lv-*`) once an authoritative
-  // transcript entry (`v-*`, `u-*`, `a-*`, etc.) with matching role & text is present.
-  const hasLiveVoiceItems = entries.some((e) => e.meta?.kind === "lv");
-  if (hasLiveVoiceItems) {
-    const authIndices: Array<{ readonly idx: number; readonly norm: string }> = [];
-    for (let i = 0; i < entries.length; i++) {
-      const e = entries[i]!;
-      if (e.meta?.kind === "lv") continue;
-      if (e.item.role !== "user" && e.item.role !== "assistant") continue;
-      const norm = normalizedStoredTurnText(e.item);
-      if (norm) authIndices.push({ idx: i, norm });
-    }
-    const consumedAuth = new Set<number>();
-    const droppedLv = new Set<number>();
-    for (let i = 0; i < entries.length; i++) {
-      const lv = entries[i]!;
-      if (lv.meta?.kind !== "lv") continue;
-      const lvNorm = normalizeVoiceTurnText(lv.item.text);
-      if (!lvNorm) {
-        droppedLv.add(i);
-        continue;
-      }
-      let bestMatchIdx = -1;
-      let bestDeltaMs = Infinity;
-      for (const cand of authIndices) {
-        if (consumedAuth.has(cand.idx)) continue;
-        const auth = entries[cand.idx]!;
-        if (auth.item.role !== lv.item.role) continue;
-        if (!sameSessionOrPaneForDedupe(lv, auth)) continue;
-        const deltaMs = lv.ms > 0 && auth.ms > 0 ? Math.abs(auth.ms - lv.ms) : 0;
-        if (deltaMs > LIVE_VOICE_DEDUPE_WINDOW_MS) continue;
-        if (!liveVoiceTextMatches(lvNorm, cand.norm)) continue;
-        if (deltaMs < bestDeltaMs) {
-          bestDeltaMs = deltaMs;
-          bestMatchIdx = cand.idx;
-        }
-      }
-      if (bestMatchIdx >= 0) {
-        consumedAuth.add(bestMatchIdx);
-        droppedLv.add(i);
-        // Preserve fail-closed local=true if the provisional item detected a secret or private scope
-        const matched = entries[bestMatchIdx]!;
-        if (lv.item.local && !matched.item.local) {
-          entries[bestMatchIdx] = {
-            ...matched,
-            item: { ...matched.item, local: true },
-          };
-        }
-      }
-    }
-    if (droppedLv.size > 0) {
-      entries = entries.filter((_, idx) => !droppedLv.has(idx));
-    }
-  }
+  // Join split replies first, so a live row is compared with the whole spoken line and not with half of it.
+  entries = dropSupersededLiveTurns(joinSplitTalkerReplies(entries));
 
   // Enforce per-session Antigravity step_index monotonicity so a-<idx> never sorts earlier
   // than intermediate tool activity act-<smallerIdx> when created_at holds turn start time.
