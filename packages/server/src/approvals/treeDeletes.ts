@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
-import { commandName, GLOB_RE, parseShell, resolveWord, splitArgs } from "./shellCommands.js";
+import { commandName, GLOB_RE, parseShell, resolveWord, splitArgs, withoutMessages } from "./shellCommands.js";
 
 /**
  * Finds commands that would delete a whole protected folder (the home folder, the vault, `/`, or any
@@ -14,14 +14,20 @@ const UNKNOWN_FOLDER = "It deletes files, but Desk cannot tell in which folder. 
 const UNKNOWN_TARGET = "It deletes files, but Desk cannot tell which ones. Name each path in full.";
 
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
-/** Commands that only start the command named in their arguments. */
-const WRAPPERS = new Set([
-  "sudo", "doas", "env", "command", "builtin", "exec", "nohup", "nice", "timeout", "gtimeout", "xargs",
-  "caffeinate", "stdbuf", "arch", "setsid", "-",
+const SCRIPT_RUNNERS = new Set([...SHELLS, "eval"]);
+/** Words that can stand before the command that matters. */
+const STARTERS = new Set([
+  "sudo", "doas", "env", "command", "builtin", "exec", "nohup", "nice", "time", "caffeinate", "setsid",
+  "do", "then", "else", "if", "elif", "while", "until", "!", "{", "-", "noglob",
 ]);
+const INPUT_READERS = new Set(["xargs", "parallel"]);
 const DELETERS = new Set(["rm", "find", "trash"]);
+const MENTIONS_DELETE_RE = /\b(?:rm|find|trash)\s/;
 const MAX_FOLDERS = 16;
 const MAX_NESTED = 4;
+/** More deletes than this in one command is nothing a person can review. */
+const MAX_DELETES = 32;
+const MAX_SCRIPTS = 8;
 
 export interface TreeDeleteContext {
   readonly home: string;
@@ -83,9 +89,12 @@ function hitFolder(word: string): string | null {
 }
 
 function targetReason(word: string, folders: Folders, ctx: TreeDeleteContext): string | null {
-  const bases = path.isAbsolute(word) ? ["/"] : folders;
+  // `{a,b}` stands for several paths, and a variable or a substitution for any.
+  if (/[${}`]/.test(word) || /^~[^/]/.test(word)) return UNKNOWN_TARGET;
+  const target = word.replace(/^~/, ctx.home);
+  const bases = path.isAbsolute(target) ? ["/"] : folders;
   if (!bases) return UNKNOWN_FOLDER;
-  const named = hitFolder(word);
+  const named = hitFolder(target);
   if (named === null) return UNKNOWN_TARGET;
   for (const base of bases) {
     const folder = resolveWord(named, base);
@@ -95,15 +104,15 @@ function targetReason(word: string, folders: Folders, ctx: TreeDeleteContext): s
   return null;
 }
 
+/** Whether these words, read as one command, delete folders with everything in them. */
 function deletesTrees(name: string, args: ReadonlyArray<string>): boolean {
   if (name === "rm") return args.some((a) => /^-[a-z]*r/i.test(a) || /^--r[a-z]*$/.test(a));
   if (name === "find") return args.some((a) => a === "-delete" || /(?:^|[\s/;|&])(?:rm|trash)(?:\s|$)/.test(a));
-  return name === "trash";
+  return name === "trash" && args.length > 0;
 }
 
-function deleteTargets(name: string, args: ReadonlyArray<string>): ReadonlyArray<string> {
-  if (name !== "find") return splitArgs(args).targets;
-  // The folders of `find` stand before its first test, after options such as `-L`.
+/** The folders of `find` stand before its first test, after options such as `-L`. */
+function findFolders(args: ReadonlyArray<string>): ReadonlyArray<string> {
   const folders: string[] = [];
   for (const arg of args) {
     if (/^-[HLPEXdfsx]+$/.test(arg) || arg === "--") continue;
@@ -111,28 +120,6 @@ function deleteTargets(name: string, args: ReadonlyArray<string>): ReadonlyArray
     folders.push(arg);
   }
   return folders.length > 0 ? folders : ["."];
-}
-
-/** Looks through `sudo`, `env` and similar for the command that matters here. */
-function unwrap(words: ReadonlyArray<string>): {
-  readonly name: string;
-  readonly args: ReadonlyArray<string>;
-  /** `xargs` adds targets that are not in the text. */
-  readonly fromInput: boolean;
-} {
-  let start = 0;
-  if (WRAPPERS.has(nameOf(words[0]!))) {
-    const matters = (word: string) => {
-      const name = nameOf(word);
-      return DELETERS.has(name) || SHELLS.has(name) || FOLDER_CHANGES.has(name) || name === "eval";
-    };
-    start = Math.max(0, words.findIndex((word, i) => i > 0 && matters(word)));
-  }
-  return {
-    name: nameOf(words[start]!),
-    args: words.slice(start + 1),
-    fromInput: words.slice(0, start).some((word) => nameOf(word) === "xargs"),
-  };
 }
 
 /** The text that `bash -c '...'` or `eval ...` runs. */
@@ -143,6 +130,67 @@ function nestedScript(name: string, args: ReadonlyArray<string>): string | null 
   return at < 0 ? null : args.slice(at + 1).find((a) => !a.startsWith("-")) ?? null;
 }
 
+interface Reading {
+  readonly folders: Folders;
+  /** The words come from a pipe as well, so not all targets are in the text. */
+  readonly fromInput: boolean;
+  readonly nested: number;
+}
+
+/**
+ * Checks one command. A delete counts wherever it stands in the words: after `sudo`, `xargs` or
+ * `find -exec`, behind `ssh host`, or inside a quoted script. So no list of such starters has to be complete.
+ */
+function commandReason(words: ReadonlyArray<string>, how: Reading, ctx: TreeDeleteContext): string | null {
+  const names = words.map(nameOf);
+  const count = (set: ReadonlySet<string>) => names.filter((name) => set.has(name)).length;
+  if (count(DELETERS) > MAX_DELETES || count(SCRIPT_RUNNERS) > MAX_SCRIPTS) return UNKNOWN_TARGET;
+  for (let i = 0; i < words.length; i++) {
+    const args = words.slice(i + 1);
+    const fromInput = how.fromInput || names.slice(0, i).some((name) => INPUT_READERS.has(name));
+    const script = nestedScript(names[i]!, args) ?? (/\s/.test(words[i]!) && MENTIONS_DELETE_RE.test(words[i]!) ? words[i]! : null);
+    if (script !== null) {
+      const reason = how.nested >= MAX_NESTED ? UNKNOWN_TARGET : scriptReason(script, { ...how, fromInput, nested: how.nested + 1 }, ctx);
+      if (reason) return reason;
+      continue;
+    }
+    // `$X -rf ...` may be `rm`.
+    if (words[i]!.startsWith("$") && names.slice(0, i).every((name) => STARTERS.has(name) || name.startsWith("-"))) {
+      if (deletesTrees("rm", args)) return UNKNOWN_TARGET;
+    }
+    const deletes = deletesTrees(names[i]!, args) || (fromInput && names[i] === "trash");
+    if (!deletes) continue;
+    if (fromInput) return UNKNOWN_TARGET;
+    const reason = names[i] === "find" ? targetsReason(findFolders(args), how.folders, ctx) : deleteReason(words, i, how, ctx);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+function targetsReason(targets: ReadonlyArray<string>, folders: Folders, ctx: TreeDeleteContext): string | null {
+  for (const target of targets) {
+    const reason = targetReason(target, folders, ctx);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+/** `rm` or `trash` at `words[at]`, on its own or as what `find -exec` runs. */
+function deleteReason(words: ReadonlyArray<string>, at: number, how: Reading, ctx: TreeDeleteContext): string | null {
+  const args = words.slice(at + 1);
+  const exec = words.slice(0, at).findLast((w) => /^-(?:exec|ok)(?:dir)?$/.test(w));
+  if (!exec) {
+    const { targets } = splitArgs(args);
+    return targets.length === 0 ? UNKNOWN_TARGET : targetsReason(targets, how.folders, ctx);
+  }
+  const end = args.findIndex((a) => a === ";" || a === "+");
+  // `{}` alone is something below the folders of `find`, and those are checked on their own.
+  const targets = splitArgs(end < 0 ? args : args.slice(0, end)).targets.filter((t) => t !== "{}");
+  // With `-execdir` the command starts in the folder of each file.
+  return targetsReason(targets, exec.endsWith("dir") ? null : how.folders, ctx);
+}
+
+/** The folders a `cd` can lead to. Null when it is no plain `cd`. */
 function afterMove(name: string, args: ReadonlyArray<string>, folders: Folders, home: string): Folders {
   if (name !== "cd" && name !== "chdir") return null;
   if (args.length === 0) return [home];
@@ -153,77 +201,48 @@ function afterMove(name: string, args: ReadonlyArray<string>, folders: Folders, 
 }
 
 /** For commands with variables, loops and the like: every delete in the text must have plain targets. */
-function unreadableReason(command: string, folders: Folders, ctx: TreeDeleteContext, nested: number): string | null {
-  // As the shell reads it, and once more without any quotes, so a command inside a quoted text is seen too.
-  const strict = [true, false].flatMap((bracesGroup) => looseCommands(command, { bracesGroup, comments: true }));
+function unreadableReason(command: string, how: Reading, ctx: TreeDeleteContext): string | null {
+  // As the shell reads it, and once more without any quotes, in case Desk misjudged where one ends.
   const bare = command.replace(/["'\\]/g, "");
-  const all = [...strict, ...[true, false].flatMap((bracesGroup) => looseCommands(bare, { bracesGroup, comments: false }))];
-  const here = all.some((words) => words.some((word) => FOLDER_CHANGES.has(word))) ? null : folders;
-  for (const words of all) {
-    const reason = looseReason(words, here, ctx);
-    if (reason) return reason;
-  }
-  for (const word of new Set(strict.flat())) {
-    if (!/\s/.test(word) || !/(?:rm|find|trash)\s/.test(word)) continue;
-    const reason = nested >= MAX_NESTED ? UNKNOWN_TARGET : treeDeleteReason(word, here, ctx, nested + 1);
+  const commands = [true, false].flatMap((bracesGroup) => [
+    ...looseCommands(command, { bracesGroup, comments: true }),
+    ...looseCommands(bare, { bracesGroup, comments: false }),
+  ]);
+  const moves = commands.some((words) => words.some((word) => FOLDER_CHANGES.has(word)));
+  for (const words of commands) {
+    const reason = commandReason(words, moves ? { ...how, folders: null } : how, ctx);
     if (reason) return reason;
   }
   return null;
 }
 
-function looseReason(words: ReadonlyArray<string>, folders: Folders, ctx: TreeDeleteContext): string | null {
-  const at = words.findIndex((word, i) => {
-    const name = nameOf(word);
-    return name === "rm" || name === "find" || (name === "trash" && i === 0);
-  });
-  if (at < 0) {
-    // `$X -rf ...` may be `rm`.
-    return words[0]?.startsWith("$") && deletesTrees("rm", words.slice(1)) ? UNKNOWN_TARGET : null;
-  }
-  const name = nameOf(words[at]!);
-  const args = words.slice(at + 1);
-  if (!deletesTrees(name, args)) return null;
-  const targets = deleteTargets(name, args);
-  if (targets.length === 0 || words.slice(0, at).includes("xargs")) return UNKNOWN_TARGET;
-  for (const target of targets) {
-    // `{a,b}` stands for several paths, and a variable or a substitution for any.
-    if (/[${}`]/.test(target) || /^~[^/]/.test(target)) return UNKNOWN_TARGET;
-    const reason = targetReason(target.replace(/^~/, ctx.home), folders, ctx);
+function scriptReason(command: string, how: Reading, ctx: TreeDeleteContext): string | null {
+  const parsed = parseShell(command, ctx.home);
+  if (!parsed.ok) return unreadableReason(command, how, ctx);
+  // `echo '...' | sh` runs text that another command writes.
+  const readsScript = parsed.commands.some(({ words }) => SHELLS.has(nameOf(words[0]!)) && words.slice(1).every((w) => w.startsWith("-")));
+  if (readsScript && MENTIONS_DELETE_RE.test(command)) return UNKNOWN_TARGET;
+  // After `cd x && ...` the shell is in `x`. With any other join the `cd` may have failed or been skipped.
+  const certain = parsed.joins.every((join) => join === "&&");
+  let here = how.folders;
+  for (const { words } of parsed.commands) {
+    const reason = commandReason(withoutMessages(words), { ...how, folders: here }, ctx);
     if (reason) return reason;
+    const move = words.findIndex((word) => !STARTERS.has(nameOf(word)));
+    const name = move < 0 ? "" : words[move]!;
+    if (FOLDER_CHANGES.has(name)) {
+      const next = afterMove(name, words.slice(move + 1), here, ctx.home);
+      if (certain) here = next;
+      else here = next && here ? [...new Set([...here, ...next])] : null;
+      if (here && here.length > MAX_FOLDERS) here = null;
+    } else if (name === "eval" && words.some((word) => /\b(?:cd|chdir|pushd|popd)\b/.test(word))) {
+      here = null;
+    }
   }
   return null;
 }
 
 /** Returns why a command that deletes whole folders is refused, or null. */
-export function treeDeleteReason(command: string, folders: Folders, ctx: TreeDeleteContext, nested = 0): string | null {
-  const parsed = parseShell(command, ctx.home);
-  if (!parsed.ok) return unreadableReason(command, folders, ctx, nested);
-  // After `cd x && ...` the shell is in `x`. With any other join the `cd` may have failed or been skipped.
-  const certain = parsed.joins.every((join) => join === "&&");
-  let here = folders;
-  for (const { words } of parsed.commands) {
-    const { name, args, fromInput } = unwrap(words);
-    if (FOLDER_CHANGES.has(name)) {
-      const next = afterMove(name, args, here, ctx.home);
-      if (certain) here = next;
-      else here = next && here ? [...new Set([...here, ...next])] : null;
-      if (here && here.length > MAX_FOLDERS) here = null;
-      continue;
-    }
-    const script = nestedScript(name, args);
-    if (script !== null) {
-      const reason = nested >= MAX_NESTED ? UNKNOWN_TARGET : treeDeleteReason(script, here, ctx, nested + 1);
-      if (reason) return reason;
-      if (name === "eval" && /\b(?:cd|chdir|pushd|popd)\b/.test(script)) here = null;
-      continue;
-    }
-    if (!deletesTrees(name, args)) continue;
-    const targets = deleteTargets(name, args);
-    if (fromInput || targets.length === 0) return UNKNOWN_TARGET;
-    for (const target of targets) {
-      const reason = targetReason(target, here, ctx);
-      if (reason) return reason;
-    }
-  }
-  return null;
+export function treeDeleteReason(command: string, folders: Folders, ctx: TreeDeleteContext): string | null {
+  return scriptReason(command, { folders, fromInput: false, nested: 0 }, ctx);
 }

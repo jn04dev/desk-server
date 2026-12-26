@@ -14,7 +14,7 @@ A Space that asks for permission used to stop until somebody answered. Now Desk 
 
 A hard-denied command is cancelled too, but never queued. When the guard does not answer, or the queue cannot be saved, the prompt stays as it is.
 
-Hard-denied are: force pushes, `supabase db push`, resets of the linked database, calls to `api.supabase.com`, reads of sign-in tokens and keys, calls to Desk's own approval routes, and deletes of a whole protected folder (home, vault, `/`). A recursive delete is also refused when Desk cannot tell what it would hit, for example `rm -rf "$DIR"`, `rm -rf {a,b}` or `cd x; rm -rf *`. The Space is told to name each path in full.
+Hard-denied are: force pushes, `supabase db push`, resets of the linked database, calls to `api.supabase.com`, reads of sign-in tokens and keys, calls to Desk's own approval routes, and deletes of a whole protected folder (home, vault, `/`). A recursive delete is also refused when Desk cannot tell what it would hit, for example `rm -rf "$DIR"`, `rm -rf {a,b}` or `cd "$DIR" && rm -rf *`. The Space is told to name each path in full.
 
 Only prompts with a confirm tag are deferred, so prompts of agy and prompts that did not come from the guard still wait for an answer.
 

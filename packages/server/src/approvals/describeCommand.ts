@@ -10,6 +10,9 @@ import { commandName, parseShell, splitArgs } from "./shellCommands.js";
 const MAX_TITLE_CHARS = 72;
 const QUIET = new Set(["cd", "ls", "pwd", "echo", "true", "cat", "head", "tail", "wc", "grep", "test", "which", "stat", "du"]);
 
+const DELETES = new Set(["rm", "rmdir", "unlink", "trash"]);
+const FILE_COMMANDS = new Set([...DELETES, "mv", "cp"]);
+
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 const cut = (text: string, max: number): string => (text.length <= max ? text : `${text.slice(0, max - 3).trimEnd()}...`);
 
@@ -21,9 +24,9 @@ function listOf(items: ReadonlyArray<string>): string {
 function describeOne(words: ReadonlyArray<string>): { readonly title: string; readonly action: string } {
   const name = commandName(words[0]!) ?? path.basename(words[0]!);
   const args = words.slice(1);
-  const plain = splitArgs(args).targets;
+  const plain = FILE_COMMANDS.has(name) ? splitArgs(args).targets : args.filter((a) => !a.startsWith("-"));
   const whole = { title: oneLine([name, ...args].join(" ")), action: `Runs ${name}` };
-  if (["rm", "rmdir", "unlink", "trash"].includes(name) && plain.length > 0) {
+  if (DELETES.has(name) && plain.length > 0) {
     return { title: `${name} ${plain.join(" ")}`, action: `Deletes ${listOf(plain)}` };
   }
   if (name === "mv" && plain.length > 1) return { ...whole, action: `Moves ${listOf(plain.slice(0, -1))} to ${plain[plain.length - 1]}` };

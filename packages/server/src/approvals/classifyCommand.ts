@@ -116,20 +116,20 @@ function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: Classif
   if (!name) return OTHER;
   if (READ_ONLY.has(name)) return "neutral";
 
-  const { options, targets } = splitArgs(args);
+  const { options, targets, unclear } = splitArgs(args);
   if (READS_FILES.has(name)) {
-    const plain = options.every((o) => READ_OPTION_RE.test(o));
+    const plain = !unclear && options.every((o) => READ_OPTION_RE.test(o));
     return plain && targets.every((t) => !isPrivateFile(t, place) && isSafeTarget(t, place)) ? "neutral" : OTHER;
   }
   if (DELETES.has(name)) {
-    const known = targets.length > 0 && options.every((o) => DELETE_OPTION_RE.test(o));
+    const known = !unclear && targets.length > 0 && options.every((o) => DELETE_OPTION_RE.test(o));
     return known && targets.every((t) => isSafeTarget(t, place, true)) ? safe("cleanup") : alone("cleanup");
   }
   if (FILE_ACTIONS.has(name)) {
     const last = targets[targets.length - 1] ?? "";
     // `cp x folder` writes to `folder/x`, and that may be a link.
     const written = name === "cp" ? targets.slice(0, -1).map((t) => path.join(last, path.basename(t))) : [];
-    const known = targets.length > 0 && options.every((o) => FILE_ACTION_OPTIONS.has(o));
+    const known = !unclear && targets.length > 0 && options.every((o) => FILE_ACTION_OPTIONS.has(o));
     // A copy under another name would hide what is in it.
     if ((name === "cp" || name === "mv") && targets.some((t) => isPrivateFile(t, place))) return alone("local");
     return known && [...targets, ...written].every((t) => isSafeTarget(t, place)) ? safe("local") : alone("local");

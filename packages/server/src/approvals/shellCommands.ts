@@ -175,17 +175,34 @@ export function resolveWord(word: string, cwd: string): string {
   return path.resolve(cwd, word);
 }
 
-/** Splits the arguments of a file command. After `--` every word is a target, also one that begins with `-`. */
+/**
+ * Splits the arguments of a file command. After `--`, or on macOS after the first target, a word that
+ * begins with `-` is a target too. Where GNU and macOS tools would disagree, it is `unclear`.
+ */
 export function splitArgs(args: ReadonlyArray<string>): {
   readonly options: ReadonlyArray<string>;
   readonly targets: ReadonlyArray<string>;
+  readonly unclear: boolean;
 } {
-  const end = args.indexOf("--");
-  const before = end < 0 ? args : args.slice(0, end);
-  return {
-    options: before.filter((a) => a.startsWith("-")),
-    targets: [...before.filter((a) => !a.startsWith("-")), ...(end < 0 ? [] : args.slice(end + 1))],
-  };
+  const first = args.findIndex((a) => a === "--" || !a.startsWith("-"));
+  if (first < 0) return { options: args, targets: [], unclear: false };
+  const rest = args.slice(args[first] === "--" ? first + 1 : first);
+  const late = args[first] === "--" ? [] : rest.filter((a) => a.startsWith("-"));
+  return { options: [...args.slice(0, first), ...late], targets: rest, unclear: late.length > 0 };
+}
+
+const MESSAGE_OPTIONS: Readonly<Record<string, RegExp>> = {
+  git: /^(?:-a?m|--message)$/,
+  gh: /^(?:-b|--body|-t|--title)$/,
+};
+const GIT_WITH_MESSAGE = new Set(["commit", "merge", "tag", "notes", "stash"]);
+
+/** The words without commit messages and pull request texts. Those are never run, whatever they talk about. */
+export function withoutMessages(words: ReadonlyArray<string>): ReadonlyArray<string> {
+  const name = commandName(words[0] ?? "");
+  const option = name && Object.hasOwn(MESSAGE_OPTIONS, name) ? MESSAGE_OPTIONS[name]! : null;
+  if (!option || (name === "git" && !GIT_WITH_MESSAGE.has(words[1] ?? ""))) return words;
+  return words.filter((word, i) => i < 2 || word.startsWith("-") || !option.test(words[i - 1]!));
 }
 
 /** After a link or a glob, `..` leads somewhere else than the text says. */

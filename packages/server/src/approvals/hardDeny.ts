@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
-import { commandName, joinLines, parseShell } from "./shellCommands.js";
+import { commandName, joinLines, parseShell, withoutMessages } from "./shellCommands.js";
 import { treeDeleteReason } from "./treeDeletes.js";
 
 /**
@@ -54,7 +54,7 @@ const SEALED_PATHS: ReadonlyArray<RegExp> = [
   /\.(?:cargo|gem|terraform\.d)\/credentials/i,
   /\w\.(?:pem|p12|pfx|p8|jks|keystore)\b/i,
   // `server.key`, but not `.data.key` in a `jq` filter.
-  /(?<![\w.-])[\w-]+\.key(?![\w.-])/i,
+  /(?<![\w.*?\]-])[\w*?[\]-][\w.*?[\]-]*\.key(?![\w.-])/i,
   /\bid_(?:rsa|ed25519|ecdsa)\b(?!\.pub)/i,
   /\.desk\/web\/key\b/i,
 ];
@@ -123,13 +123,18 @@ function forcePushText(text: string): boolean {
   });
 }
 
-/** Reads the words themselves, so a quoted `;` between `push` and `--force` hides nothing. */
+/** Reads the words themselves where it can, so a quoted `;` hides nothing and a commit message is no push. */
 function forcePushes(command: string, home: string): boolean {
   const parsed = parseShell(command, home);
-  if (!parsed.ok) return /\bpush\b/i.test(command) && /(?:^|[\s"'])--(?:forc?e?\b|mi[a-z]*)/i.test(command);
-  return parsed.commands.some(({ words }) => {
+  if (!parsed.ok) {
+    const long = /\bpush\b/i.test(command) && /(?:^|[\s"'])--(?:forc?e?\b|mi[a-z]*)/i.test(command);
+    return long || forcePushText(command) || forcePushText(command.replace(/["'\\]/g, ""));
+  }
+  return parsed.commands.some((c) => {
+    const words = withoutMessages(c.words);
     const push = words.indexOf("push", words.findIndex((w) => commandName(w) === "git"));
-    return words.some((w) => commandName(w) === "git") && push > 0 && words.slice(push + 1).some((w) => FORCE_WORD_RE.test(w));
+    const direct = words.some((w) => commandName(w) === "git") && push > 0;
+    return (direct && words.slice(push + 1).some((w) => FORCE_WORD_RE.test(w))) || forcePushText(words.join(" "));
   });
 }
 
@@ -156,7 +161,6 @@ function reasonFor(command: string, ctx: HardDenyContext): string | null {
 
   // Quotes and backslashes are dropped too, so `r"m" -rf ~` reads the same as `rm -rf ~`.
   for (const text of [command, command.replace(/["'\\]/g, "")]) {
-    if (forcePushText(text)) return FORCE_PUSH;
     for (const [rule, reason] of RULES) {
       if (rule.test(text)) return reason;
     }

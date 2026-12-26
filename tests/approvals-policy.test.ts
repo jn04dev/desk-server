@@ -127,6 +127,9 @@ describe("hard-deny rules of the approvals queue", () => {
     "cat ~/.cargo/credentials.toml",
     "cat certs/server.pem",
     "cat /tmp/private.key",
+    "cat certs/example.com.key",
+    "cat certs/*.key",
+    "rm -rf dist -x/../../..",
     // The shell joins lines only at a backslash that is not escaped, quoted or in a comment.
     "echo a\\\\\nrm -rf ~",
     "echo 'a\\\n'; cd ~ && rm -rf *",
@@ -171,6 +174,27 @@ describe("hard-deny rules of the approvals queue", () => {
     "cd ~/.config && cat gh/hosts.yml # look",
     'cd "$HOME/.config" && cat gh/hosts.yml > out.txt',
     "bash -c 'cd ~/.config && cat gh/hosts.yml'",
+    // A delete counts wherever it stands, and input from a pipe is not in the text.
+    "echo ~ | xargs -I{} sh -c 'rm -rf {}'",
+    "echo ~ | xargs -I x sh -c 'rm -rf x'",
+    "echo ~ | parallel rm -rf",
+    "echo ~ | xargs trash",
+    "echo $HOME | /usr/bin/xargs rm -rf /tmp/x",
+    "find /tmp -maxdepth 0 -exec trash /Users/alice \\;",
+    "cd /Users && find /tmp -maxdepth 0 -exec rm -rf alice \\;",
+    "cd /tmp && find . -maxdepth 0 -exec rm -rf ../Users/alice \\;",
+    "find /tmp -execdir rm -rf ../Users \\;",
+    "find dist -exec sh -c 'rm -rf \"$1\"/..' _ {} \\;",
+    "sudo trash $HOME",
+    "sudo trash ~ # cleanup",
+    "for d in a; do trash ~; done",
+    "ssh host rm -rf ../..",
+    "osascript -e 'do shell script \"rm -rf ../..\"'",
+    "echo 'rm -rf \"$HOME\"/x' | sh",
+    "eval eval eval eval eval eval rm -rf ../..",
+    "git rebase --exec 'rm -rf ../..' main",
+    "bash -c 'git push --force'",
+    "git -c alias.x='push --force' x",
     // After a bracket a new command can begin.
     "case a in a) trash ~;; esac",
     "case a in a)find ~ -delete;; esac",
@@ -212,6 +236,14 @@ describe("hard-deny rules of the approvals queue", () => {
     "echo $USER # don't worry",
     "cat src/auth.ts",
     "jq .data.key package.json",
+    "find dist -name '*.o' -exec rm -rf {} +",
+    "find dist -type d -exec trash {} \\;",
+    "ls | xargs rm -f",
+    "git rm -r docs",
+    "ls trash",
+    "git commit -m 'fix push -f handling'",
+    "git commit -am 'drop the rm -rf $TMP step'",
+    "gh pr create --title x --body 'no more git push --force'",
   ])("lets %s through to a person", (command) => {
     expect(deny(command)).toBeNull();
   });
@@ -244,7 +276,7 @@ describe("hard-deny rules of the approvals queue", () => {
 
   it("answers quickly on hostile input", () => {
     const started = Date.now();
-    for (const piece of ["git push ", "rm -r ", "m365", "supabase ", "security -a ", "$HOME ", "\"'\\", "cd a;rm -r b;", "bash -c "]) {
+    for (const piece of ["git push ", "rm -r ", "m365", "supabase ", "security -a ", "$HOME ", "\"'\\", "cd a;rm -r b;", "bash -c ", "eval ", "xargs rm -r ", "find a -exec ", "(rm -r a", "'rm a' "]) {
       deny(piece.repeat(Math.floor(4096 / piece.length)));
     }
     expect(Date.now() - started).toBeLessThan(1000);
@@ -397,6 +429,10 @@ describe("bulk eligibility", () => {
     "rm -rf dist -- -x/../../outside",
     "rm --one-file-system -r dist",
     "npm test -- --outputFile=/opt/x",
+    "rm dist -rf",
+    "cp prototype/a prototype/b --",
+    "mv prototype/a --",
+    "cat src/index.ts --",
   ])("%s needs its own approval", (command) => {
     expect(classify(command).bulkEligible).toBe(false);
   });
@@ -438,7 +474,8 @@ describe("what a person reads", () => {
         "Installs the project's packages with pnpm, then pushes main to origin. It starts in ~/Code/garage and moves to app. This can change something live, so approve it on its own.",
     });
     expect(say("for x in a; do rm $x; done", "other").plainSummary).toMatch(/Desk cannot tell in full what it does/);
-    expect(say("rm -rf dist -- -old")).toMatchObject({ title: "rm dist -old", plainSummary: expect.stringMatching(/^Deletes dist, -old\./) });
+    expect(say("git push -u origin feature").plainSummary).toMatch(/^Pushes feature to origin\./);
+    expect(say("rm -rf -- dist -old")).toMatchObject({ title: "rm dist -old", plainSummary: expect.stringMatching(/^Deletes dist, -old\./) });
     expect(say(`rm ${"x".repeat(300)}`).title.length).toBeLessThanOrEqual(72);
   });
 });
