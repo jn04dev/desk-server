@@ -45,10 +45,12 @@ export interface ApprovalStore {
 /** Last safety net before anything reaches the disk or a screen. */
 function withoutSecrets<T extends Omit<StoredApproval, "id">>(item: T): T {
   const command = redactShellCommandSecrets(item.command).slice(0, APPROVALS_MAX_COMMAND_CHARS);
+  const whole = command === item.command;
   return {
     ...item,
     command,
-    replayable: item.replayable && command === item.command,
+    replayable: item.replayable && whole,
+    bulkEligible: item.bulkEligible && whole,
     title: redactShellCommandSecrets(item.title),
     plainSummary: redactShellCommandSecrets(item.plainSummary),
     reason: redactShellCommandSecrets(item.reason),

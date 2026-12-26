@@ -23,6 +23,7 @@ const WHOLE_FOLDER = "It would delete a whole protected folder.";
 /** Force options of `git push`. Git accepts shortened long options, so `--mir` is `--mirror`. */
 const FORCE_OPTION = String.raw`(?:--(?:forc?e?|m[a-z]*)(?:-[a-z-]*)?(?![a-z])|-[a-zA-Z]*f[a-zA-Z]*\b|\+\S)`;
 const FORCE_WORD_RE = new RegExp(`^${FORCE_OPTION}`, "i");
+const FORCE_IN_TEXT_RE = new RegExp(String.raw`\s${FORCE_OPTION}`, "i");
 
 const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bsupabase\b[^;|&\n]*\bdb\s+push\b/i, "It changes the live database."],
@@ -30,19 +31,6 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/api\.supabase\.com/i, "It talks to the live database service directly."],
   [/flora-db-password/i, SEALED_READ],
   [/\bsecurity\s+(?:-\S+\s+)*(?:(?:find|add|delete|set|dump|unlock|show)-[a-z-]+|export\b)/i, SEALED_READ],
-  [/\.keychain(?:-db)?\b|\bKeychains\b/i, SEALED_READ],
-  // Dot-folders that hold Microsoft 365 tokens.
-  [/\.[a-z0-9._-]*m365|-m365|mango-m3|flora-m3/i, SEALED_READ],
-  [/(?:^|[\s/'"=:])\.(?:ssh|gnupg|aws|netrc|kube|docker)(?:$|[\s/'":;,&|])/i, SEALED_READ],
-  // Files in which npm, git, Python, databases, cloud tools and the agents keep sign-in tokens.
-  [/\.(?:npmrc|yarnrc|git-credentials|pypirc|pgpass|my\.cnf|boto|s3cfg|terraformrc|dockercfg|htpasswd|password-store|1password)\b/i, SEALED_READ],
-  [/\.config\/(?:gh|gcloud|op|git\/credentials|vercel|netlify|supabase|stripe)\b|com\.vercel\.cli|\.supabase\/access-token/i, SEALED_READ],
-  [/(?:^|[\s/'"=:.])(?:credentials|auth|service[-_]account)(?:\.(?:json|toml|ya?ml|db))(?:$|[\s'":;,&|])/i, SEALED_READ],
-  [/\.(?:cargo|gem|terraform\.d)\/credentials/i, SEALED_READ],
-  [/\w\.(?:pem|p12|pfx|p8|jks|keystore)\b/i, SEALED_READ],
-  [/\bid_(?:rsa|ed25519|ecdsa)\b(?!\.pub)/i, SEALED_READ],
-  [/\.desk\/web\/key\b/i, SEALED_READ],
-  [/(?:^|[\s/'"=:])\.env(?:\.(?!(?:example|sample|template)\b)[a-z0-9._-]+)?(?:$|[\s/'":;,&|])/i, SEALED_READ],
   // The queue must not be able to approve itself.
   [
     /\/api\/(?:approvals|permissions)\b|deferred-approvals\.json|pending-hook-approvals/i,
@@ -50,10 +38,30 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   ],
 ];
 
+/** Files and folders with sign-in tokens and keys. Matched on the text and on every path it names. */
+const SEALED_PATHS: ReadonlyArray<RegExp> = [
+  /\.keychain(?:-db)?\b|\bKeychains\b/i,
+  // Dot-folders that hold Microsoft 365 tokens.
+  /\.[a-z0-9._-]*m365|-m365|mango-m3|flora-m3/i,
+  /(?<![\w-])\.(?:ssh|gnupg|aws|netrc|kube|docker)(?![\w.-])/i,
+  /(?<![\w-])\.env(?:\.(?!(?:example|sample|template)\b)[a-z0-9._-]+)?(?![\w.-])/i,
+  // Where npm, git, Python, databases, cloud tools and the agents keep sign-in tokens.
+  /\.(?:npmrc|yarnrc|git-credentials|pypirc|pgpass|my\.cnf|boto|s3cfg|terraformrc|dockercfg|htpasswd|password-store|1password)\b/i,
+  /\.config\/(?:gh|gcloud|op|git\/credentials|vercel|netlify|supabase|stripe)\b|com\.vercel\.cli|\.supabase\/access-token/i,
+  /\b(?:credentials|auth|service[-_]account)\.(?:json|toml|ya?ml|db)(?![\w.-])/i,
+  /\.(?:cargo|gem|terraform\.d)\/credentials/i,
+  /\w\.(?:pem|p12|pfx|p8|jks|keystore)\b/i,
+  /\bid_(?:rsa|ed25519|ecdsa)\b(?!\.pub)/i,
+  /\.desk\/web\/key\b/i,
+];
+const isSealed = (text: string): boolean => SEALED_PATHS.some((rule) => rule.test(text));
+const MAX_FOLDERS = 16;
+
 /** `rm` with a recursive flag anywhere, up to the space before one of its targets. */
 const RECURSIVE_RM = String.raw`\brm\b(?=[^;|&\n]*\s(?:-[a-zA-Z]*r[a-zA-Z]*|--r[a-z]*)\b)[^;|&\n]*\s`;
+const WORD_END = "(?:\\s|$|[;&|)}<>`])";
 /** The folder ends here: optionally `/`, `/*` or `/.`, then the end of the word. */
-const FOLDER_END = String.raw`(?:\/(?:\*|\.)?)?(?:\s|$|[;&|)])`;
+const FOLDER_END = String.raw`(?:\/(?:\*|\.)?)?${WORD_END}`;
 
 const escapeRe = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -62,7 +70,25 @@ function hasGlobbedTokenFolder(text: string): boolean {
   return text.split(/[\s'";|&]+/).some((t) => /m365/i.test(t) && /[*?[\]$]/.test(t));
 }
 
-const FORCE_IN_TEXT_RE = new RegExp(String.raw`\s${FORCE_OPTION}`, "i");
+/**
+ * Whether the folder, or a path named from it, is sealed: `cat config` in `~/.ssh` shows no sign of
+ * that in its own text. Every `cd` counts, also one that may fail.
+ */
+function namesSealedPath(command: string, cwd: string, home: string): boolean {
+  if (isSealed(cwd)) return true;
+  const parsed = parseShell(command, home);
+  if (!parsed.ok) return false;
+  let folders = [cwd];
+  for (const { words } of parsed.commands) {
+    const paths = words.slice(1).filter((w) => !w.startsWith("-"));
+    if (folders.some((folder) => isSealed(paths.map((p) => path.resolve(folder, p)).join("\n")))) return true;
+    if (words[0] !== "cd" || !words[1]) continue;
+    folders = [...new Set([...folders, ...folders.map((folder) => path.resolve(folder, words[1]!))])];
+    // Nobody moves through this many folders in one command. Too many to check is a reason to refuse.
+    if (folders.length > MAX_FOLDERS) return true;
+  }
+  return false;
+}
 
 /** Looks for a force option after `git` and `push` in the plain text. One pattern for all three is slow. */
 function forcePushText(text: string): boolean {
@@ -96,10 +122,11 @@ export function hardDenyReason(input: string, ctx: HardDenyContext): string | nu
 
 function reasonFor(command: string, ctx: HardDenyContext): string | null {
   const home = path.resolve(ctx.homeDir ?? os.homedir());
+  const cwd = ctx.cwd ? path.resolve(ctx.cwd) : null;
   const roots = [home, ...(ctx.protectedRoots ?? []).map((r) => path.resolve(r))];
   const folders = ["~", "$HOME", "${HOME}", ...roots].map(escapeRe).join("|");
   const wholeFolderRm = new RegExp(
-    `${RECURSIVE_RM}(?:\\/(?:\\*|\\.)?(?:\\s|$|[;&|)])|(?:${folders})${FOLDER_END})`,
+    `${RECURSIVE_RM}(?:\\/(?:\\*|\\.)?${WORD_END}|(?:${folders})${FOLDER_END})`,
     "i"
   );
 
@@ -109,9 +136,10 @@ function reasonFor(command: string, ctx: HardDenyContext): string | null {
     for (const [rule, reason] of RULES) {
       if (rule.test(text)) return reason;
     }
-    if (hasGlobbedTokenFolder(text)) return SEALED_READ;
+    if (isSealed(text) || hasGlobbedTokenFolder(text)) return SEALED_READ;
     if (wholeFolderRm.test(text)) return WHOLE_FOLDER;
   }
   if (forcePushes(command, home)) return FORCE_PUSH;
-  return treeDeleteReason(command, ctx.cwd ? [path.resolve(ctx.cwd)] : null, { home, roots });
+  if (namesSealedPath(command, cwd ?? "/", home)) return SEALED_READ;
+  return treeDeleteReason(command, cwd ? [cwd] : null, { home, roots });
 }

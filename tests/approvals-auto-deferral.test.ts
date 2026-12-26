@@ -227,6 +227,14 @@ describe("deferring a prompt nobody answers", () => {
     expect(await s.service.approve(item!.id, true, { mayAct: () => true })).toMatchObject({ ok: false, reason: "not_replayable" });
   });
 
+  it("keeps a command that is too long to store as not runnable, and out of Bulk Approve", async () => {
+    const s = setup(() => ({ delivered: true }));
+    await s.show(promptFor(s.repo, `rm ${"dist/file.txt ".repeat(400)}`), 5 * MINUTE);
+    expect(s.service.getSummary().items).toMatchObject([
+      { replayable: false, bulkEligible: false, note: expect.stringMatching(/no runnable copy/) },
+    ]);
+  });
+
   it("does not list a retried command twice", async () => {
     const s = setup(() => ({ delivered: true }));
     await s.show(promptFor(s.repo, "rm -rf dist"), 5 * MINUTE);

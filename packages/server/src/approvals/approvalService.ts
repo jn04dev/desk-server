@@ -198,7 +198,7 @@ export function createApprovalService(opts: {
       return { kind: "unavailable", reason: "The approvals queue is full. Approve or dismiss some items first." };
     }
     const cwd = folder ?? c.cwd;
-    const replayable = c.exact && folder !== null;
+    const replayable = c.exact && folder !== null && c.command.length <= APPROVALS_MAX_COMMAND_CHARS;
     const verdict = await checkForbidden(c.command, cwd, replayable);
     if (verdict.kind === "denied") return { kind: "denied", reason: verdict.reason };
     if (verdict.kind === "unavailable") {

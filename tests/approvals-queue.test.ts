@@ -166,6 +166,7 @@ describe("approving one command", () => {
   });
 
   it("does not give a command the server's own environment", async () => {
+    const paneBefore = process.env.HERDR_PANE_ID;
     process.env.DESK_TEST_KEY_X = "leak";
     process.env.HERDR_PANE_ID = "w1:p1";
     try {
@@ -176,7 +177,8 @@ describe("approving one command", () => {
       expect(q.service.get(item.id)?.outputExcerpt).toBe("[][]");
     } finally {
       delete process.env.DESK_TEST_KEY_X;
-      delete process.env.HERDR_PANE_ID;
+      if (paneBefore === undefined) delete process.env.HERDR_PANE_ID;
+      else process.env.HERDR_PANE_ID = paneBefore;
     }
   });
 });

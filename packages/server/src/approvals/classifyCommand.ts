@@ -106,6 +106,9 @@ function isSafeTarget(word: string, { here, roots }: Place, globs = false): bool
   return roots.some((root) => staysInside(named, root));
 }
 
+/** Checked on the whole path, because a harmless name can lie in a hidden folder. */
+const isPrivateFile = (word: string, { here }: Place): boolean => PRIVATE_FILE_RE.test(resolveWord(word, here));
+
 function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: ClassifyContext): Verdict {
   const name = commandName(words[0]!);
   const args = words.slice(1);
@@ -116,7 +119,7 @@ function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: Classif
   const targets = args.filter((a) => !a.startsWith("-"));
   if (READS_FILES.has(name)) {
     const plain = options.every((o) => READ_OPTION_RE.test(o));
-    return plain && targets.every((t) => !PRIVATE_FILE_RE.test(t) && isSafeTarget(t, place)) ? "neutral" : OTHER;
+    return plain && targets.every((t) => !isPrivateFile(t, place) && isSafeTarget(t, place)) ? "neutral" : OTHER;
   }
   if (DELETES.has(name)) {
     return targets.length > 0 && targets.every((t) => isSafeTarget(t, place, true)) ? safe("cleanup") : alone("cleanup");
@@ -126,6 +129,8 @@ function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: Classif
     // `cp x folder` writes to `folder/x`, and that may be a link.
     const written = name === "cp" ? targets.slice(0, -1).map((t) => path.join(last, path.basename(t))) : [];
     const known = targets.length > 0 && options.every((o) => FILE_ACTION_OPTIONS.has(o));
+    // A copy under another name would hide what is in it.
+    if ((name === "cp" || name === "mv") && targets.some((t) => isPrivateFile(t, place))) return alone("local");
     return known && [...targets, ...written].every((t) => isSafeTarget(t, place)) ? safe("local") : alone("local");
   }
   if (name === "git") return classifyGit(args, ctx, place);

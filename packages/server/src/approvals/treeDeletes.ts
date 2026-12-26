@@ -152,20 +152,43 @@ function afterMove(name: string, args: ReadonlyArray<string>, folders: Folders, 
   return folders?.map((folder) => resolveWord(to, folder)) ?? null;
 }
 
+/** Stands for text that only the shell can work out, such as the output of `$(...)`. */
+const UNKNOWN_WORD = "$";
+
 /**
  * Splits text that `parseShell` cannot read into commands and words. Quoted and escaped characters stay
- * inside their word, and a comment is skipped.
+ * inside their word. A brace groups commands (`{ls; pwd}`) or lists words (`{a,b}`), so the caller reads
+ * the text both ways. Brackets and backticks inside a command leave `UNKNOWN_WORD` on both sides.
  */
-function looseCommands(text: string): ReadonlyArray<ReadonlyArray<string>> {
+function looseCommands(text: string, how: { bracesGroup: boolean; comments: boolean }): ReadonlyArray<ReadonlyArray<string>> {
   const commands: string[][] = [[]];
   let word: string | null = null;
+  let inBackticks = false;
   const endWord = () => {
     if (word !== null) commands[commands.length - 1]!.push(word);
     word = null;
   };
+  const endCommand = () => {
+    endWord();
+    commands.push([]);
+  };
+  const open = () => {
+    if (word !== null || commands[commands.length - 1]!.length > 0) word = (word ?? "") + UNKNOWN_WORD;
+    endCommand();
+  };
+  const close = () => {
+    endCommand();
+    word = UNKNOWN_WORD;
+  };
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
-    if (ch === "\\") {
+    if (how.bracesGroup && ch === "{" && text[i + 1] === "}") {
+      // The placeholder of `find -exec`.
+      word = `${word ?? ""}{}`;
+      i++;
+    } else if (how.bracesGroup && (ch === "{" || ch === "}")) {
+      endCommand();
+    } else if (ch === "\\") {
       word = (word ?? "") + (text[++i] ?? "");
     } else if (ch === "'" || ch === '"') {
       let end = i + 1;
@@ -175,12 +198,19 @@ function looseCommands(text: string): ReadonlyArray<ReadonlyArray<string>> {
       const inside = text.slice(i + 1, end);
       word = (word ?? "") + (ch === '"' ? inside.replace(/\\(["\\$`])/g, "$1") : inside);
       i = end;
-    } else if (/[;|&\n()`]/.test(ch)) {
-      endWord();
-      commands.push([]);
+    } else if (ch === "(") {
+      open();
+    } else if (ch === ")") {
+      close();
+    } else if (ch === "`") {
+      if (inBackticks) close();
+      else open();
+      inBackticks = !inBackticks;
+    } else if (/[;|&\n]/.test(ch)) {
+      endCommand();
     } else if (/[\s<>]/.test(ch)) {
       endWord();
-    } else if (ch === "#" && word === null) {
+    } else if (how.comments && ch === "#" && word === null) {
       const end = text.indexOf("\n", i);
       i = (end < 0 ? text.length : end) - 1;
     } else {
@@ -193,19 +223,16 @@ function looseCommands(text: string): ReadonlyArray<ReadonlyArray<string>> {
 
 /** For commands with variables, loops and the like: every delete in the text must have plain targets. */
 function unreadableReason(command: string, folders: Folders, ctx: TreeDeleteContext, nested: number): string | null {
-  const strict = looseCommands(command);
-  // Once more without any quotes, so a command inside a quoted text is seen as well.
-  const flat = command
-    .replace(/["'\\]/g, "")
-    .split(/[;|&\n()`]+/)
-    .map((part) => part.split(/[\s<>]+/).filter(Boolean));
-  const moves = [...strict, ...flat].some((words) => words.some((word) => FOLDER_CHANGES.has(word)));
-  const here = moves ? null : folders;
-  for (const words of [...strict, ...flat]) {
+  // As the shell reads it, and once more without any quotes, so a command inside a quoted text is seen too.
+  const strict = [true, false].flatMap((bracesGroup) => looseCommands(command, { bracesGroup, comments: true }));
+  const bare = command.replace(/["'\\]/g, "");
+  const all = [...strict, ...[true, false].flatMap((bracesGroup) => looseCommands(bare, { bracesGroup, comments: false }))];
+  const here = all.some((words) => words.some((word) => FOLDER_CHANGES.has(word))) ? null : folders;
+  for (const words of all) {
     const reason = looseReason(words, here, ctx);
     if (reason) return reason;
   }
-  for (const word of strict.flat()) {
+  for (const word of new Set(strict.flat())) {
     if (!/\s/.test(word) || !/(?:rm|find|trash)\s/.test(word)) continue;
     const reason = nested >= MAX_NESTED ? UNKNOWN_TARGET : treeDeleteReason(word, here, ctx, nested + 1);
     if (reason) return reason;
@@ -228,8 +255,8 @@ function looseReason(words: ReadonlyArray<string>, folders: Folders, ctx: TreeDe
   const targets = deleteTargets(name, args);
   if (targets.length === 0 || words.slice(0, at).includes("xargs")) return UNKNOWN_TARGET;
   for (const target of targets) {
-    // `{a,b}` stands for several paths.
-    if (/[${}]/.test(target) || /^~[^/]/.test(target)) return UNKNOWN_TARGET;
+    // `{a,b}` stands for several paths, and a variable or a substitution for any.
+    if (/[${}`]/.test(target) || /^~[^/]/.test(target)) return UNKNOWN_TARGET;
     const reason = targetReason(target.replace(/^~/, ctx.home), folders, ctx);
     if (reason) return reason;
   }
