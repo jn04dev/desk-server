@@ -1,5 +1,6 @@
 import type { VoiceAudioTransport } from "@desk-v2/schema";
 import type { NativeCliVoiceConfig } from "../config.js";
+import type { PortKind } from "../security/guard.js";
 import {
   defaultAccessExecutable,
   defaultExec,
@@ -10,14 +11,15 @@ import { voiceRejection } from "./voiceErrors.js";
 const DEVICE_CACHE_TTL_MS = 15_000;
 
 export interface NativeCliController {
-  readonly getActiveSession: () => { sessionId: string; origin: string } | null;
+  readonly getActiveSession: () => { sessionId: string; origin: string; portKind?: PortKind | undefined } | null;
   readonly isLiveSession?: (sessionId: string, nonce?: string) => boolean;
   readonly registerLiveRestoreNonce?: (sessionId: string, nonce: string) => void;
   readonly clearLiveRestoreNonce?: (sessionId: string, nonce?: string) => void;
   readonly acquire: (
     sessionId: string,
     origin: string,
-    closeFn: () => Promise<void>
+    closeFn: () => Promise<void>,
+    portKind?: PortKind
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
   readonly release: (sessionId: string) => void;
   readonly forceCloseActive: () => Promise<void>;
@@ -40,7 +42,7 @@ export function createNativeCliController(opts: {
   const checkExec = opts.deps?.accessExecutable ?? defaultAccessExecutable;
   const platform = opts.deps?.platform ?? process.platform;
 
-  let active: { sessionId: string; origin: string; close: () => Promise<void> } | null = null;
+  let active: { sessionId: string; origin: string; portKind: PortKind | undefined; close: () => Promise<void> } | null = null;
   const liveRestoreNonces = new Map<string, string>();
   let opChain: Promise<void> = Promise.resolve();
   let cachedStatus: { ready: boolean; hint: string; checkedAt: number } | null = null;
@@ -68,7 +70,7 @@ export function createNativeCliController(opts: {
 
   return {
     getActiveSession() {
-      return active ? { sessionId: active.sessionId, origin: active.origin } : null;
+      return active ? { sessionId: active.sessionId, origin: active.origin, portKind: active.portKind } : null;
     },
 
     isLiveSession(sessionId, nonce) {
@@ -88,12 +90,12 @@ export function createNativeCliController(opts: {
       }
     },
 
-    acquire(sessionId, origin, closeFn) {
+    acquire(sessionId, origin, closeFn, portKind) {
       return serialize(async () => {
         if (active && active.sessionId !== sessionId) {
           return { ...voiceRejection.deskSessionActive() };
         }
-        active = { sessionId, origin, close: closeFn };
+        active = { sessionId, origin, portKind, close: closeFn };
         return { ok: true as const };
       });
     },

@@ -216,6 +216,9 @@ export const VoiceEngineStatus = Schema.Struct({
   isCloud: Schema.Boolean,
   audioOut: Schema.Literal("pcm16", "browser_tts"),
   hint: Schema.String,
+  /** Engine A only: the voice in use, and the ones a client may ask for (`voiceName` in `/api/voice` session). */
+  voiceName: Schema.optional(Schema.String),
+  voices: Schema.optional(Schema.Array(Schema.String)),
 });
 export type VoiceEngineStatus = typeof VoiceEngineStatus.Type;
 
