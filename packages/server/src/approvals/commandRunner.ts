@@ -22,7 +22,7 @@ const KILL_GRACE_MS = 3000;
 /** How long output may still arrive after the command itself has ended. */
 const DRAIN_MS = 500;
 /** Nothing else of the server's environment reaches a command: no Herdr pane, no Desk settings, no keys. */
-export const PASSED_ENV = ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TMPDIR", "SSH_AUTH_SOCK"];
+const PASSED_ENV = ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TMPDIR", "SSH_AUTH_SOCK"];
 
 function excerptOf(tail: string, truncated: boolean): string | null {
   // The first line may start in the middle of a secret, where no pattern would recognise it.
@@ -36,6 +36,8 @@ function excerptOf(tail: string, truncated: boolean): string | null {
 
 export function createCommandRunner(opts: { readonly timeoutMs: number }): CommandRunner {
   const shell = ["/bin/zsh", "/bin/bash"].find((p) => fs.existsSync(p)) ?? "/bin/sh";
+  // No startup files: they could run something, or change a folder or a setting, that nobody approved.
+  const plain = { "/bin/zsh": ["-f", "+o", "aliases"], "/bin/bash": ["--noprofile", "--norc"] }[shell] ?? [];
   const running = new Map<ChildProcess, { stop: (why: "timeout" | "server_stop") => void; done: Promise<unknown> }>();
 
   const run = (command: string, cwd: string): Promise<RunResult> => {
@@ -48,7 +50,7 @@ export function createCommandRunner(opts: { readonly timeoutMs: number }): Comma
       if (value !== undefined) env[key] = value;
     }
     // Its own process group, so a stop also reaches whatever the command started.
-    const child = spawn(shell, ["-lc", command], { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(shell, [...plain, "-c", command], { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     const signal = (sig: NodeJS.Signals) => {
       try {
         if (child.pid) process.kill(-child.pid, sig);

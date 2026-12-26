@@ -24,7 +24,7 @@ In this order, for every command: caller still allowed, built-in hard-deny rules
 
 - **Once.** A second tap, or a tap on another device, gets `409`. After a restart a running item becomes `failed` ("result is unknown"); it is never started again.
 - **Drift.** A new commit or another branch since the command was queued makes the item `stale`. `allowStale: true` runs it after a review, on its own, and only while the folder is still in the state that was reviewed. It never helps when Desk cannot read the git state.
-- **Exactly as asked.** The stored command runs unchanged through `zsh -lc`, in its folder, with a small environment and no input. Commands in one folder run one after the other.
+- **Exactly as asked.** The stored command runs unchanged through `zsh -c`, in its folder, with a small environment and no input. The shell reads no startup files such as `.zprofile`, so programs are found through the `PATH` that the server was started with. Commands in one folder run one after the other.
 - **Not runnable.** A command that held a secret, or was too long for its hint (2048 characters), is shown but cannot run from Desk (`replayable: false`).
 
 ## Bulk Approve

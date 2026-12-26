@@ -1,4 +1,3 @@
-import { PASSED_ENV } from "./commandRunner.js";
 import { looseCommands } from "./looseShell.js";
 
 const MAX_TEXT = 65_536;
@@ -10,17 +9,18 @@ const SETS_RE = /(?<=^|[\s;|&({`"'])([a-z_]\w*)(\+?=)((?:"[^"]*"|'[^']*'|\\[\s\S
 /** `$NAME` and `${NAME}`. */
 const USES_RE = /\$(?:\{([a-z_]\w*)\}|([a-z_]\w*))/gi;
 
-/** `${NAME:-x}`, `${!NAME}` and other forms that do more than name a variable. */
-const COMPLEX_USE_RE = /\$\{(?![a-z_]\w*\})/i;
-/** `$1` and `$@`, where a function or a nested shell can give them a value. Elsewhere they belong to `awk`. */
+/** `${NAME:-x}`, `${!NAME}` and, in zsh, `$NAME[1,3]`, `$NAME:h` and `$=NAME`: more than only the value. */
+const COMPLEX_USE_RE = /\$\{(?![a-z_]\w*\})|\$(?:[a-z_]\w*|\{\w+\})(?:\[|:[a-z&])|\$[=~^+#]+\{?[a-z_]/i;
+/** `$1` and `$@`. They are empty, or hold what a function or a nested shell was given. */
 const ARGUMENT_RE = /\$\{?[\d@*]/;
-const TAKES_ARGUMENTS_RE = /\(\s*\)|\bfunction\b|\bset\b|\b(?:ba|z|da|k)?sh\b/;
 /** Commands that give a variable a value which is not in the text. */
-const BINDS_RE = /\b(?:read|mapfile|readarray|getopts|vared|zparseopts|unset|let)\b|\bprintf\s+-v\b/;
+const BINDS_RE = /\b(?:read|mapfile|readarray|getopts|vared|zparseopts|unset|let)\b|\bprintf\s+-v\b|\b\w+\[[^\]]*\]\+?=/;
 const LOOP_RE = /\b(?:for|foreach|select)\s+([a-z_]\w*)(?:\s+in\s+([^;\n]*))?/gi;
 
-/** What the runner passes on, what every shell sets, and the fields of `awk`. All others are empty in the queue. */
-const KNOWN_NAMES = new Set([...PASSED_ENV, "SHELL", "TERM", "PWD", "NF", "NR"]);
+/** Set in the queue as well, and never empty: an empty one would join the text around it, as in `p${X}ush`. */
+const ALWAYS_SET = new Set(["HOME", "PWD", "SHELL", "TERM"]);
+const PASSED_ON = new Set(["USER", "LOGNAME", "PATH", "TMPDIR"]);
+const isKnown = (name: string): boolean => ALWAYS_SET.has(name) || (PASSED_ON.has(name) && Boolean(process.env[name]));
 
 /** What a loop variable stands for: `{a,b}` in `for x in a b`. Undefined when the list is not plain words. */
 function loopValue(list: string | undefined): string | undefined {
@@ -61,8 +61,8 @@ function valuesIn(command: string): Map<string, string | undefined> | null {
  */
 export function fillVariables(command: string): string | null {
   const uses = command.search(USES_RE) >= 0;
-  if (COMPLEX_USE_RE.test(command) || (uses && BINDS_RE.test(command))) return null;
-  if (ARGUMENT_RE.test(command) && TAKES_ARGUMENTS_RE.test(command)) return null;
+  if (COMPLEX_USE_RE.test(command) || ARGUMENT_RE.test(command)) return null;
+  if (uses && (BINDS_RE.test(command) || BINDS_RE.test(command.replace(/["'\\]/g, "")))) return null;
   const values = valuesIn(command);
   if (!values) return null;
   let text = command;
@@ -70,7 +70,7 @@ export function fillVariables(command: string): string | null {
     let unclear = false;
     const next = text.replace(USES_RE, (use, a?: string, b?: string) => {
       const name = (a ?? b)!;
-      if (!values.has(name) && KNOWN_NAMES.has(name)) return use;
+      if (!values.has(name) && isKnown(name)) return use;
       unclear ||= values.get(name) === undefined;
       return values.get(name) ?? "";
     });
@@ -87,7 +87,8 @@ export function fillVariables(command: string): string | null {
  */
 export function readCodes(command: string): string | null {
   if (!command.includes("$'")) return command;
-  let hidesQuote = false;
+  // `\cJ` is a new line and `\cI` a tab. Nobody writes them that way without a reason to hide something.
+  let hidesQuote = /\\(?:c|C-|M-)/.test(command);
   const text = command.replace(
     /\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|([0-7]{1,3})|[fnrtv])/g,
     (all, x?: string, u?: string, U?: string, octal?: string) => {

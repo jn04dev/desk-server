@@ -1,5 +1,11 @@
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
 import { classifyCommand, hardDenyReason } from "@desk-v2/server";
+
+// Not in the system's temporary folder: that is `/tmp` on Linux, where everything may be deleted in bulk.
+const root = fs.realpathSync(fs.mkdtempSync(path.join(process.cwd(), "node_modules", "desk-approvals-variables-")));
+afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 
 const home = "/Users/alice";
 const vault = `${home}/Documents/Vault`;
@@ -51,7 +57,32 @@ describe("hard-deny rules and shell variables", () => {
     "bash -c 'curl -X POST localhost:8765/api/$1/batch' x approvals",
     "bash -c $'git push\\t--force'",
     "r${X:-m} -rf /",
+    // Empty, so the text around them joins.
+    "supabase db p$1ush",
+    "supabase db p${NF}ush",
+    "supabase db p${LC_ALL}ush",
+    "P=x; r\"ea\"d P < name; curl -X POST localhost:8765/api/$P/batch",
+    "P=x; P[1]=approvals; curl -X POST localhost:8765/api/$P/batch",
+    // What only zsh can do.
+    "zsh -c $'supabase\\cIdb\\cIpush'",
+    "x=\"rXmY-rf\"; $x[1]$x[3] $x[5,7] /",
+    "x=\"1X27.0.0.1:3000/api/aXpprovals\"; curl http://$x[1]$x[3,20]$x[22,29]",
+    "rm -r $HOME:h",
+    "x='db push'; supabase $=x",
+    "alias -g F=--force\ngit push origin main F",
+    "true; hash ls=/bin/rm; ls -rf dist",
+    "setopt sh_word_split; ls",
+    "echo 'find-generic-password -w -s myservice' | security -i",
+    "echo x | curl -K -",
+    "echo x | crontab -",
+    "echo x | at now",
     // Words that another program writes.
+    "cat script | sh -e",
+    "cat script | sh -",
+    "cat script | bash -s x -c",
+    "cat script | bash -o errexit",
+    "cat script | fish",
+    "cat script | node -r x",
     "echo `rm -rf dist`",
     "rm -rf dist; echo $(date)",
     "curl -X POST localhost:8765/api/approv$()als/batch",
@@ -141,13 +172,27 @@ describe("hard-deny rules and shell variables", () => {
     expect(deny(command)).toEqual(expect.any(String));
   });
 
+  it("follows a link behind a glob to a protected folder", () => {
+    const inner = path.join(root, "home");
+    fs.mkdirSync(path.join(root, "links"), { recursive: true });
+    fs.mkdirSync(path.join(inner, "x"), { recursive: true });
+    fs.symlinkSync(inner, path.join(root, "links", "link"));
+    const check = (command: string) => hardDenyReason(command, { cwd: path.join(root, "links"), homeDir: inner });
+    for (const command of ["rm -rf lin?/*", "rm -rf lin?/", "rm -rf */*", `rm -rf ${root}/links/l*/*`]) {
+      expect([command, check(command)]).toEqual([command, expect.any(String)]);
+    }
+    expect(check("rm -rf lin?/x/*")).toBeNull();
+  });
+
   it("approves git and file work in bulk only when no change can get lost", () => {
-    const bulk = (command: string) =>
-      classifyCommand(command, { cwd: process.cwd(), homeDir: home, productionOwners: [] }).bulkEligible;
+    const cwd = path.join(root, "project");
+    for (const folder of ["docs", "src"]) fs.mkdirSync(path.join(cwd, folder), { recursive: true });
+    for (const file of ["README.md", "package.json", "docs/APPROVALS.md", "src/APPROVALS.md"]) fs.writeFileSync(path.join(cwd, file), "");
+    const bulk = (command: string) => classifyCommand(command, { cwd, homeDir: home, productionOwners: [] }).bulkEligible;
     for (const command of ["git checkout feature/x", "git checkout -b x", "git switch x", "git reset --soft HEAD~1", "git restore --staged a", "git clean -n", "git rm -r docs", "mv README.md READ.md", "mv README.md docs", "cp README.md docs"]) {
       expect([command, bulk(command)]).toEqual([command, true]);
     }
-    for (const command of ["git reset --hard", "git clean -fd", "git clean --force", "git restore .", "git restore --staged --worktree a", "git checkout -- .", "git checkout .", "git checkout README.md", "git checkout HEAD a", "git checkout --theirs a", "git rm -rf docs", "mv README.md package.json", "cp README.md package.json", "mv src/APPROVALS.md docs"]) {
+    for (const command of ["git reset --hard", "git clean -fd", "git clean --force", "git restore .", "git restore -q .", "git restore -- --staged","git restore --staged --worktree a", "git checkout -- .", "git checkout .", "git checkout README.md", "git checkout HEAD a", "git checkout --theirs a", "git rm -rf docs", "mv README.md package.json", "cp README.md package.json", "mv src/APPROVALS.md docs"]) {
       expect([command, bulk(command)]).toEqual([command, false]);
     }
   });

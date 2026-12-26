@@ -195,6 +195,8 @@ export function splitArgs(args: ReadonlyArray<string>): {
   return { options: [...args.slice(0, first), ...late], targets: rest, unclear: late.length > 0 };
 }
 
+export const SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish"]);
+
 const MESSAGE_OPTIONS: Readonly<Record<string, RegExp>> = {
   git: /^(?:-a?m|--message)$/,
   gh: /^(?:-b|--body|-t|--title)$/,

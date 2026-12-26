@@ -1,5 +1,5 @@
 import { looseCommands } from "./looseShell.js";
-import { commandName, parseShell, withoutMessages } from "./shellCommands.js";
+import { commandName, parseShell, SHELLS, withoutMessages } from "./shellCommands.js";
 import { programPlaces } from "./shellVariables.js";
 
 /**
@@ -8,11 +8,15 @@ import { programPlaces } from "./shellVariables.js";
  */
 
 /** Programs that run the text they are given. */
-const RUNS_TEXT_RE = /\b(?:eval|ssh|xargs|(?:ba|z|da|k)?sh)\b/;
+const RUNS_TEXT_RE = new RegExp(String.raw`\b(?:eval|ssh|xargs|${[...SHELLS].join("|")})\b`);
 const SUBSTITUTION_RE = /\$\(|`|[<>]\(|(?:^|\s)=\(/;
-const SHELL_RE = /^(?:ba|z|da|k)?sh$/;
 const INTERPRETER_RE = /^(?:python|node|deno|bun|ruby|perl|php|osascript)[\d.]*$/;
-const OWN_SCRIPT_RE = /^-[a-z]*[ce]$|^-[mpvV]$|^--(?:eval|print|version|help|test)\b/i;
+const AWK_RE = /^[gmn]?awk$/;
+/** The option that brings the script along, so nothing is read from the pipe. */
+const SHELL_SCRIPT_RE = /^-[a-z]*c[a-z]*$|^--(?:version|help)$/;
+const OWN_SCRIPT_RE = /^-[a-zA-Z]*[ce]$|^-[mpvV]$|^--(?:eval|print|version|help|test)\b/;
+/** The next word is the value of this option, not a script. */
+const TAKES_VALUE_RE = /^[-+][a-zA-Z]*o$|^-[rWXI]$|^--(?:require|import|loader)$/;
 /** A redirect and its target. What is left are the program and its arguments. */
 const REDIRECT_RE = /(?:\d|&)?>{1,2}(?:&\d|\s*[^\s;|&]+)?/g;
 
@@ -38,7 +42,17 @@ export function runText(command: string, home: string): RunText {
   const parsed = parseShell(command, home);
   if (!parsed.ok) return { text: withoutLongMessages(command), words: null };
   const words = parsed.commands.map((c) => withoutMessages(c.words));
-  return { text: words.map((w) => w.join(" ")).join("\n"), words };
+  // `$1` in quotes belongs to `awk`. The shell does not touch it.
+  const text = words.filter((w) => !AWK_RE.test(commandName(w[0] ?? "") ?? "")).map((w) => w.join(" "));
+  return { text: text.join("\n"), words };
+}
+
+/** After these, a word can stand for another one: `alias -g F=--force`, `hash ls=/bin/rm`, `IFS=x`. */
+const CHANGES_SHELL_RE =
+  /(?:^|[;|&({}\n]|\b(?:builtin|command|do|then|else|eval)\s)\s*(?:alias|hash|setopt|unsetopt|shopt|emulate|enable|disable|autoload|zmodload|functions)(?:\s|$)|\b[gs]?aliases\b|\bIFS=/;
+
+export function changesShell({ text }: RunText): boolean {
+  return [text, text.replace(/["'\\]/g, "")].some((t) => CHANGES_SHELL_RE.test(t));
 }
 
 /** `... | sh`, `... | python3 -`, `bash -s x`, `... | xargs git` */
@@ -46,18 +60,26 @@ function readsInput(words: ReadonlyArray<string>): boolean {
   if (words.some((w) => /^\/dev\/(?:stdin|fd\/)/.test(w))) return true;
   return programPlaces(words).some((at) => {
     const name = commandName(words[at]!) ?? words[at]!.split("/").pop()!;
-    if (name === "xargs" || name === "parallel") return true;
-    const shell = SHELL_RE.test(name);
+    if (["xargs", "parallel", "at", "batch"].includes(name)) return true;
+    // `curl -K -` and `crontab -` read what to do from the pipe or from a file.
+    if (name === "curl") return words.some((w) => /^-[a-zA-Z]*K|^--config/.test(w));
+    if (name === "crontab") return !words.includes("-l");
+    const shell = SHELLS.has(name);
     if (!shell && !INTERPRETER_RE.test(name)) return false;
-    const args = words.slice(at + 1);
-    if (args.some((a) => OWN_SCRIPT_RE.test(a) || (shell && /^-[a-z]*c[a-z]*$/i.test(a)))) return false;
-    if (shell && args.some((a) => /^-[a-z]*s[a-z]*$/i.test(a))) return true;
-    return !args.some((a, i) => !/^[-+]/.test(a) && !/^[-+][a-z]*o$/i.test(args[i - 1] ?? ""));
+    // Only what stands before the first script or value counts: in `sh -s x -c`, `-c` is for the script.
+    for (let i = at + 1; i < words.length; i++) {
+      const word = words[i]!;
+      if ((shell ? SHELL_SCRIPT_RE : OWN_SCRIPT_RE).test(word)) return false;
+      if (word === "-" || (shell && /^-[a-z]*s[a-z]*$/.test(word))) return true;
+      if (TAKES_VALUE_RE.test(word)) i++;
+      else if (!/^[-+]/.test(word)) return false;
+    }
+    return true;
   });
 }
 
 export function buildsText({ text, words }: RunText): boolean {
-  const runsText = RUNS_TEXT_RE.test(text);
+  const runsText = RUNS_TEXT_RE.test(text.replace(/["'\\]/g, ""));
   // `\$(` and an escaped backtick are only text, unless another shell reads them once more.
   if (SUBSTITUTION_RE.test(words || runsText ? text : text.replace(/\\[\s\S]/g, "__"))) return true;
   const loose = (from: string) =>

@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createLinkReader } from "./followLinks.js";
 import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
-import { commandName, GLOB_RE, parseShell, resolveWord, splitArgs, withoutMessages } from "./shellCommands.js";
+import { commandName, GLOB_RE, parseShell, resolveWord, SHELLS, splitArgs, withoutMessages } from "./shellCommands.js";
 
 /**
  * Finds commands that would delete a whole protected folder (the home folder, the vault, `/`, or any
@@ -13,7 +14,6 @@ const WHOLE_FOLDER = "It would delete a whole protected folder.";
 const UNKNOWN_FOLDER = "It deletes files, but Desk cannot tell in which folder. Name the full path.";
 const UNKNOWN_TARGET = "It deletes files, but Desk cannot tell which ones. Name each path in full.";
 
-const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 const SCRIPT_RUNNERS = new Set([...SHELLS, "eval"]);
 /** Words that can stand before the command that matters. */
 const STARTERS = new Set([
@@ -37,6 +37,8 @@ export interface TreeDeleteContext {
   readonly home: string;
   /** Absolute paths that may not be deleted as a whole. The home folder is one of them. */
   readonly roots: ReadonlyArray<string>;
+  /** Every real path that a path with globs can lead to. */
+  readonly linksOf?: (target: string) => ReadonlyArray<string>;
 }
 
 /** Every folder the shell may be in, or null when that is unknown. */
@@ -107,6 +109,13 @@ function targetReason(word: string, folders: Folders, ctx: TreeDeleteContext): s
     const folder = resolveWord(named, base);
     const real = realPath(`${base}/${named}`);
     if (isProtected(folder, ctx.roots) || (real && isProtected(real, ctx.roots))) return WHOLE_FOLDER;
+    // `lin?/*` empties the folder that `link` leads to. So does `lin?/`.
+    const followed = [named, ...(/\/\.?$/.test(target) ? [target.replace(/(?:\/\.?)$/, "")] : [])].filter((p) => GLOB_RE.test(p));
+    try {
+      if (followed.some((p) => ctx.linksOf?.(`${base}/${p}`).some((end) => isProtected(end, ctx.roots)))) return WHOLE_FOLDER;
+    } catch {
+      return UNKNOWN_TARGET;
+    }
   }
   return null;
 }
@@ -285,5 +294,5 @@ export function treeDeleteReason(command: string, folders: Folders, ctx: TreeDel
   const holdsScript = (word: string): boolean => /\s/.test(word) && /\b(?:rm|find|trash|ln)\b/.test(bareOf(word));
   const inOrder = parsed.ok && !/\b(?:[a-z]*sh|eval)\b/.test(bare) && !parsed.commands.some((c) => c.words.some(holdsScript));
   const afterLink = link >= 0 && (!inOrder || /\b(?:rm|find|trash)\b/.test(bare.slice(link)));
-  return scriptReason(command, { folders, fromInput: false, afterLink, nested: 0 }, ctx);
+  return scriptReason(command, { folders, fromInput: false, afterLink, nested: 0 }, { linksOf: createLinkReader(), ...ctx });
 }

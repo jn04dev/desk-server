@@ -188,7 +188,9 @@ function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: P
   if (!place.inWorkFolder) return alone("git");
   if (GIT_READ_ONLY.has(sub)) return "neutral";
   // Both can overwrite files with changes that were never committed: `git restore x`, `git checkout x`.
-  if (sub === "restore" && options.length === 0) return alone("git");
+  const ends = args.indexOf("--");
+  const staged = args.slice(0, ends < 0 ? args.length : ends).some((a) => a === "--staged" || a === "-S");
+  if (sub === "restore" && !staged) return alone("git");
   if (sub === "checkout" && !options.includes("-b")) {
     const branch = names.length === 1 && !options.includes("--") && REF_RE.test(names[0]!);
     if (!branch || fs.existsSync(resolveWord(names[0]!, place.here))) return alone("git");

@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { expandGroups, plainAddresses } from "./addresses.js";
-import { buildsText, runText } from "./builtText.js";
+import { buildsText, changesShell, runText } from "./builtText.js";
 import { createLinkReader } from "./followLinks.js";
 import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
 import { commandName, joinLines, parseShell, withoutMessages } from "./shellCommands.js";
@@ -47,6 +47,8 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/api\.supabase\.com/i, "It talks to the live database service directly."],
   [/\bdb-password\b/i, SEALED_READ],
   [/\bsecurity\s+(?:-\S+\s+)*(?:(?:find|add|delete|set|dump|unlock|show)-[a-z-]+|export\b)/i, SEALED_READ],
+  // Takes its commands from what is piped into it.
+  [/\bsecurity\s+(?:-\S+\s+)*-[a-z]*i/i, SEALED_READ],
   // `git -c remote.origin.push=+main push` needs no force option.
   [/\bremote\.[^\s=]*\.?(?:push|mirror)\b/i, FORCE_PUSH],
   // The queue must not be able to approve itself.
@@ -257,7 +259,7 @@ export function hardDenyReason(input: string, ctx: HardDenyContext): string | nu
   const commands = new Set([joinLines(input), input.replace(/\\\r?\n/g, "")]);
   for (const command of [...commands]) {
     const read = readCodes(command);
-    if (read === null) return "It hides a quote or a backslash in a code.";
+    if (read === null) return "It hides a quote, a backslash or a control character in a code.";
     commands.add(read);
   }
   for (const command of commands) {
@@ -269,6 +271,7 @@ export function hardDenyReason(input: string, ctx: HardDenyContext): string | nu
   for (const command of commands) {
     const run = runText(command, home);
     if (buildsText(run)) return BUILT_TEXT;
+    if (changesShell(run)) return "It changes how the shell reads the rest of the command, as alias and setopt do.";
     if (run.words && fillVariables(run.text) === run.text) continue;
     const filled = fillVariables(run.words ? command : run.text);
     if (filled === null) return UNKNOWN_VARIABLE;
