@@ -84,8 +84,8 @@ export interface ApprovalService {
   readonly dismiss: (id: string, caller?: ApprovalCaller) => ApprovalResult;
   /** Queues a message for the pane that asked, and remembers it across a restart. */
   readonly notify: (id: string, text: string) => void;
-  /** Drops an entry that a newer one replaces, unless somebody has just approved it. */
-  readonly discard: (id: string) => void;
+  /** Drops an entry that a newer one replaces. False, and nothing happens, when somebody has just approved it. */
+  readonly discard: (id: string) => boolean;
   /** Called on every good Herdr read: sends waiting messages and refreshes the drift warnings. */
   readonly observe: (spaces: ReadonlyArray<Space>) => void;
   readonly close: () => Promise<void>;
@@ -310,9 +310,14 @@ export function createApprovalService(opts: {
       result: { ...result, item: save(id, { queuedForRun: false, ...patch }) },
       ended: Promise.resolve(),
     });
+    /** Without the item: this caller may not see it any more. */
+    const stopLockedOut = (): Launch => {
+      if (store.get(id)?.queuedForRun) save(id, { queuedForRun: false });
+      return { result: lockedOut(), ended: Promise.resolve() };
+    };
     const item = store.get(id);
     if (!item) return { result: notFound(), ended: Promise.resolve() };
-    if (!how.caller.mayAct(id)) return stop(lockedOut());
+    if (!how.caller.mayAct(id)) return stopLockedOut();
 
     const verdict = await checkForbidden(item.command, item.cwd);
     if (verdict.kind === "denied") {
@@ -347,7 +352,7 @@ export function createApprovalService(opts: {
       });
     }
     if (closing) return stop(refuse(503, "Desk is stopping. Nothing was run."));
-    if (!how.caller.mayAct(id)) return stop(lockedOut());
+    if (!how.caller.mayAct(id)) return stopLockedOut();
     // On disk as running before it starts. If this cannot be saved, it throws and nothing starts.
     const running = save(id, { status: "running", queuedForRun: false, note: null });
     opts.audit(`${id} approved${how.force ? " after review of a stale state" : ""}`, running, how.caller.actor);
@@ -437,7 +442,9 @@ export function createApprovalService(opts: {
     notify,
 
     discard(id) {
-      if (!claimed.has(id)) store.remove(id);
+      if (claimed.has(id)) return false;
+      store.remove(id);
+      return true;
     },
 
     async defer(req, spaces) {

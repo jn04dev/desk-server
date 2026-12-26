@@ -185,6 +185,44 @@ describe("deferring a prompt nobody answers", () => {
     expect(s.service.getSummary().items).toMatchObject([{ id: "DA-001", status: "stale" }]);
   });
 
+  it.each(["approved", "dismissed"] as const)("never queues a prompt again that was %s before the second try", async (decision) => {
+    let outcome: Partial<SendPromptResponse> = { uncertain: true };
+    const s = setup(() => outcome);
+    const prompt = promptFor(s.repo, "touch once.txt");
+    await s.show(prompt, 5 * MINUTE);
+    const caller = { actor: { portKind: "local", deviceId: null }, mayAct: () => true } as const;
+    if (decision === "approved") {
+      expect(await s.service.approve("DA-001", true, caller)).toMatchObject({ ok: true });
+      expect(await until(() => s.service.get("DA-001")?.status === "succeeded")).toBe(true);
+    } else {
+      expect(s.service.dismiss("DA-001", caller)).toMatchObject({ ok: true });
+    }
+    outcome = { delivered: true };
+    await s.show(prompt, 70_000);
+    // The prompt is closed, and the decision stands.
+    expect(s.cancelled).toHaveLength(2);
+    expect(s.store.list()).toMatchObject([{ id: "DA-001", status: decision === "approved" ? "succeeded" : "dismissed" }]);
+  });
+
+  it.each(["approved", "dismissed"] as const)("never queues a prompt again that is %s during the second try", async (decision) => {
+    const caller = { actor: { portKind: "local", deviceId: null }, mayAct: () => true } as const;
+    let first = true;
+    let deciding: unknown = null;
+    const s = setup(() => {
+      if (first) {
+        first = false;
+        return { uncertain: true };
+      }
+      // Not awaited: the approval is still being checked when the cancel comes back.
+      deciding = decision === "approved" ? s.service.approve("DA-001", true, caller) : s.service.dismiss("DA-001", caller);
+      return { delivered: true };
+    });
+    await s.show(promptFor(s.repo, "touch once.txt"), 5 * MINUTE + 70_000);
+    expect(await deciding).toMatchObject({ ok: true });
+    expect(await until(() => ["succeeded", "dismissed"].includes(s.service.get("DA-001")!.status))).toBe(true);
+    expect(s.store.list().map((a) => a.id)).toEqual(["DA-001"]);
+  });
+
   it("treats a crash while cancelling as unconfirmed", async () => {
     const s = setup(() => Promise.reject(new Error("boom")));
     await s.show(promptFor(s.repo, "rm -rf dist"), 5 * MINUTE);

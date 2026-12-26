@@ -63,8 +63,15 @@ export function expandGroups(word: string, numbers = word.includes("%")): string
  * The order is that of `curl`: first the groups, then the path without the query, then the codes.
  */
 export function plainAddresses(command: string): string | null {
-  const lines: string[] = [];
   const text = command.replace(/["'\\]/g, "");
+  // In quotes, `{x y,z}` is one group. Read that way too, next to the reading in which a space ends a word.
+  const joined = text.replace(/\{[^{}]*\}/g, (group) => group.replace(/\s+/g, "_"));
+  const lines = [...new Set([text, joined])].map(plainLines);
+  return lines.includes(null) ? null : lines.join("\n");
+}
+
+function plainLines(text: string): string | null {
+  const lines: string[] = [];
   // Whole words first: in quotes, `;`, `|` and `&` are part of the address.
   for (const word of text.split(/\s+/)) {
     if (!/[;|&]/.test(word)) continue;

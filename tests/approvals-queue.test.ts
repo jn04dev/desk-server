@@ -149,7 +149,9 @@ describe("approving one command", () => {
     const item = await q.queue("touch a.txt");
     let asked = 0;
     const revoked = { mayAct: () => ++asked < 3 };
-    expect(await q.service.approve(item.id, false, revoked)).toMatchObject({ ok: false, status: 403, locked: true });
+    const refused = await q.service.approve(item.id, false, revoked);
+    expect(refused).toMatchObject({ ok: false, status: 403, locked: true });
+    expect(refused).not.toHaveProperty("item");
     expect(q.service.get(item.id)?.status).toBe("pending");
     expect(fs.existsSync(path.join(q.repo, "a.txt"))).toBe(false);
     expect(await q.service.approve(item.id, false, anyone)).toMatchObject({ ok: true });

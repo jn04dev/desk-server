@@ -160,7 +160,9 @@ function commandReason(words: ReadonlyArray<string>, how: Reading, ctx: TreeDele
   for (let i = 0; i < words.length; i++) {
     const args = words.slice(i + 1);
     const fromInput = how.fromInput || names.slice(0, i).some((name) => INPUT_READERS.has(name));
-    const script = nestedScript(names[i]!, args) ?? (/\s/.test(words[i]!) && MENTIONS_DELETE_RE.test(words[i]!) ? words[i]! : null);
+    // Without the `alias.x=!` of `git -c alias.x='!rm ...'`.
+    const quoted = /\s/.test(words[i]!) && MENTIONS_DELETE_RE.test(words[i]!) ? words[i]!.replace(/^(?:[\w.-]+=)?!?/, "") : null;
+    const script = nestedScript(names[i]!, args) ?? quoted;
     if (script !== null) {
       const reason = how.nested >= MAX_NESTED ? UNKNOWN_TARGET : scriptReason(script, { ...how, fromInput, nested: how.nested + 1 }, ctx);
       if (reason) return reason;
@@ -266,7 +268,9 @@ export function treeDeleteReason(command: string, folders: Folders, ctx: TreeDel
   const bare = command.replace(/["'\\]/g, "");
   const link = bare.search(/\bln\b/);
   // In a loop, a function or a script inside the command the text does not show what runs first.
-  const inOrder = parseShell(command, ctx.home).ok && !/\b(?:[a-z]*sh|eval)\b/.test(bare);
+  const parsed = parseShell(command, ctx.home);
+  const holdsScript = (word: string): boolean => /\s/.test(word) && /\b(?:rm|find|trash|ln)\b/.test(word);
+  const inOrder = parsed.ok && !/\b(?:[a-z]*sh|eval)\b/.test(bare) && !parsed.commands.some((c) => c.words.some(holdsScript));
   const afterLink = link >= 0 && (!inOrder || /\b(?:rm|find|trash)\b/.test(bare.slice(link)));
   return scriptReason(command, { folders, fromInput: false, afterLink, nested: 0 }, ctx);
 }

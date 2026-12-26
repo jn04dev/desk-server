@@ -62,6 +62,11 @@ export function createAutoDeferral(opts: {
   const waited = `nobody answered for ${minutes} minute${minutes === 1 ? "" : "s"}`;
   const goOn = "Do not retry it. Continue with work that does not depend on it, and say so if nothing is left.";
 
+  const alreadyKnown = ({ id, status }: { readonly id: string; readonly status: string }): string =>
+    status === "pending"
+      ? `This command already waits for approval as ${id}, so the prompt was cancelled. ${goOn}`
+      : `A person already decided about this command as ${id}, so the prompt was cancelled. ${goOn}`;
+
   const tell = (prompt: VisibleHookPrompt, text: string) =>
     notices.post({
       key: prompt.hint.confirmTag,
@@ -103,12 +108,15 @@ export function createAutoDeferral(opts: {
       return;
     }
 
-    const waiting = hint.exactCommand === null ? undefined : store.findPending(prepared.item.command, prepared.item.cwd);
-    if (waiting) {
+    // An earlier try could not be confirmed. A person may have approved or dismissed its entry since then,
+    // while the prompt stayed on screen. Then the prompt goes, and the command is not queued again.
+    const earlier = () => store.list().filter((a) => !a.arming && a.confirmTag === hint.confirmTag && a.paneId === hint.paneId);
+    const known =
+      earlier().find((a) => a.status !== "stale" || a.queuedForRun) ??
+      (hint.exactCommand === null ? undefined : store.findPending(prepared.item.command, prepared.item.cwd));
+    if (known) {
       const res = await cancel(prompt);
-      if (res.delivered) {
-        tell(prompt, `This command already waits for approval as ${waiting.id}, so the prompt was cancelled. ${goOn}`);
-      }
+      if (res.delivered) tell(prompt, alreadyKnown(known));
       return;
     }
 
@@ -120,7 +128,15 @@ export function createAutoDeferral(opts: {
     } catch (err) {
       res = { delivered: false, paneId: hint.paneId, uncertain: true, error: String(err) };
     }
-    if (res.delivered) {
+    // This entry replaces the one of an earlier try, so one prompt never leaves two. But when a person decided
+    // about the earlier one during the cancel, that decision counts and this entry goes.
+    const replaces = res.delivered || res.uncertain === true;
+    const decided = replaces ? earlier().find((a) => a.status !== "stale" || !approvals.discard(a.id)) : undefined;
+    if (decided) {
+      store.remove(id);
+      opts.audit(`Prompt not queued again: it was decided as ${decided.id}`, prompt);
+      if (res.delivered) tell(prompt, alreadyKnown(decided));
+    } else if (res.delivered) {
       store.update(id, { arming: false, updatedAt: clock() });
       opts.audit(`${id} deferred after ${waited}`, prompt);
       approvals.notify(id, `Your command was deferred as ${id} because ${waited}: ${title}. It did not run. ${goOn} You get a note here when it is approved or dismissed.`);
@@ -138,12 +154,6 @@ export function createAutoDeferral(opts: {
       // Somebody answered first, or the prompt changed. Then the command is not ours to keep.
       store.remove(id);
       opts.audit(`Prompt not deferred: ${res.error ?? "it changed"}`, prompt);
-    }
-    // An earlier try that could not be confirmed is replaced, so one prompt never leaves two entries.
-    const replaced = res.delivered || res.uncertain === true;
-    for (const old of store.list()) {
-      const samePrompt = old.id !== id && old.confirmTag === hint.confirmTag && old.paneId === hint.paneId;
-      if (replaced && samePrompt && old.status === "stale") approvals.discard(old.id);
     }
     opts.onChanged();
   };
