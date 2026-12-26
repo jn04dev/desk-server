@@ -80,8 +80,11 @@ function realPath(raw: string): string | null {
 }
 
 /** The folder a delete of `word` empties or removes. Null when `..` climbs out of an unknown folder. */
-function hitFolder(word: string): string | null {
-  const parts = word.split("/");
+function hitFolder(target: string): string | null {
+  const parts = target.split("/");
+  // `x/*/.` is `x/*`.
+  while (parts.length > 1 && /^\.?$/.test(parts[parts.length - 1]!)) parts.pop();
+  const word = parts.join("/") || "/";
   const firstGlob = parts.findIndex((part) => GLOB_RE.test(part));
   if (firstGlob < 0) return word;
   if (parts.slice(firstGlob + 1).includes("..")) return null;
@@ -139,7 +142,8 @@ function nestedScript(name: string, args: ReadonlyArray<string>): string | null 
   if (name === "eval") return args.join(" ");
   if (!SHELLS.has(name)) return null;
   const at = args.findIndex((a) => /^-[a-z]*c[a-z]*$/i.test(a));
-  return at < 0 ? null : args.slice(at + 1).find((a) => !a.startsWith("-")) ?? null;
+  // The word after `-o` is the name of a setting: `bash -c -o errexit '...'`.
+  return at < 0 ? null : args.find((a, i) => i > at && !/^[-+]/.test(a) && !/^[-+][a-z]*o$/i.test(args[i - 1]!)) ?? null;
 }
 
 interface Reading {

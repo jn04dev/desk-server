@@ -142,7 +142,7 @@ export function createApprovalStore(opts: { readonly stateDir?: string; readonly
       fs.renameSync(file, aside);
       const used = [...text.matchAll(/DA-(\d{3,9})/g)].map((m) => Number(m[1]));
       const saved = Number(/"nextNumber"\s*:\s*(\d{1,9})/.exec(text)?.[1] ?? 1);
-      nextNumber = Math.max(saved, 1, ...used.map((n) => n + 1));
+      nextNumber = used.reduce((highest, n) => Math.max(highest, n + 1), Math.max(saved, 1));
       console.warn(`[desk-server] The approvals queue could not be read and was moved to ${aside}: ${String(err)}`);
       return;
     }

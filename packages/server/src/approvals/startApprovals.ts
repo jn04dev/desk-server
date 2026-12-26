@@ -74,7 +74,7 @@ export function startApprovals(opts: {
         agent,
         portKind: "local",
         spaceKey,
-        isPrivate: local,
+        isPrivate: local || hint.isPrivate,
       })
     );
   const autoDeferral = demo

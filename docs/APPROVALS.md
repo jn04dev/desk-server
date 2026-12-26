@@ -29,7 +29,7 @@ In this order, for every command: caller still allowed, built-in hard-deny rules
 
 ## Bulk Approve
 
-`bulkEligible` is an allowlist. It is true only when Desk can read the whole command and every part is a known local action: deleting inside the work folder, `~/scratch` or `/tmp`; showing ordinary project files; and, only in the work folder, local git work, a push of named, non-live branches, package installs, and the package scripts `build`, `test` and `lint`.
+`bulkEligible` is an allowlist. It is true only when Desk can read the whole command and every part is a known local action: deleting inside the work folder, `~/scratch` or `/tmp`; making, moving and copying files there; showing ordinary project files; and, only in the work folder, local git work, a push of named, non-live branches, package installs, and the package scripts `build`, `test` and `lint`.
 
 Not eligible, because the text does not say for certain what happens: a `cd` out of the work folder or before a join other than `&&`, a path with `..`, a glob that is not the last part of a path or not part of a delete, a hidden or key file, git work in another folder than the item's own, and any option that is not in `knownOptions.ts`.
 
@@ -64,5 +64,5 @@ The queue is `~/.desk-v2/deferred-approvals.json` (`0600`, written to a temporar
 
 ## Known limits
 
-- The local port trusts every program on this Mac, as it does for all of Desk. An agent could call the approve route with `curl`. The hard-deny rules refuse to queue such a command, but the guard must refuse it live. They read encoded addresses and `curl` patterns. They cannot see an address that a variable or a script file builds, so such a command goes to a person, who approves it alone.
+- The local port trusts every program on this Mac, as it does for all of Desk. An agent could call the approve route with `curl`. The hard-deny rules refuse to queue such a command, but the guard must refuse it live. They read encoded addresses, `curl` patterns and variables that the command sets itself. They cannot see what `$(...)`, an older variable or a script file produces, so such a command goes to a person, who approves it alone.
 - Between the last look at the screen and the `Esc` there are a few milliseconds in which somebody could answer in Terminal. The `Esc` would then interrupt the Space; it cannot approve anything.

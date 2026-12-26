@@ -4,6 +4,7 @@ import { expandGroups, plainAddresses } from "./addresses.js";
 import { createLinkReader } from "./followLinks.js";
 import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
 import { commandName, joinLines, parseShell, withoutMessages } from "./shellCommands.js";
+import { fillVariables, hidesProgram, nameThisBranch } from "./shellVariables.js";
 import { treeDeleteReason } from "./treeDeletes.js";
 
 /**
@@ -28,6 +29,8 @@ const SELF_APPROVAL = "It would answer or change approvals by itself.";
 const FORCE_OPTION = String.raw`(?:--(?:forc?e?|m[a-z]*)(?:-[a-z-]*)?(?![a-z])|-[a-zA-Z0-9]*f[a-zA-Z0-9]*\b|\+\S)`;
 const FORCE_WORD_RE = new RegExp(`^${FORCE_OPTION}`, "i");
 const FORCE_IN_TEXT_RE = new RegExp(String.raw`\s${FORCE_OPTION}`, "i");
+/** `$(...)` or backticks, also as `looseCommands` leaves them. After `git push` they can be a force option. */
+const GENERATED_RE = /\$\(|`|\$$/;
 
 const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bsupabase\b[^;|&\n]*\bdb\s+push\b/i, "It changes the live database."],
@@ -199,22 +202,34 @@ function forcePushText(text: string): boolean {
 }
 
 /** Reads the words themselves where it can, so a quoted `;` hides nothing and a commit message is no push. */
-function forcePushes(command: string, home: string): boolean {
+function forcePushes(command: string, home: string, nested = 0): boolean {
   const parsed = parseShell(command, home);
   if (!parsed.ok) {
     const long = /\bpush\b/i.test(command) && /(?:^|[\s"'])--(?:forc?e?\b|mi[a-z]*)/i.test(command);
     if (long || forcePushText(command) || forcePushText(command.replace(/["'\\]/g, ""))) return true;
-    // `--{force,x}` is `--force --x`.
-    return plainAddresses(command)?.split("\n").some(forcePushText) ?? true;
+    if (plainAddresses(command)?.split("\n").some(forcePushText) ?? true) return true;
   }
-  return parsed.commands.some((c) => {
-    const words = withoutMessages(c.words);
-    const push = words.indexOf("push", words.findIndex((w) => commandName(w) === "git"));
-    const direct = words.some((w) => commandName(w) === "git") && push > 0;
-    if (direct && words.slice(push + 1).some((w) => FORCE_WORD_RE.test(w))) return true;
-    // A script in quotes can hold quotes of its own.
+  const commands = parsed.ok
+    ? parsed.commands.map((c) => c.words)
+    : [true, false].flatMap((bracesGroup) => looseCommands(nameThisBranch(command), { bracesGroup, comments: true }));
+  return commands.some((all) => {
+    const own = withoutMessages(all);
+    // `--{force,x}` is `--force --x`.
+    const words: string[] = [];
+    for (const word of own) {
+      const expanded = expandGroups(word);
+      if (!expanded) return true;
+      words.push(...expanded);
+    }
+    const git = words.findIndex((w) => commandName(w) === "git");
+    const push = git < 0 ? -1 : words.indexOf("push", git);
+    if (push >= 0 && words.slice(push + 1).some((w) => FORCE_WORD_RE.test(w) || GENERATED_RE.test(w))) return true;
     const text = words.join(" ");
-    return forcePushText(text) || forcePushText(text.replace(/["'\\]/g, ""));
+    if (forcePushText(text) || forcePushText(text.replace(/["'\\]/g, ""))) return true;
+    // A script in quotes can hold quotes of its own.
+    const scripts = own.filter((w) => SCRIPT_RE.test(w));
+    if (scripts.length > 0 && nested >= MAX_NESTED) return true;
+    return scripts.some((script) => forcePushes(script, home, nested + 1));
   });
 }
 
@@ -222,7 +237,14 @@ function forcePushes(command: string, home: string): boolean {
 export function hardDenyReason(input: string, ctx: HardDenyContext): string | null {
   if (input.includes("\0")) return "It contains a hidden control character.";
   // Read as the shell joins the lines, and once more with every line joined, in case Desk misjudged a quote.
-  for (const command of new Set([joinLines(input), input.replace(/\\\r?\n/g, "")])) {
+  const commands = new Set([joinLines(input), input.replace(/\\\r?\n/g, "")]);
+  for (const command of [...commands]) {
+    const filled = fillVariables(command);
+    if (filled === null) return "Its variables stand for too much text to check.";
+    if (hidesProgram(filled)) return "A variable hides which program it runs.";
+    commands.add(filled);
+  }
+  for (const command of commands) {
     const reason = reasonFor(command, ctx);
     if (reason) return reason;
   }
