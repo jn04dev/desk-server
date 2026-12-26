@@ -160,11 +160,14 @@ function commandReason(words: ReadonlyArray<string>, how: Reading, ctx: TreeDele
   for (let i = 0; i < words.length; i++) {
     const args = words.slice(i + 1);
     const fromInput = how.fromInput || names.slice(0, i).some((name) => INPUT_READERS.has(name));
-    // Without the `alias.x=!` of `git -c alias.x='!rm ...'`.
-    const quoted = /\s/.test(words[i]!) && MENTIONS_DELETE_RE.test(words[i]!) ? words[i]!.replace(/^(?:[\w.-]+=)?!?/, "") : null;
-    const script = nestedScript(names[i]!, args) ?? quoted;
+    const word = words[i]!;
+    const quoted = /\s/.test(word) && MENTIONS_DELETE_RE.test(word.replace(/["'\\]/g, ""));
+    // `git -c alias.x='!rm ...'` runs in the top folder of the repository, not in the one the shell is in.
+    const setting = quoted ? /^[\w.-]+=!?|^!/.exec(word) : null;
+    const script = nestedScript(names[i]!, args) ?? (quoted ? word.slice(setting?.[0].length ?? 0) : null);
     if (script !== null) {
-      const reason = how.nested >= MAX_NESTED ? UNKNOWN_TARGET : scriptReason(script, { ...how, fromInput, nested: how.nested + 1 }, ctx);
+      const folders = setting ? null : how.folders;
+      const reason = how.nested >= MAX_NESTED ? UNKNOWN_TARGET : scriptReason(script, { ...how, folders, fromInput, nested: how.nested + 1 }, ctx);
       if (reason) return reason;
       continue;
     }

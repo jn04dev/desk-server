@@ -306,10 +306,11 @@ export function createApprovalService(opts: {
 
   /** Every check between a person's tap and the command. The git check is last, and nothing is awaited after it. */
   const launch = async (id: string, how: { force: boolean; bulk: boolean; caller: ApprovalCaller }): Promise<Launch> => {
-    const stop = (result: Refusal, patch: Partial<Omit<StoredApproval, "id">> = {}): Launch => ({
-      result: { ...result, item: save(id, { queuedForRun: false, ...patch }) },
-      ended: Promise.resolve(),
-    });
+    const stop = (result: Refusal, patch: Partial<Omit<StoredApproval, "id">> = {}): Launch => {
+      const item = save(id, { queuedForRun: false, ...patch });
+      // Access can be withdrawn while a check runs. Then the caller learns nothing about the item.
+      return { result: how.caller.mayAct(id) ? { ...result, item } : lockedOut(), ended: Promise.resolve() };
+    };
     /** Without the item: this caller may not see it any more. */
     const stopLockedOut = (): Launch => {
       if (store.get(id)?.queuedForRun) save(id, { queuedForRun: false });

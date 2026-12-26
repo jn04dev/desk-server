@@ -65,7 +65,13 @@ export function expandGroups(word: string, numbers = word.includes("%")): string
 export function plainAddresses(command: string): string | null {
   const text = command.replace(/["'\\]/g, "");
   // In quotes, `{x y,z}` is one group. Read that way too, next to the reading in which a space ends a word.
-  const joined = text.replace(/\{[^{}]*\}/g, (group) => group.replace(/\s+/g, "_"));
+  let depth = 0;
+  const joined = text.replace(/[{}]|\s+/g, (part) => {
+    if (part === "{") depth++;
+    else if (part === "}") depth = Math.max(0, depth - 1);
+    else if (depth > 0) return "_";
+    return part;
+  });
   const lines = [...new Set([text, joined])].map(plainLines);
   return lines.includes(null) ? null : lines.join("\n");
 }

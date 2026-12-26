@@ -157,6 +157,19 @@ describe("approving one command", () => {
     expect(await q.service.approve(item.id, false, anyone)).toMatchObject({ ok: true });
   });
 
+  it("tells a caller nothing about an item when access was withdrawn during a check", async () => {
+    const q = makeQueue(cleanup);
+    const item = await q.queue("touch a.txt");
+    let access = true;
+    q.setGuard(async () => {
+      access = false;
+      return { kind: "unavailable" };
+    });
+    const refused = await q.service.approve(item.id, false, { mayAct: () => access });
+    expect(refused).toMatchObject({ ok: false, status: 403, locked: true });
+    expect(refused).not.toHaveProperty("item");
+  });
+
   it("stops a command that runs too long, and everything it started", async () => {
     const q = makeQueue(cleanup, { timeoutMs: 300 });
     const item = await q.queue("(sleep 1.5; touch late.txt) & sleep 30");
