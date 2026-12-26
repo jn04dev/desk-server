@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
-import { commandName, GLOB_RE, parseShell, resolveWord } from "./shellCommands.js";
+import { commandName, GLOB_RE, parseShell, resolveWord, splitArgs } from "./shellCommands.js";
 
 /**
  * Finds commands that would delete a whole protected folder (the home folder, the vault, `/`, or any
@@ -102,7 +102,7 @@ function deletesTrees(name: string, args: ReadonlyArray<string>): boolean {
 }
 
 function deleteTargets(name: string, args: ReadonlyArray<string>): ReadonlyArray<string> {
-  if (name !== "find") return args.filter((a) => !a.startsWith("-"));
+  if (name !== "find") return splitArgs(args).targets;
   // The folders of `find` stand before its first test, after options such as `-L`.
   const folders: string[] = [];
   for (const arg of args) {

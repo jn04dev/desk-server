@@ -14,7 +14,7 @@ A Space that asks for permission used to stop until somebody answered. Now Desk 
 
 A hard-denied command is cancelled too, but never queued. When the guard does not answer, or the queue cannot be saved, the prompt stays as it is.
 
-Hard-denied are: force pushes, live database changes, reads of sign-in tokens and keys, calls to Desk's own approval routes, and deletes of a whole protected folder (home, vault, `/`). A recursive delete is also refused when Desk cannot tell what it would hit, for example `rm -rf "$DIR"`, `rm -rf {a,b}` or `cd x; rm -rf *`. The Space is told to name each path in full.
+Hard-denied are: force pushes, `supabase db push`, resets of the linked database, calls to `api.supabase.com`, reads of sign-in tokens and keys, calls to Desk's own approval routes, and deletes of a whole protected folder (home, vault, `/`). A recursive delete is also refused when Desk cannot tell what it would hit, for example `rm -rf "$DIR"`, `rm -rf {a,b}` or `cd x; rm -rf *`. The Space is told to name each path in full.
 
 Only prompts with a confirm tag are deferred, so prompts of agy and prompts that did not come from the guard still wait for an answer.
 
@@ -33,7 +33,7 @@ In this order, for every command: caller still allowed, built-in hard-deny rules
 
 Not eligible, because the text does not say for certain what happens: a `cd` out of the work folder or before a join other than `&&`, a path with `..`, a glob that is not the last part of a path or not part of a delete, a hidden or key file, git work in another folder than the item's own, and any option that is not in `knownOptions.ts`.
 
-Everything else is approved one at a time. Always production: pushes to `main`, `master`, `prod`, `release`, `live` or a version tag, any push without named branches, any push to a repository of `productionOwners`, every `gh pr merge`, and deploy, publish and database tools. `POST /api/approvals/batch` refuses the whole call with `400` if one id is not eligible, and runs nothing.
+Everything else is approved one at a time. Always production: pushes to `main`, `master`, `prod`, `release`, `live` or a version tag, any push without named branches, any push to a repository of `productionOwners`, every `gh pr merge`, and deploy, publish and database tools (`psql` included). A person can still approve these one by one. `POST /api/approvals/batch` refuses the whole call with `400` if one id is not eligible, and runs nothing.
 
 ## API
 

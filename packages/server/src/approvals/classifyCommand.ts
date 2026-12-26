@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { DeferredApprovalCategory } from "@desk-v2/schema";
 import { knownGitOptions, knownToolOptions } from "./knownOptions.js";
-import { commandName, GLOB_RE, isInside, parseShell, resolveWord, stepsUp } from "./shellCommands.js";
+import { commandName, GLOB_RE, isInside, parseShell, resolveWord, splitArgs, stepsUp } from "./shellCommands.js";
 
 /**
  * Decides whether a queued command may be part of a Bulk Approve. This is an allowlist: a command is
@@ -59,6 +59,7 @@ const READ_OPTION_RE = /^-(?:[nciLlvEFqwoh]+|[nc]?\d+)$/;
 /** Hidden files and key files often hold tokens. */
 const PRIVATE_FILE_RE = /(?:^|\/)\.[^./]|\.key$/i;
 const DELETES = new Set(["rm", "rmdir", "unlink", "trash"]);
+const DELETE_OPTION_RE = /^-[rRfvdiI]+$/;
 const FILE_ACTIONS = new Set(["mkdir", "touch", "mv", "cp"]);
 const FILE_ACTION_OPTIONS = new Set(["-p", "-v", "-n", "-f"]);
 const LOCAL_TOOLS = new Set(["tsc", "vitest", "jest", "eslint", "prettier", "pytest", "ruff"]);
@@ -115,14 +116,14 @@ function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: Classif
   if (!name) return OTHER;
   if (READ_ONLY.has(name)) return "neutral";
 
-  const options = args.filter((a) => a.startsWith("-"));
-  const targets = args.filter((a) => !a.startsWith("-"));
+  const { options, targets } = splitArgs(args);
   if (READS_FILES.has(name)) {
     const plain = options.every((o) => READ_OPTION_RE.test(o));
     return plain && targets.every((t) => !isPrivateFile(t, place) && isSafeTarget(t, place)) ? "neutral" : OTHER;
   }
   if (DELETES.has(name)) {
-    return targets.length > 0 && targets.every((t) => isSafeTarget(t, place, true)) ? safe("cleanup") : alone("cleanup");
+    const known = targets.length > 0 && options.every((o) => DELETE_OPTION_RE.test(o));
+    return known && targets.every((t) => isSafeTarget(t, place, true)) ? safe("cleanup") : alone("cleanup");
   }
   if (FILE_ACTIONS.has(name)) {
     const last = targets[targets.length - 1] ?? "";
@@ -139,7 +140,8 @@ function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: Classif
   // From here on the words themselves say what is reached, so any hint of live work decides.
   if (words.some((w) => PRODUCTION_WORD_RE.test(w))) return PRODUCTION;
   if (args.some((a) => a.includes("://") || a.startsWith("git+") || a.startsWith("git@"))) return OTHER;
-  if (!place.inProject || !knownToolOptions(options) || targets.some((t) => path.isAbsolute(t) || stepsUp(t))) return OTHER;
+  // `npm test -- --x` hands `--x` on to the script, so every word that looks like an option counts as one.
+  if (!place.inProject || !knownToolOptions(args.filter((a) => a.startsWith("-"))) || targets.some((t) => path.isAbsolute(t) || stepsUp(t))) return OTHER;
   const action = args[0] ?? "";
   if (PACKAGE_MANAGERS.has(name)) {
     if (INSTALL_ACTIONS.has(action)) return safe("install");

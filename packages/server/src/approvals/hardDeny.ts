@@ -53,6 +53,8 @@ const SEALED_PATHS: ReadonlyArray<RegExp> = [
   /\b(?:credentials|auth|service[-_]account)\.(?:json|toml|ya?ml|db)(?![\w.-])/i,
   /\.(?:cargo|gem|terraform\.d)\/credentials/i,
   /\w\.(?:pem|p12|pfx|p8|jks|keystore)\b/i,
+  // `server.key`, but not `.data.key` in a `jq` filter.
+  /(?<![\w.-])[\w-]+\.key(?![\w.-])/i,
   /\bid_(?:rsa|ed25519|ecdsa)\b(?!\.pub)/i,
   /\.desk\/web\/key\b/i,
 ];

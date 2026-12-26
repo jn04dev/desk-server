@@ -126,6 +126,7 @@ describe("hard-deny rules of the approvals queue", () => {
     "cat ~/.claude/.credentials.json",
     "cat ~/.cargo/credentials.toml",
     "cat certs/server.pem",
+    "cat /tmp/private.key",
     // The shell joins lines only at a backslash that is not escaped, quoted or in a comment.
     "echo a\\\\\nrm -rf ~",
     "echo 'a\\\n'; cd ~ && rm -rf *",
@@ -210,6 +211,7 @@ describe("hard-deny rules of the approvals queue", () => {
     "rm -rf dist; echo $(date)",
     "echo $USER # don't worry",
     "cat src/auth.ts",
+    "jq .data.key package.json",
   ])("lets %s through to a person", (command) => {
     expect(deny(command)).toBeNull();
   });
@@ -391,11 +393,16 @@ describe("bulk eligibility", () => {
     "mv server.key notes.txt",
     "git mv .secrets notes.txt",
     "git show HEAD:.secrets",
+    // After `--` a name may begin with `-`.
+    "rm -rf dist -- -x/../../outside",
+    "rm --one-file-system -r dist",
+    "npm test -- --outputFile=/opt/x",
   ])("%s needs its own approval", (command) => {
     expect(classify(command).bulkEligible).toBe(false);
   });
 
   it("never trusts a whole home folder as a work folder", () => {
+    expect(classify("rm -rf /tmp/ok -- -foo", home).bulkEligible).toBe(false);
     expect(classify("rm -rf Code", home).bulkEligible).toBe(false);
     expect(classify("npm install", home).bulkEligible).toBe(false);
     expect(classify("rm -rf Code", "/users/ALICE").bulkEligible).toBe(false);
@@ -431,6 +438,7 @@ describe("what a person reads", () => {
         "Installs the project's packages with pnpm, then pushes main to origin. It starts in ~/Code/garage and moves to app. This can change something live, so approve it on its own.",
     });
     expect(say("for x in a; do rm $x; done", "other").plainSummary).toMatch(/Desk cannot tell in full what it does/);
+    expect(say("rm -rf dist -- -old")).toMatchObject({ title: "rm dist -old", plainSummary: expect.stringMatching(/^Deletes dist, -old\./) });
     expect(say(`rm ${"x".repeat(300)}`).title.length).toBeLessThanOrEqual(72);
   });
 });

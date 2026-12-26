@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { DeferredApprovalCategory } from "@desk-v2/schema";
-import { commandName, parseShell } from "./shellCommands.js";
+import { commandName, parseShell, splitArgs } from "./shellCommands.js";
 
 /**
  * The words a person reads before approving. They are made from the command itself, never from what an
@@ -21,7 +21,7 @@ function listOf(items: ReadonlyArray<string>): string {
 function describeOne(words: ReadonlyArray<string>): { readonly title: string; readonly action: string } {
   const name = commandName(words[0]!) ?? path.basename(words[0]!);
   const args = words.slice(1);
-  const plain = args.filter((a) => !a.startsWith("-"));
+  const plain = splitArgs(args).targets;
   const whole = { title: oneLine([name, ...args].join(" ")), action: `Runs ${name}` };
   if (["rm", "rmdir", "unlink", "trash"].includes(name) && plain.length > 0) {
     return { title: `${name} ${plain.join(" ")}`, action: `Deletes ${listOf(plain)}` };

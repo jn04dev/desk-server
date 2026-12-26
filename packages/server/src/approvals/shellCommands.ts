@@ -175,6 +175,19 @@ export function resolveWord(word: string, cwd: string): string {
   return path.resolve(cwd, word);
 }
 
+/** Splits the arguments of a file command. After `--` every word is a target, also one that begins with `-`. */
+export function splitArgs(args: ReadonlyArray<string>): {
+  readonly options: ReadonlyArray<string>;
+  readonly targets: ReadonlyArray<string>;
+} {
+  const end = args.indexOf("--");
+  const before = end < 0 ? args : args.slice(0, end);
+  return {
+    options: before.filter((a) => a.startsWith("-")),
+    targets: [...before.filter((a) => !a.startsWith("-")), ...(end < 0 ? [] : args.slice(end + 1))],
+  };
+}
+
 /** After a link or a glob, `..` leads somewhere else than the text says. */
 export const stepsUp = (word: string): boolean => word.split("/").includes("..");
 
