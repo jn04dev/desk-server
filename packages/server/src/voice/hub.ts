@@ -243,7 +243,8 @@ export function makeVoiceService(opts: {
    */
   const endLostSession = async (sessionId: string, origin: string, portKind: PortKind): Promise<void> => {
     const session = sessions.get(sessionId);
-    if (session?.origin === origin && session.portKind === portKind) {
+    if (session) {
+      if (session.origin !== origin || session.portKind !== portKind) return;
       await session.closeAsync(1000, "resumed on a new connection");
     }
     // The server may have noticed the drop itself and be hanging up already: wait until the Mac is free again.

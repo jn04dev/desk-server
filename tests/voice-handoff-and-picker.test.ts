@@ -170,6 +170,27 @@ describe("reconnecting a call after the network changed (JND-168)", () => {
     expect(hungUp).toBe(true);
   });
 
+  it("does not hang up the Mac for a call that belongs to the other port", async () => {
+    const native: VoiceConfig = {
+      ...geminiVoiceTestConfig(),
+      engine: "native_cli",
+      nativeCli: defaultNativeCliConfig(),
+    };
+    const controller = createNativeCliController({ stateDir: "/tmp/desk-v2-unused", nativeCfg: native.nativeCli! });
+    const { post, attach } = setup(native, controller);
+    const first = await post();
+    const call = (await attach(first.ticket))!;
+    let hungUp = false;
+    await controller.acquire(first.sessionId, "phone", async () => {
+      hungUp = true;
+    });
+    await post({ resumeSessionId: first.sessionId }, "phone", "local");
+    expect(hungUp).toBe(false);
+    expect(call.socket.closedWith).toBeNull();
+    await post({ resumeSessionId: first.sessionId });
+    expect(hungUp).toBe(true);
+  });
+
   it("answers a ping with the id it carried, and an old client's ping without one", async () => {
     const { post, attach } = setup();
     const { socket, send } = (await attach((await post()).ticket))!;

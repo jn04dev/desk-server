@@ -130,6 +130,8 @@ describe("Gemini Live turn playout (JND-168)", () => {
     toolCall();
     vi.advanceTimersByTime(openStallMs - 100);
     g.engine.sendToolResult("c1", "list_spaces", { ok: true });
+    vi.advanceTimersByTime(openStallMs - 100); // the model gets as long again to go on
+    expect(g.states()).not.toContain("listening");
     g.audio(500);
     expect(g.states()).not.toContain("listening");
 

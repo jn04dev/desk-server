@@ -62,7 +62,6 @@ export class TurnPlayout {
   private playoutEndsAtMs = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private timerGen = 0;
-  private timerDueAtMs = 0;
 
   constructor(
     private readonly events: TurnPlayoutEvents,
@@ -119,10 +118,10 @@ export class TurnPlayout {
     this.events.onSpeaking(this.stamp());
   }
 
-  /** A tool call or its result: the model is about to continue, so an older deadline must not act. */
+  /** A tool call or its result: the model is about to continue, so its silence is counted from now. */
   continueTurn(): void {
-    if (this.closed || !this.timer) return;
-    this.armTimerAt(this.timerDueAtMs);
+    if (this.closed || !this.speaking || !this.generating) return;
+    this.armTimer(this.timing.openStallMs);
   }
 
   /** The model itself cut the turn off. */
@@ -187,17 +186,13 @@ export class TurnPlayout {
 
   private armTimer(graceMs: number): void {
     const now = this.clock();
-    this.armTimerAt(Math.min(Math.max(this.playoutEndsAtMs, now) + graceMs, now + this.timing.maxHoldMs));
-  }
-
-  private armTimerAt(dueAtMs: number): void {
+    const dueAtMs = Math.min(Math.max(this.playoutEndsAtMs, now) + graceMs, now + this.timing.maxHoldMs);
     this.cancelTimer();
     const gen = this.timerGen;
-    this.timerDueAtMs = dueAtMs;
     this.timer = setTimeout(() => {
       if (gen !== this.timerGen) return;
       this.finish();
-    }, Math.max(0, dueAtMs - this.clock()));
+    }, dueAtMs - now);
   }
 
   private cancelTimer(): void {
