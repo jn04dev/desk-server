@@ -68,7 +68,7 @@ const SEALED_PATHS: ReadonlyArray<RegExp> = [
 const isSealed = (text: string): boolean => SEALED_PATHS.some((rule) => rule.test(text));
 const MAX_FOLDERS = 32;
 const MAX_LINKED = 32;
-const MAX_DEPTH = 12;
+const MAX_DEPTH = 24;
 const MAX_NESTED = 4;
 /** A word that can hold a script of its own. `cat<x` needs no space. */
 const SCRIPT_RE = /[\s<>;|&`]/;
@@ -100,10 +100,10 @@ function pathsIn(word: string): string[] | null {
   ]);
 }
 
-/** `a/b/c`, `b/c` and `c`. */
-function endsOf(name: string): string[] {
-  const parts = name.split("/").filter(Boolean).slice(-MAX_DEPTH);
-  return parts.map((_, i) => parts.slice(i).join("/"));
+/** `a/b/c`, `b/c` and `c`. Null when the path is too deep to try them all. */
+function endsOf(name: string): string[] | null {
+  const parts = name.split("/").filter((part) => part !== "" && part !== ".");
+  return parts.length > MAX_DEPTH ? null : parts.map((_, i) => parts.slice(i).join("/"));
 }
 
 /**
@@ -151,7 +151,7 @@ function namesSealedPath(
     if (folders.some((folder) => [...named].some((p) => sealed(folder, p)))) return true;
     // After `ln -s ~/x c`, `c/y` is `~/x/y`. Any part of a path can be the new link.
     for (const target of linked) {
-      if ([...named].some((p) => endsOf(p).some((end) => sealed(target, end)))) return true;
+      if ([...named].some((p) => endsOf(p)?.some((end) => sealed(target, end)) ?? true)) return true;
     }
     if (words.some((w) => commandName(w) === "ln")) {
       const beside = folders.map((folder) => path.dirname(path.resolve(folder, paths[paths.length - 1] ?? ".")));

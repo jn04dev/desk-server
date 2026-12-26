@@ -27,7 +27,7 @@ function describeOne(words: ReadonlyArray<string>): { readonly title: string; re
   const plain = FILE_COMMANDS.has(name) ? splitArgs(args).targets : args.filter((a) => !a.startsWith("-"));
   const whole = { title: oneLine([name, ...args].join(" ")), action: `Runs ${name}` };
   if (DELETES.has(name) && plain.length > 0) {
-    return { title: `${name} ${plain.join(" ")}`, action: `Deletes ${listOf(plain)}` };
+    return { title: oneLine(`${name} ${plain.join(" ")}`), action: `Deletes ${listOf(plain)}` };
   }
   if (name === "mv" && plain.length > 1) return { ...whole, action: `Moves ${listOf(plain.slice(0, -1))} to ${plain[plain.length - 1]}` };
   if (name === "cp" && plain.length > 1) return { ...whole, action: `Copies ${listOf(plain.slice(0, -1))} to ${plain[plain.length - 1]}` };

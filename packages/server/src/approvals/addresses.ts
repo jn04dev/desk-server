@@ -64,7 +64,15 @@ export function expandGroups(word: string, numbers = word.includes("%")): string
  */
 export function plainAddresses(command: string): string | null {
   const lines: string[] = [];
-  for (const part of command.replace(/["'\\]/g, "").split(/[;|&\n]/)) {
+  const text = command.replace(/["'\\]/g, "");
+  // Whole words first: in quotes, `;`, `|` and `&` are part of the address.
+  for (const word of text.split(/\s+/)) {
+    if (!/[;|&]/.test(word)) continue;
+    const expanded = expandGroups(word);
+    if (!expanded) return null;
+    for (const w of expanded) lines.push(decode(w), plainPath(decode(w.split(/[?#]/)[0]!)));
+  }
+  for (const part of text.split(/[;|&\n]/)) {
     const words: string[] = [];
     for (const word of part.split(/\s+/)) {
       const expanded = expandGroups(word);

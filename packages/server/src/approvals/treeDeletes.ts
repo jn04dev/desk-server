@@ -121,6 +121,8 @@ function findFolders(args: ReadonlyArray<string>): ReadonlyArray<string> {
     // `-f` takes a folder, also without a space: `find -f/tmp`.
     const joined = /^-[HLPEXdsx]*f(.+)$/s.exec(arg);
     if (joined) {
+      // GNU `find` reads `-fstype` as a test, and then searches the folder it is in.
+      if (folders.length === 0) folders.push(".");
       folders.push(joined[1]!);
       continue;
     }
@@ -263,8 +265,8 @@ function scriptReason(command: string, how: Reading, ctx: TreeDeleteContext): st
 export function treeDeleteReason(command: string, folders: Folders, ctx: TreeDeleteContext): string | null {
   const bare = command.replace(/["'\\]/g, "");
   const link = bare.search(/\bln\b/);
-  // In a loop or a function the text does not show what runs first.
-  const inOrder = parseShell(command, ctx.home).ok;
+  // In a loop, a function or a script inside the command the text does not show what runs first.
+  const inOrder = parseShell(command, ctx.home).ok && !/\b(?:[a-z]*sh|eval)\b/.test(bare);
   const afterLink = link >= 0 && (!inOrder || /\b(?:rm|find|trash)\b/.test(bare.slice(link)));
   return scriptReason(command, { folders, fromInput: false, afterLink, nested: 0 }, ctx);
 }

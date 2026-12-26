@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import { DeskSnapshot, type ApprovalMutationResponse } from "@desk-v2/schema";
 import {
@@ -18,6 +18,7 @@ import {
   type DeskConfig,
   type DeskServerHandle,
 } from "@desk-v2/server";
+import type { AutoDeferral, VisibleHookPrompt } from "../packages/server/src/approvals/autoDeferral.js";
 import { runDeskDeferApproval } from "../packages/server/src/cli/deskDeferApproval.js";
 import { makeQueue } from "./support/approvalsKit.js";
 import { listen, until, type Cleanup } from "./support/deskOverHerdr.js";
@@ -28,7 +29,7 @@ afterEach(async () => {
 });
 
 /** Both listeners in one process, with a real queue. The remote one starts locked. */
-async function startPair() {
+async function startPair(over: { prompts?: ReadonlyArray<VisibleHookPrompt>; autoDeferral?: AutoDeferral } = {}) {
   const q = makeQueue(cleanup);
   const fixture = buildDemoFixture();
   const cfg: DeskConfig = {
@@ -62,11 +63,18 @@ async function startPair() {
     cfg,
     guard: makeSecurityGuard({ localPort: 0, devOrigins: [], tailnet: cfg.tailnet }),
     store,
-    herdr,
+    herdr: over.prompts
+      ? {
+          ...herdr,
+          readSnapshot: (counts: Parameters<typeof herdr.readSnapshot>[0]) =>
+            Effect.map(herdr.readSnapshot(counts), (snap) => ({ ...snap, hookPrompts: over.prompts })),
+        }
+      : herdr,
     askJake,
     rollover: makeRolloverAdapter({ seatsDir: q.dir, store, fixtureMode: true }),
     voice,
     approvals: q.service,
+    ...(over.autoDeferral ? { autoDeferral: over.autoDeferral } : {}),
   };
   local = createDeskServer({ ...deps, onSnapshot: (s) => remote.pushExternalSnapshot(s) }, { portKind: "local", pollMs: 0 });
   const remote: DeskServerHandle = createDeskServer(deps, { portKind: "remote", pollMs: 0 });
@@ -110,6 +118,39 @@ async function startPair() {
 }
 
 describe("approvals over HTTP", () => {
+  it("hands every prompt that Herdr sees to the auto-deferral", async () => {
+    const prompt: VisibleHookPrompt = {
+      hint: {
+        confirmTag: "abc123",
+        paneId: "w1A:p1",
+        workspaceId: "w1A",
+        toolName: "Bash",
+        command: "rm -rf dist",
+        exactCommand: "rm -rf dist",
+        reason: "Confirmation required: rm",
+        cwd: "/tmp",
+        isPrivate: false,
+        app: "claude",
+        createdAt: 0,
+        filePath: "",
+      },
+      fingerprint: "f1",
+      agent: "claude",
+      spaceId: "w1A",
+      spaceKey: "garage",
+      spaceLabel: "GARAGE",
+      local: false,
+    };
+    const seen: Array<ReadonlyArray<VisibleHookPrompt>> = [];
+    const autoDeferral: AutoDeferral = { observe: (prompts) => void seen.push(prompts), settled: async () => {}, close: async () => {} };
+    const p = await startPair({ prompts: [prompt], autoDeferral });
+    const before = seen.length;
+    await p.local.refreshSnapshot();
+    expect(before).toBeGreaterThan(0);
+    expect(seen.length).toBeGreaterThan(before);
+    expect(seen.every((prompts) => prompts[0] === prompt)).toBe(true);
+  });
+
   it("queues on the local port, runs a single approval and shows the outcome in the snapshot", async () => {
     const p = await startPair();
     const pane = p.spaces.find((s) => !s.local && s.panes.length > 0)!.panes[0]!;
