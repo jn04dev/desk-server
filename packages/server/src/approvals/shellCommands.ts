@@ -93,6 +93,7 @@ export function parseShell(command: string, homeDir = os.homedir()): ParsedShell
     } else if (ch === "&") {
       const redirect = HARMLESS_BOTH_REDIRECT_RE.exec(command.slice(i));
       if (redirect) {
+        if (inWord && !quoted && /^\d+$/.test(word)) return no("an unusual redirect");
         endWord();
         i += redirect[0].length - 1;
       } else if (next === "&") {
@@ -106,7 +107,10 @@ export function parseShell(command: string, homeDir = os.homedir()): ParsedShell
     } else if (ch === ">") {
       const redirect = HARMLESS_REDIRECT_RE.exec(command.slice(i));
       if (!redirect) return no("a redirect into a file");
-      if (inWord && !quoted && /^[012]$/.test(word)) {
+      // In `cd 3>/dev/null` the 3 belongs to the redirect, and `cd` goes to the home folder. Shells do not
+      // agree on longer numbers.
+      if (inWord && !quoted && /^\d+$/.test(word)) {
+        if (word.length > 1) return no("an unusual redirect");
         word = "";
         inWord = false;
       }

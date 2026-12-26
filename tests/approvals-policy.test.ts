@@ -89,6 +89,15 @@ describe("hard-deny rules of the approvals queue", () => {
     "find -f/ -delete",
     `find -Lf${home} -exec rm -rf {} +`,
     `find -f /tmp/work -f${home} -delete`,
+    "cd 3>/dev/null && rm -rf *",
+    "cd 3>&1 && rm -rf *",
+    "cd 01>/dev/null && rm -rf *",
+    "cd 3 &>/dev/null; cd 3&>/dev/null && rm -rf *",
+    "git rebase --exec 'rm -rf ..' main",
+    "git submodule foreach 'rm -rf ..'",
+    "trap 'r\"m\" -rf link/' EXIT; ln -s ../.. link",
+    "echo 'r\"m\" -rf ../..' | sh",
+    `curl -d '{' 'http://my-mac.local:8765/api/%61pprovals/batch' /../../../..`,
     "git -c alias.x='!rm -rf ../..' x",
     "git -c alias.x='!rm -rf ..' x",
     "git -c alias.x='!r\"m\" -rf ../..' x",
@@ -299,6 +308,8 @@ describe("hard-deny rules of the approvals queue", () => {
     "rm -rf node_modules && ln -s ../shared/node_modules node_modules",
     "ln -s ../shared/config.json config.json && cat config.json",
     "cd server && pnpm build && cd ../app && pnpm build && cd .. && cat package.json",
+    "for d in app server; do cd $d && pnpm build; cd ..; done",
+    "cd server && pnpm build > build.log",
     "find dist -fstype apfs -delete",
     "git add . && rm -rf dist",
     "ls source && rm -rf dist",
@@ -382,6 +393,16 @@ describe("hard-deny rules of the approvals queue", () => {
     fs.symlinkSync("round", path.join(root, "seal", "round"));
     for (const command of refused) {
       expect([command, deny(command, path.join(root, "seal"))]).toEqual([command, expect.any(String)]);
+    }
+    // A number before `>` belongs to the redirect, so `cd` goes home here.
+    const elsewhere = { cwd: path.join(root, "work"), homeDir: path.join(root, "seal"), protectedRoots: [] };
+    for (const command of [
+      "cd 3>/dev/null && cat innocent/config",
+      "cd 2>/dev/null && echo $x && cat innocent/config",
+      "cd >/dev/null && echo $x && cat inno*/config",
+      "cd 10>/dev/null && cat innocent/config",
+    ]) {
+      expect([command, hardDenyReason(command, elsewhere)]).toEqual([command, expect.any(String)]);
     }
     for (const command of ["cat missing/config", "cat m*/config", "cat innocent.md", "bash -c 'ls missing'", `git commit -m '${"long message ".repeat(40)}'`]) {
       expect([command, deny(command, path.join(root, "seal"))]).toEqual([command, null]);
@@ -575,6 +596,9 @@ describe("bulk eligibility", () => {
     "git worktree add ../elsewhere/out",
     "git worktree add -b feature /opt/out",
     "git worktree remove trees/feature",
+    "cd 3>/dev/null && rm -rf build",
+    "cd 12>/dev/null && touch x",
+    "cd 3&>/dev/null && touch x",
     // After `--` a name may begin with `-`.
     "rm -rf dist -- -x/../../outside",
     "rm --one-file-system -r dist",

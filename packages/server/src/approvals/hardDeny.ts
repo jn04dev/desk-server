@@ -162,17 +162,21 @@ function namesSealedPath(
     const scripts = nested < MAX_NESTED ? paths.filter((p) => SCRIPT_RE.test(p)) : [];
     if (scripts.some((script) => namesSealedPath(script, folders, home, nested + 1, linksOf, linked))) return true;
     const change = paths.findIndex((p) => FOLDER_CHANGES.has(p));
-    const to = change < 0 ? undefined : paths[change + 1] ?? home;
-    if (to === undefined) continue;
-    if (folders.some((folder) => sealed(folder, to))) return true;
+    if (change < 0) continue;
+    // In text that Desk only half understands, a word after `cd` can be part of a redirect: `cd 2>/dev/null`
+    // goes to the home folder.
+    const ways = parsed.ok ? [paths[change + 1] ?? home] : [home, ...paths.slice(change + 1)];
+    if (folders.some((folder) => ways.some((to) => sealed(folder, to)))) return true;
     // `cd -P` goes to the real folder behind a link, and a later `cd ..` starts from there.
     let reached: string[];
     try {
-      reached = folders.flatMap((folder) => [
-        path.resolve(folder, to),
-        ...linksOf(path.resolve(folder, to)),
-        ...linksOf(path.isAbsolute(to) ? to : `${folder}/${to}`),
-      ]);
+      reached = folders.flatMap((folder) =>
+        ways.flatMap((to) => [
+          path.resolve(folder, to),
+          ...linksOf(path.resolve(folder, to)),
+          ...linksOf(path.isAbsolute(to) ? to : `${folder}/${to}`),
+        ])
+      );
     } catch {
       return true;
     }

@@ -65,15 +65,26 @@ export function expandGroups(word: string, numbers = word.includes("%")): string
 export function plainAddresses(command: string): string | null {
   const text = command.replace(/["'\\]/g, "");
   // In quotes, `{x y,z}` is one group. Read that way too, next to the reading in which a space ends a word.
-  let depth = 0;
-  const joined = text.replace(/[{}]|\s+/g, (part) => {
-    if (part === "{") depth++;
-    else if (part === "}") depth = Math.max(0, depth - 1);
-    else if (depth > 0) return "_";
-    return part;
-  });
-  const lines = [...new Set([text, joined])].map(plainLines);
+  const inner = text.replace(/\{[^{}]*\}/g, (group) => group.replace(/\s+/g, "_"));
+  const lines = [...new Set([text, inner, joinGroups(text)])].map(plainLines);
   return lines.includes(null) ? null : lines.join("\n");
+}
+
+/** Closes the spaces between every pair of braces. A brace without a partner changes nothing. */
+function joinGroups(text: string): string {
+  const open: number[] = [];
+  const pairs = new Map<number, number>();
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "{") open.push(i);
+    else if (text[i] === "}" && open.length > 0) pairs.set(open.pop()!, i);
+  }
+  let end = -1;
+  let result = "";
+  for (let i = 0; i < text.length; i++) {
+    end = Math.max(end, pairs.get(i) ?? -1);
+    result += i < end && /\s/.test(text[i]!) ? "_" : text[i]!;
+  }
+  return result;
 }
 
 function plainLines(text: string): string | null {

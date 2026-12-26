@@ -24,7 +24,9 @@ const STARTERS = new Set([
 const RUNS_HERE = new Set(["eval", "source", "."]);
 const INPUT_READERS =new Set(["xargs", "parallel"]);
 const DELETERS = new Set(["rm", "find", "trash"]);
-const MENTIONS_DELETE_RE = /\b(?:rm|find|trash)\s/;
+/** Shell text without quotes, so that `r"m"` reads as `rm`. */
+const bareOf = (text: string): string => text.replace(/["'\\]/g, "");
+const mentionsDelete = (text: string): boolean => /\b(?:rm|find|trash)\s/.test(bareOf(text));
 const MAX_FOLDERS = 16;
 const MAX_NESTED = 4;
 /** More deletes than this in one command is nothing a person can review. */
@@ -161,12 +163,13 @@ function commandReason(words: ReadonlyArray<string>, how: Reading, ctx: TreeDele
     const args = words.slice(i + 1);
     const fromInput = how.fromInput || names.slice(0, i).some((name) => INPUT_READERS.has(name));
     const word = words[i]!;
-    const quoted = /\s/.test(word) && MENTIONS_DELETE_RE.test(word.replace(/["'\\]/g, ""));
-    // `git -c alias.x='!rm ...'` runs in the top folder of the repository, not in the one the shell is in.
+    const quoted = /\s/.test(word) && mentionsDelete(word);
+    // `git -c alias.x='!rm ...'` and `git rebase --exec 'rm ...'` run in the top folder of the repository, not
+    // in the one the shell is in.
     const setting = quoted ? /^[\w.-]+=!?|^!/.exec(word) : null;
     const script = nestedScript(names[i]!, args) ?? (quoted ? word.slice(setting?.[0].length ?? 0) : null);
     if (script !== null) {
-      const folders = setting ? null : how.folders;
+      const folders = setting || names.slice(0, i).includes("git") ? null : how.folders;
       const reason = how.nested >= MAX_NESTED ? UNKNOWN_TARGET : scriptReason(script, { ...how, folders, fromInput, nested: how.nested + 1 }, ctx);
       if (reason) return reason;
       continue;
@@ -245,7 +248,7 @@ function scriptReason(command: string, how: Reading, ctx: TreeDeleteContext): st
   if (!parsed.ok) return unreadableReason(command, how, ctx);
   // `echo '...' | sh` runs text that another command writes.
   const readsScript = parsed.commands.some(({ words }) => SHELLS.has(nameOf(words[0]!)) && words.slice(1).every((w) => w.startsWith("-")));
-  if (readsScript && MENTIONS_DELETE_RE.test(command)) return UNKNOWN_TARGET;
+  if (readsScript && mentionsDelete(command)) return UNKNOWN_TARGET;
   // After `cd x && ...` the shell is in `x`. With any other join the `cd` may have failed or been skipped.
   const certain = parsed.joins.every((join) => join === "&&");
   let here = how.folders;
@@ -268,11 +271,11 @@ function scriptReason(command: string, how: Reading, ctx: TreeDeleteContext): st
 
 /** Returns why a command that deletes whole folders is refused, or null. */
 export function treeDeleteReason(command: string, folders: Folders, ctx: TreeDeleteContext): string | null {
-  const bare = command.replace(/["'\\]/g, "");
-  const link = bare.search(/\bln\b/);
+  const bare = bareOf(command);
+  const link= bare.search(/\bln\b/);
   // In a loop, a function or a script inside the command the text does not show what runs first.
   const parsed = parseShell(command, ctx.home);
-  const holdsScript = (word: string): boolean => /\s/.test(word) && /\b(?:rm|find|trash|ln)\b/.test(word);
+  const holdsScript = (word: string): boolean => /\s/.test(word) && /\b(?:rm|find|trash|ln)\b/.test(bareOf(word));
   const inOrder = parsed.ok && !/\b(?:[a-z]*sh|eval)\b/.test(bare) && !parsed.commands.some((c) => c.words.some(holdsScript));
   const afterLink = link >= 0 && (!inOrder || /\b(?:rm|find|trash)\b/.test(bare.slice(link)));
   return scriptReason(command, { folders, fromInput: false, afterLink, nested: 0 }, ctx);
