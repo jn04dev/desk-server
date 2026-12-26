@@ -33,9 +33,11 @@ function choices(group: string, numbers: boolean): string[] | null {
   return Array.from({ length: high - low + 1 }, (_, i) => String.fromCharCode(low + i));
 }
 
-/** Every word that the groups in it can make, for `curl` and for the shell. Null when there are too many. */
-export function expandGroups(word: string): string[] | null {
-  const numbers = word.includes("%");
+/**
+ * Every word that the groups in it can make, for `curl` and for the shell. Null when there are too many.
+ * Without `numbers`, a range such as `[1-500]` counts as its first number only.
+ */
+export function expandGroups(word: string, numbers = word.includes("%")): string[] | null {
   const done: string[] = [];
   let open = [word];
   while (open.length > 0) {
@@ -61,16 +63,18 @@ export function expandGroups(word: string): string[] | null {
  * The order is that of `curl`: first the groups, then the path without the query, then the codes.
  */
 export function plainAddresses(command: string): string | null {
-  const result: string[] = [];
-  for (const word of command.replace(/["'\\]/g, "").split(/\s+/)) {
-    const words = expandGroups(word);
-    if (!words) return null;
-    for (const w of words) {
-      // Also as it stands, so that a plain path can only add a match and never hide one.
-      result.push(decode(w));
-      if (w.includes("/")) result.push(plainPath(decode(w.split(/[?#]/)[0]!)));
+  const lines: string[] = [];
+  for (const part of command.replace(/["'\\]/g, "").split(/[;|&\n]/)) {
+    const words: string[] = [];
+    for (const word of part.split(/\s+/)) {
+      const expanded = expandGroups(word);
+      if (!expanded) return null;
+      words.push(...expanded);
     }
+    // The words of one command stay together, for rules such as `db push`. Plain paths come on lines of
+    // their own, so they can only add a match and never hide one.
+    lines.push(words.map(decode).join(" "));
+    for (const w of words) if (w.includes("/")) lines.push(plainPath(decode(w.split(/[?#]/)[0]!)));
   }
-  // One line for each, because rules for several words must not see words of two commands as one.
-  return result.join("\n");
+  return lines.join("\n");
 }

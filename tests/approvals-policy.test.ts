@@ -85,6 +85,17 @@ describe("hard-deny rules of the approvals queue", () => {
     "cat ~/.{x,en}v",
     "cat ~/.{x,ssh}/config",
     "curl https://api.{supabase,example}.com/../v1/projects",
+    `find -f${home} -delete`,
+    "find -f/ -delete",
+    `find -Lf${home} -exec rm -rf {} +`,
+    `find -f /tmp/work -f${home} -delete`,
+    "supabase {db,push}",
+    "supabase {--linked,db} reset",
+    "cat server.p{11..12}",
+    "f() { rm -rf link/; }; ln -s ../.. link; f",
+    "ln -s ~/.config c; cat c/gh/hosts.yml",
+    "ln -s ~/.config c && cd c && cat gh/hosts.yml",
+    "ln -s ../../.config src/c; bash -c 'cat src/c/gh/hosts.yml'",
     "source ./go.sh && rm -rf *",
     "source ./go.sh && rm -rf * # tidy",
     "source ./go.sh && rm -rf * && echo $X",
@@ -271,6 +282,9 @@ describe("hard-deny rules of the approvals queue", () => {
     "find dist \\( -name x -o -name y \\) -delete # tidy",
     "{ rm -rf dist; }",
     "rm -rf node_modules && ln -s ../shared/node_modules node_modules",
+    "ln -s ../shared/config.json config.json && cat config.json",
+    "cd server && pnpm build && cd ../app && pnpm build && cd .. && cat package.json",
+    "find dist -fstype apfs -delete",
     "git add . && rm -rf dist",
     "ls source && rm -rf dist",
     "git commit -m 'cd first' && rm -rf dist",
@@ -342,7 +356,11 @@ describe("hard-deny rules of the approvals queue", () => {
       "cat round/x",
       // `..` after a link starts from what the link points at.
       "cat deep/../config",
+      "cd -P tools && cd .. && cat gh/hosts.yml",
+      "cd -P tools/.. && cat gh/hosts.yml",
     ];
+    fs.mkdirSync(path.join(root, "seal", ".config", "tools"), { recursive: true });
+    fs.symlinkSync(path.join(root, "seal", ".config", "tools"), path.join(root, "seal", "tools"));
     fs.mkdirSync(path.join(root, "seal", ".aws", "deep"), { recursive: true });
     fs.symlinkSync(path.join(root, "seal", ".aws", "deep"), path.join(root, "seal", "deep"));
     fs.symlinkSync("../seal/.gnupg/new", path.join(root, "seal", "later"));
@@ -370,14 +388,23 @@ describe("hard-deny rules of the approvals queue", () => {
   });
 
   it("answers quickly on hostile input", () => {
-    const started = Date.now();
-    for (const piece of ["git push ", "rm -r ", "m365", "supabase ", "security -a ", "$HOME ", "\"'\\", "cd a;rm -r b;", "bash -c ", "eval ", "xargs rm -r ", "find a -exec ", "(rm -r a", "'rm a' ", "{a,b}", "{a,b} ", "{", "[a-z]", "a/../", "-abcdef/g ", "*/", "*a", "%61/ "]) {
-      deny(piece.repeat(Math.floor(4096 / piece.length)));
+    // The check blocks the server, so what counts is the slowest single command.
+    const slowest = { ms: 0, start: "" };
+    const time = (command: string) => {
+      const started = Date.now();
+      deny(command);
+      const ms = Date.now() - started;
+      if (ms > slowest.ms) Object.assign(slowest, { ms, start: command.slice(0, 40) });
+    };
+    for (const piece of ["git push ", "rm -r ", "m365", "supabase ", "security -a ", "$HOME ", "\"'\\", "cd a;rm -r b;", "bash -c ", "eval ", "xargs rm -r ", "find a -exec ", "(rm -r a", "'rm a' ", "{a,b}", "{a,b} ", "{", "[a-z]", "a/../", "-abcdef/g ", "*/", "*a", "%61/ ", "127.", "localhost", "localhost[1-", "ln a ", "ln -s a b;cat a/b/c/d;", "{1..9}"]) {
+      time(piece.repeat(Math.floor(4096 / piece.length)));
     }
     // Many folders and many different paths, each of which is looked up on disk.
-    const folders = Array.from({ length: 14 }, (_, i) => `cd d${i}`).join(";");
-    deny(`${folders};cat ${Array.from({ length: 700 }, (_, i) => `x/${i}`).join(" ")}`);
-    expect(Date.now() - started).toBeLessThan(1000);
+    const paths = Array.from({ length: 700 }, (_, i) => `x/${i}`).join(" ");
+    for (const count of [3, 4, 5, 14]) {
+      time(`${Array.from({ length: count }, (_, i) => `cd d${i}`).join(";")};cat ${paths}`);
+    }
+    expect(slowest).toMatchObject({ ms: expect.toSatisfy((ms: number) => ms < 1000) });
   });
 });
 

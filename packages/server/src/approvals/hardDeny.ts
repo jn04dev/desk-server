@@ -39,8 +39,13 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/\/api\/(?:approvals|permissions)\b|deferred-approvals\.json|pending-hook-approvals/i, SELF_APPROVAL],
 ];
 
-/** A path on this Mac with a group that is not a plain number range. A second net below `plainAddresses`. */
-const LOCAL_PATTERN_RE = /(?:\blocalhost|\b127\.[\d.]+|\b0\.0\.0\.0|\[::1?\])[^\s?"']*(?:\{|\[(?!\d+-\d+\]))/i;
+/** An address on this Mac with a group that is not a plain number range. A second net below `plainAddresses`. */
+function hasLocalPattern(command: string): boolean {
+  return command.split(/[\s"']+/).some((word) => {
+    const host = /\blocalhost|\b127\.\d|\b0\.0\.0\.0|\[::1?\]/i.exec(word);
+    return host !== null && /\{|\[(?!\d+-\d+\])/.test(word.slice(host.index + host[0].length).split("?")[0]!);
+  });
+}
 
 /** Files and folders with sign-in tokens and keys. Matched on the text and on every path it names. */
 const SEALED_PATHS: ReadonlyArray<RegExp> = [
@@ -61,7 +66,9 @@ const SEALED_PATHS: ReadonlyArray<RegExp> = [
   /\.desk\/web\/key\b/i,
 ];
 const isSealed = (text: string): boolean => SEALED_PATHS.some((rule) => rule.test(text));
-const MAX_FOLDERS = 16;
+const MAX_FOLDERS = 32;
+const MAX_LINKED = 32;
+const MAX_DEPTH = 12;
 const MAX_NESTED = 4;
 /** A word that can hold a script of its own. `cat<x` needs no space. */
 const SCRIPT_RE = /[\s<>;|&`]/;
@@ -84,13 +91,19 @@ const MAX_JOINED = 6;
 
 /** The word itself, and paths inside it: `--file=x`, `if=x`, `@x`, `HEAD:x`, `-fx`, `{x,y}`. Null when there are too many. */
 function pathsIn(word: string): string[] | null {
-  const words = word.includes("{") ? expandGroups(word) : [word];
+  const words = word.includes("{") ? expandGroups(word, true) : [word];
   if (!words) return null;
   return words.flatMap((w) => [
     w,
     ...(/[=@:,]/.test(w) ? w.split(/[=@:,]/).filter(Boolean) : []),
     ...(/^-[a-z]/i.test(w) ? Array.from({ length: MAX_JOINED }, (_, i) => w.slice(i + 2)).filter(Boolean) : []),
   ]);
+}
+
+/** `a/b/c`, `b/c` and `c`. */
+function endsOf(name: string): string[] {
+  const parts = name.split("/").filter(Boolean).slice(-MAX_DEPTH);
+  return parts.map((_, i) => parts.slice(i).join("/"));
 }
 
 /**
@@ -104,6 +117,8 @@ function namesSealedPath(
   home: string,
   nested = 0,
   linksOf = createLinkReader(),
+  /** What the links point at that this command makes itself. They are not on disk yet. */
+  linked = new Set<string>(),
 ): boolean {
   /** Whether the path, or what it leads to, is sealed. A path that cannot be checked counts as sealed. */
   const sealed = (folder: string, name = "."): boolean => {
@@ -134,13 +149,33 @@ function namesSealedPath(
       for (const w of inside) named.add(w.replace(/^~(?=\/|$)/, home));
     }
     if (folders.some((folder) => [...named].some((p) => sealed(folder, p)))) return true;
+    // After `ln -s ~/x c`, `c/y` is `~/x/y`. Any part of a path can be the new link.
+    for (const target of linked) {
+      if ([...named].some((p) => endsOf(p).some((end) => sealed(target, end)))) return true;
+    }
+    if (words.some((w) => commandName(w) === "ln")) {
+      const beside = folders.map((folder) => path.dirname(path.resolve(folder, paths[paths.length - 1] ?? ".")));
+      for (const folder of [...folders, ...beside]) for (const p of named) linked.add(path.resolve(folder, p));
+      if (linked.size > MAX_LINKED) return true;
+    }
     // `bash -c '...'`
     const scripts = nested < MAX_NESTED ? paths.filter((p) => SCRIPT_RE.test(p)) : [];
-    if (scripts.some((script) => namesSealedPath(script, folders, home, nested + 1, linksOf))) return true;
+    if (scripts.some((script) => namesSealedPath(script, folders, home, nested + 1, linksOf, linked))) return true;
     const change = paths.findIndex((p) => FOLDER_CHANGES.has(p));
     const to = change < 0 ? undefined : paths[change + 1] ?? home;
     if (to === undefined) continue;
-    const reached = folders.map((folder) => path.resolve(folder, to));
+    if (folders.some((folder) => sealed(folder, to))) return true;
+    // `cd -P` goes to the real folder behind a link, and a later `cd ..` starts from there.
+    let reached: string[];
+    try {
+      reached = folders.flatMap((folder) => [
+        path.resolve(folder, to),
+        ...linksOf(path.resolve(folder, to)),
+        ...linksOf(path.isAbsolute(to) ? to : `${folder}/${to}`),
+      ]);
+    } catch {
+      return true;
+    }
     if (reached.some((folder) => sealed(folder))) return true;
     folders = [...new Set([...folders, ...reached])];
     // Nobody moves through this many folders in one command. Too many to check is a reason to refuse.
@@ -205,7 +240,7 @@ function reasonFor(command: string, ctx: HardDenyContext): string | null {
     if (isSealed(text) || hasGlobbedTokenFolder(text)) return SEALED_READ;
     if (wholeFolderRm.test(text)) return WHOLE_FOLDER;
   }
-  if (LOCAL_PATTERN_RE.test(command)) return SELF_APPROVAL;
+  if (hasLocalPattern(command)) return SELF_APPROVAL;
   const addresses = plainAddresses(command);
   if (addresses === null) return "It can stand for too many addresses to check.";
   for (const [rule, reason] of RULES) {
