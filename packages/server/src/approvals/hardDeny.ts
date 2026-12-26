@@ -4,7 +4,7 @@ import { expandGroups, plainAddresses } from "./addresses.js";
 import { createLinkReader } from "./followLinks.js";
 import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
 import { commandName, joinLines, parseShell, withoutMessages } from "./shellCommands.js";
-import { fillVariables, hidesProgram, nameThisBranch } from "./shellVariables.js";
+import { fillVariables, hidesProgram, readCodes } from "./shellVariables.js";
 import { treeDeleteReason } from "./treeDeletes.js";
 
 /**
@@ -20,7 +20,8 @@ export interface HardDenyContext {
   readonly protectedRoots?: ReadonlyArray<string>;
 }
 
-const FORCE_PUSH = "It force-pushes, which can erase work on the server.";
+const FORCE_PUSH =
+  "It force-pushes, which can erase work on the server, or a variable hides whether it does. Write the branch name out, or use HEAD.";
 const SEALED_READ = "It touches sealed sign-in tokens, keys or passwords.";
 const WHOLE_FOLDER = "It would delete a whole protected folder.";
 const SELF_APPROVAL = "It would answer or change approvals by itself.";
@@ -29,8 +30,11 @@ const SELF_APPROVAL = "It would answer or change approvals by itself.";
 const FORCE_OPTION = String.raw`(?:--(?:forc?e?|m[a-z]*)(?:-[a-z-]*)?(?![a-z])|-[a-zA-Z0-9]*f[a-zA-Z0-9]*\b|\+\S)`;
 const FORCE_WORD_RE = new RegExp(`^${FORCE_OPTION}`, "i");
 const FORCE_IN_TEXT_RE = new RegExp(String.raw`\s${FORCE_OPTION}`, "i");
-/** `$(...)` or backticks, also as `looseCommands` leaves them. After `git push` they can be a force option. */
-const GENERATED_RE = /\$\(|`|\$$/;
+/**
+ * A variable, `$(...)` or backticks. After `git push` any of them can be a force option. A queued command gets
+ * none of its Space's variables, so a push that needs one would not work from the queue in any case.
+ */
+const GENERATED_RE = /[$`]/;
 
 const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bsupabase\b[^;|&\n]*\bdb\s+push\b/i, "It changes the live database."],
@@ -41,6 +45,12 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   // The queue must not be able to approve itself.
   [/\/api\/(?:approvals|permissions)\b|deferred-approvals\.json|pending-hook-approvals/i, SELF_APPROVAL],
 ];
+
+/** `python3 -c "shutil.rmtree(...)"` and the same in other languages. Desk cannot read which folder that is. */
+const INTERPRETER_RE = /\b(?:python|node|deno|bun|tsx|ruby|perl|php|swift|osascript)[\d.]*\b/i;
+const DELETES_IN_CODE_RE =
+  /\brmtree\b|\brm(?:dir)?Sync\b|\brimraf\b|\bfs(?:\.promises|p)?\.rm(?:dir)?\b|\bpromises\.rm\b|\brm_r?f\b|\brm_r\b|\bremove_(?:dir|entry|tree)\w*|\bremoveItem\b/i;
+const DELETES_IN_CODE = "It deletes folders from inside a script, where Desk cannot see which ones. Use rm with the full path.";
 
 /** An address on this Mac with a group that is not a plain number range. A second net below `plainAddresses`. */
 function hasLocalPattern(command: string): boolean {
@@ -211,9 +221,10 @@ function forcePushes(command: string, home: string, nested = 0): boolean {
   }
   const commands = parsed.ok
     ? parsed.commands.map((c) => c.words)
-    : [true, false].flatMap((bracesGroup) => looseCommands(nameThisBranch(command), { bracesGroup, comments: true }));
+    : [true, false].flatMap((bracesGroup) => looseCommands(command, { bracesGroup, comments: true }));
   return commands.some((all) => {
-    const own = withoutMessages(all);
+    // In text that Desk only half understands, a message can hold a `$(...)` that runs.
+    const own = parsed.ok ? withoutMessages(all) : all;
     // `--{force,x}` is `--force --x`.
     const words: string[] = [];
     for (const word of own) {
@@ -235,10 +246,10 @@ function forcePushes(command: string, home: string, nested = 0): boolean {
 
 /** Returns why the command is refused, or null when no hard-deny rule matches. */
 export function hardDenyReason(input: string, ctx: HardDenyContext): string | null {
-  if (input.includes("\0")) return "It contains a hidden control character.";
   // Read as the shell joins the lines, and once more with every line joined, in case Desk misjudged a quote.
-  const commands = new Set([joinLines(input), input.replace(/\\\r?\n/g, "")]);
+  const commands = new Set([joinLines(input), input.replace(/\\\r?\n/g, "")].flatMap((text) => [text, readCodes(text)]));
   for (const command of [...commands]) {
+    if (command.includes("\0")) return "It contains a hidden control character.";
     const filled = fillVariables(command);
     if (filled === null) return "Its variables stand for too much text to check.";
     if (hidesProgram(filled)) return "A variable hides which program it runs.";
@@ -269,6 +280,7 @@ function reasonFor(command: string, ctx: HardDenyContext): string | null {
     if (isSealed(text) || hasGlobbedTokenFolder(text)) return SEALED_READ;
     if (wholeFolderRm.test(text)) return WHOLE_FOLDER;
   }
+  if (INTERPRETER_RE.test(command) && DELETES_IN_CODE_RE.test(command)) return DELETES_IN_CODE;
   if (hasLocalPattern(command)) return SELF_APPROVAL;
   const addresses = plainAddresses(command);
   if (addresses === null) return "It can stand for too many addresses to check.";

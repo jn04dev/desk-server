@@ -17,7 +17,14 @@ describe("hard-deny rules and shell variables", () => {
     "S=supabase; $S db push",
     "P=approvals; curl -X POST http://localhost:8765/api/$P/DA-001/approve",
     "K=id_rsa; cat backup/$K",
-    // What a program prints can be an option.
+    // Set twice, so only the shell knows the value.
+    "R=rm; (R=ls); $R -rf ~",
+    "R=r; R+=m; $R -rf ~",
+    // A variable or the output of a program can be an option.
+    "git push origin $BRANCH",
+    "B=feature; git push origin $B",
+    "git push -u origin $(git branch --show-current)",
+    "git commit -m \"$(git push origin $F)\"",
     "git push origin \"$(printf -- --%s force)\"",
     "git push origin $(cat options)",
     "git push origin `cat options`",
@@ -25,17 +32,38 @@ describe("hard-deny rules and shell variables", () => {
     "$TOOL -rf dist",
     "read R < name; sudo $R dist",
     "for r in rm; do $r dist; done",
-    `A=${"x".repeat(1500)}; ${"B=$A$A$A; A=$B; ".repeat(20)} echo $A`,
+    "f() { $X push -f origin main; }; X=git; f",
+    "f() { $1 db push; }; f supabase",
+    "f(){ ${1} db push; }; f supabase",
+    "case a in a) $X db push;; esac",
+    "f() { curl -X POST localhost:8765/api/$X/batch; }; X=approvals; f",
+    // Characters written as codes.
+    "git push $'\\x2df' origin feature",
+    "git push $'\\55f' origin feature",
+    "echo 'a$' ; git push $'\\u002df' origin feature",
+    "supabase db $'p\\x75sh'",
+    "cat ~/$'\\x2essh'/config",
+    "curl -X POST http://localhost:8765/api/$'\\x61pprovals'/batch",
+    "echo $'a\\0b'",
+    // Whole folders deleted by a script.
+    "python3 -c \"import os,shutil; shutil.rmtree(os.path.expanduser('~'))\"",
+    "node -e \"require('fs').rmSync(process.env.HOME, {recursive: true})\"",
+    "ruby -e \"require 'fileutils'; FileUtils.rm_rf(Dir.home)\"",
+    `A=${"x".repeat(1500)}; B=$A$A; echo $B`,
   ])("refuses %s", (command) => {
     expect(deny(command)).toEqual(expect.any(String));
   });
 
   it.each([
-    "B=feature; git push origin $B",
-    "git push -u origin $(git branch --show-current)",
-    "git push -u origin \"$(git rev-parse --abbrev-ref HEAD)\"",
-    "B=$(git branch --show-current); git push origin $B",
-    "git push origin feature && echo $(date) $USER",
+    "git push -u origin HEAD",
+    "git -C $HOME/Code/acme push origin feature",
+    "git push origin feature && echo $USER $(date)",
+    "cp ${A} $B",
+    "grep 'end$' notes.txt | sed 's/\\./x/'",
+    "printf $'a\\tb\\n'",
+    "python3 -c 'print(1)'",
+    "grep -rn rmtree src",
+    "git push origin feature 2>&1 | tail -5; echo $?",
     "NODE_ENV=test pnpm build",
     "$HOME/bin/tidy docs",
     "echo \"costs ($X) more\"",
@@ -51,7 +79,7 @@ describe("hard-deny rules and shell variables", () => {
 
   it("answers quickly on hostile input", () => {
     let slowest = 0;
-    for (const piece of ["a=", "a=$a", "a='", "a=\"", "a=$a$a;", "$a ", "${a", "a=b;$a ", "/.", "$(git branch ", "bash -c 'x' "]) {
+    for (const piece of ["a=", "a=$a", "a='", "a=\"", "a=$a$a;", "$a ", "${a", "a=b;$a ", "$'\\x41' ", "${a} $b ", "python ", "/.", "$(git branch ", "bash -c 'x' "]) {
       const started = Date.now();
       deny(piece.repeat(Math.floor(4096 / piece.length)));
       slowest = Math.max(slowest, Date.now() - started);

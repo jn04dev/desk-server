@@ -327,7 +327,7 @@ describe("hard-deny rules of the approvals queue", () => {
     "for d in app server; do cd $d && pnpm build; cd ..; done",
     "cd server && pnpm build > build.log",
     "git push origin {feature,docs}",
-    "git push origin $BRANCH && rm -f {a,b}.log",
+    "git push origin docs && rm -f {a,b}.log",
     "find dist -fstype apfs -delete",
     "git add . && rm -rf dist",
     "ls source && rm -rf dist",
