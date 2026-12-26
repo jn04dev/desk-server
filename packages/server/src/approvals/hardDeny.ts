@@ -1,5 +1,7 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
 import { commandName, joinLines, parseShell } from "./shellCommands.js";
 import { treeDeleteReason } from "./treeDeletes.js";
 
@@ -29,7 +31,7 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bsupabase\b[^;|&\n]*\bdb\s+push\b/i, "It changes the live database."],
   [/\bsupabase\b(?=[^;|&\n]*--linked\b)[^;|&\n]*\bdb\s+reset\b/i, "It resets the live database."],
   [/api\.supabase\.com/i, "It talks to the live database service directly."],
-  [/flora-db-password/i, SEALED_READ],
+  [/\bdb-password\b/i, SEALED_READ],
   [/\bsecurity\s+(?:-\S+\s+)*(?:(?:find|add|delete|set|dump|unlock|show)-[a-z-]+|export\b)/i, SEALED_READ],
   // The queue must not be able to approve itself.
   [
@@ -41,8 +43,8 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
 /** Files and folders with sign-in tokens and keys. Matched on the text and on every path it names. */
 const SEALED_PATHS: ReadonlyArray<RegExp> = [
   /\.keychain(?:-db)?\b|\bKeychains\b/i,
-  // Dot-folders that hold Microsoft 365 tokens.
-  /\.[a-z0-9._-]*m365|-m365|mango-m3|flora-m3/i,
+  // Dot-folders that hold Microsoft 365 tokens, also when a glob shortens the name.
+  /\.[a-z0-9._-]*m365|-m365|-m36?[*?[]/i,
   /(?<![\w-])\.(?:ssh|gnupg|aws|netrc|kube|docker)(?![\w.-])/i,
   /(?<![\w-])\.env(?:\.(?!(?:example|sample|template)\b)[a-z0-9._-]+)?(?![\w.-])/i,
   // Where npm, git, Python, databases, cloud tools and the agents keep sign-in tokens.
@@ -56,6 +58,8 @@ const SEALED_PATHS: ReadonlyArray<RegExp> = [
 ];
 const isSealed = (text: string): boolean => SEALED_PATHS.some((rule) => rule.test(text));
 const MAX_FOLDERS = 16;
+const MAX_NESTED = 4;
+const FOLDER_WORD_RE = new RegExp(`\\b(?:${[...FOLDER_CHANGES].join("|")})\\b`);
 
 /** `rm` with a recursive flag anywhere, up to the space before one of its targets. */
 const RECURSIVE_RM = String.raw`\brm\b(?=[^;|&\n]*\s(?:-[a-zA-Z]*r[a-zA-Z]*|--r[a-z]*)\b)[^;|&\n]*\s`;
@@ -70,20 +74,38 @@ function hasGlobbedTokenFolder(text: string): boolean {
   return text.split(/[\s'";|&]+/).some((t) => /m365/i.test(t) && /[*?[\]$]/.test(t));
 }
 
+function isSealedFolder(folder: string): boolean {
+  if (isSealed(folder)) return true;
+  try {
+    return isSealed(fs.realpathSync.native(folder));
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Whether the folder, or a path named from it, is sealed: `cat config` in `~/.ssh` shows no sign of
- * that in its own text. Every `cd` counts, also one that may fail.
+ * Whether a folder, or a path named from it, is sealed: `cat config` in `~/.ssh` shows no sign of that in
+ * its own text. Every `cd` counts, also one that may fail. A `cd` to a variable cannot be followed; such a
+ * command is never bulk eligible, so a person reads it first.
  */
-function namesSealedPath(command: string, cwd: string, home: string): boolean {
-  if (isSealed(cwd)) return true;
-  const parsed = parseShell(command, home);
-  if (!parsed.ok) return false;
-  let folders = [cwd];
-  for (const { words } of parsed.commands) {
-    const paths = words.slice(1).filter((w) => !w.startsWith("-"));
+function namesSealedPath(command: string, start: ReadonlyArray<string>, home: string, nested = 0): boolean {
+  if (start.some(isSealedFolder)) return true;
+  const text = command.replace(/\$(?:HOME\b|\{HOME\})/g, home);
+  const parsed = parseShell(text, home);
+  const commands = parsed.ok ? parsed.commands.map((c) => c.words) : looseCommands(text, { bracesGroup: true, comments: true });
+  let folders = [...start];
+  for (const words of commands) {
+    const paths = words.filter((w) => !w.startsWith("-")).map((w) => w.replace(/^~(?=\/|$)/, home));
     if (folders.some((folder) => isSealed(paths.map((p) => path.resolve(folder, p)).join("\n")))) return true;
-    if (words[0] !== "cd" || !words[1]) continue;
-    folders = [...new Set([...folders, ...folders.map((folder) => path.resolve(folder, words[1]!))])];
+    // `bash -c '...'`
+    const scripts = nested < MAX_NESTED ? paths.filter((p) => /\s/.test(p) && FOLDER_WORD_RE.test(p)) : [];
+    if (scripts.some((script) => namesSealedPath(script, folders, home, nested + 1))) return true;
+    const change = paths.findIndex((p) => FOLDER_CHANGES.has(p));
+    const to = change < 0 ? undefined : paths[change + 1] ?? home;
+    if (to === undefined) continue;
+    const reached = folders.map((folder) => path.resolve(folder, to));
+    if (reached.some(isSealedFolder)) return true;
+    folders = [...new Set([...folders, ...reached])];
     // Nobody moves through this many folders in one command. Too many to check is a reason to refuse.
     if (folders.length > MAX_FOLDERS) return true;
   }
@@ -140,6 +162,6 @@ function reasonFor(command: string, ctx: HardDenyContext): string | null {
     if (wholeFolderRm.test(text)) return WHOLE_FOLDER;
   }
   if (forcePushes(command, home)) return FORCE_PUSH;
-  if (namesSealedPath(command, cwd ?? "/", home)) return SEALED_READ;
+  if (namesSealedPath(command, [cwd ?? "/"], home)) return SEALED_READ;
   return treeDeleteReason(command, cwd ? [cwd] : null, { home, roots });
 }

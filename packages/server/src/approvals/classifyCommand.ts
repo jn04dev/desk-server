@@ -168,7 +168,8 @@ function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: P
     const owned = ctx.productionOwners.some((o) => url.toLowerCase().split(/[/:@]/).includes(o.toLowerCase()));
     return owned ? PRODUCTION : safe("git");
   }
-  if (!known) return alone("git");
+  // `git mv .secrets x`, `git show HEAD:.secrets`
+  if (!known || names.some((n) => PRIVATE_FILE_RE.test(n.replace(/^[^:]*:/, "")))) return alone("git");
   // An address instead of the name of a remote can make git run a program.
   if ((sub === "fetch" || sub === "pull") && names[0] !== undefined && !REMOTE_NAME_RE.test(names[0])) return alone("git");
   // Even `git status` can run a program that the settings of that folder name.
