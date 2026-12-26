@@ -177,10 +177,23 @@ describe("approvals over HTTP", () => {
     for (const action of ["approve", "dismiss"]) {
       expect((await p.onRemote("POST", `/api/approvals/${hidden}/${action}`)).status).toBe(404);
     }
-    expect(await p.onRemote("POST", "/api/approvals/batch", { ids: [shown, hidden] })).toMatchObject({ status: 404 });
+    // The same answer for a private id and for one that does not exist.
+    expect(await p.onRemote("POST", "/api/approvals/batch", { ids: [shown, hidden, "DA-999"] })).toMatchObject({
+      status: 404,
+      json: { rejected: [hidden, "DA-999"] },
+    });
+    // A Space that Desk no longer knows counts as private.
+    p.q.store.update(shown, { spaceId: "gone" });
+    for (const url of [`/api/approvals/${shown}/approve`, `/api/approvals/${shown}/dismiss`]) {
+      expect((await p.onRemote("POST", url)).status).toBe(404);
+    }
+    expect((await p.onRemote("POST", "/api/approvals/batch", { ids: [shown] })).status).toBe(404);
+    p.q.store.update(shown, { spaceId: open.workspaceId });
     expect(p.q.service.get(shown)?.status).toBe("pending");
     expect((await p.onRemote("POST", `/api/approvals/${shown}/approve`)).status).toBe(202);
     expect(await until(() => p.q.service.get(shown)?.status === "succeeded")).toBe(true);
+    expect((await p.onLocal("POST", `/api/approvals/${hidden}/dismiss`)).status).toBe(200);
+    expect(p.q.audits).toEqual(expect.arrayContaining([`${shown} approved by remote dev-1`, `${hidden} dismissed by local null`]));
     expect(fs.existsSync(path.join(p.q.repo, "hidden.txt"))).toBe(false);
   });
 

@@ -43,8 +43,15 @@ export type ApprovalResult =
     };
 type Refusal = Extract<ApprovalResult, { ok: false }>;
 
+export interface ApprovalActor {
+  readonly portKind: "local" | "remote";
+  readonly deviceId: string | null;
+}
+
 /** Who approves. Asked again right before the command starts, because access can be withdrawn meanwhile. */
 export interface ApprovalCaller {
+  /** Who it is, for the event log. */
+  readonly actor?: ApprovalActor;
   readonly mayAct: (id: string) => boolean;
 }
 
@@ -74,7 +81,7 @@ export interface ApprovalService {
   readonly approve: (id: string, allowStale: boolean, caller: ApprovalCaller) => Promise<ApprovalResult>;
   /** All or nothing: one id that is not bulk eligible, or not open, refuses the whole call. */
   readonly approveBatch: (ids: ReadonlyArray<string>, caller: ApprovalCaller) => Promise<ApprovalResult>;
-  readonly dismiss: (id: string) => ApprovalResult;
+  readonly dismiss: (id: string, caller?: ApprovalCaller) => ApprovalResult;
   /** Queues a message for the pane that asked, and remembers it across a restart. */
   readonly notify: (id: string, text: string) => void;
   /** Called on every good Herdr read: sends waiting messages and refreshes the drift warnings. */
@@ -128,7 +135,8 @@ export function createApprovalService(opts: {
   readonly homeDir?: string;
   readonly clock?: () => number;
   readonly onChanged: () => void;
-  readonly audit: (summary: string, item: DeferredApproval) => void;
+  /** Without an actor, Desk did it by itself. */
+  readonly audit: (summary: string, item: DeferredApproval, actor?: ApprovalActor) => void;
 }): ApprovalService {
   const { store, runner, notices } = opts;
   const clock = opts.clock ?? Date.now;
@@ -175,6 +183,9 @@ export function createApprovalService(opts: {
       productionOwners: opts.productionOwners,
       pushRemotes: /\bpush\b/.test(command) ? await readPushRemotes(cwd) : undefined,
     });
+
+  const isPrivatePath = (command: string, cwd: string): boolean =>
+    isHookHintPrivate({ isPrivate: false, command, cwd } as PendingHookApprovalHint, opts.privacy, homeDir);
 
   const prepare = async (c: DeferCandidate): Promise<Prepared> => {
     const folder = realFolder(c.cwd);
@@ -223,7 +234,7 @@ export function createApprovalService(opts: {
         exitCode: null,
         outputExcerpt: null,
         note: replayable ? null : NOT_RUNNABLE,
-        local: c.local,
+        local: c.local || isPrivatePath(c.command, cwd),
         arming: false,
         notice: null,
         noticeSince: 0,
@@ -320,7 +331,8 @@ export function createApprovalService(opts: {
       }
     }
     const print = gitPrint(await readGitState(item.cwd));
-    const asReviewed = how.force ? print === item.stalePrint : print === item.gitPrint && print !== "error";
+    // A state that cannot be read was not reviewed by anybody, so force does not help there.
+    const asReviewed = print !== "error" && print === (how.force ? item.stalePrint : item.gitPrint);
     if (!asReviewed) {
       const drift = driftText(item.gitPrint, print) ?? "The folder changed again since you reviewed this.";
       return stop(refuse(409, `${drift} Nothing was run.`, { reason: "stale" }), {
@@ -334,7 +346,7 @@ export function createApprovalService(opts: {
     if (!how.caller.mayAct(id)) return stop(lockedOut());
     // On disk as running before it starts. If this cannot be saved, it throws and nothing starts.
     const running = save(id, { status: "running", queuedForRun: false, note: null });
-    opts.audit(`${id} approved${how.force ? " after review of a stale state" : ""}`, running);
+    opts.audit(`${id} approved${how.force ? " after review of a stale state" : ""}`, running, how.caller.actor);
     const ended = runner.run(item.command, item.cwd).then((run) => finish(id, run));
     return { result: { ok: true, status: 202, item: running }, ended };
   };
@@ -433,7 +445,6 @@ export function createApprovalService(opts: {
       const paneId = req.paneId?.trim() || null;
       const space = paneId ? spaces.find((s) => s.panes.some((p) => p.paneId === paneId)) : undefined;
       const pane = space?.panes.find((p) => p.paneId === paneId);
-      const hint = { isPrivate: false, command, cwd } as PendingHookApprovalHint;
       const prepared = await prepare({
         command,
         exact: true,
@@ -446,7 +457,7 @@ export function createApprovalService(opts: {
         paneId: pane ? paneId : null,
         space: { id: space?.workspaceId ?? "", key: space?.spaceKey ?? "", label: space?.label ?? "Desk" },
         // Without a known Space nobody can say it is safe to show on a locked remote device.
-        local: !space || !pane || space.local || pane.local || isHookHintPrivate(hint, opts.privacy, homeDir),
+        local: !space || !pane || space.local || pane.local,
       });
       const same = store.findPending(command, cwd);
       if (same) return { ok: true, status: 200, item: toPublic(same) };
@@ -516,7 +527,7 @@ export function createApprovalService(opts: {
       return { ok: true, status: 202, accepted: ids };
     },
 
-    dismiss(id) {
+    dismiss(id, caller) {
       const item = visible(id);
       if (!item) return notFound();
       if (claimed.has(id) || item.status === "running") {
@@ -527,7 +538,7 @@ export function createApprovalService(opts: {
       }
       const wasOpen = item.status !== "failed";
       const saved = save(id, { status: "dismissed", finishedAt: clock() });
-      opts.audit(`${id} dismissed`, saved);
+      opts.audit(`${id} dismissed`, saved, caller?.actor);
       if (wasOpen) notify(id, `Deferred command ${id} was dismissed and will not run: ${item.title}. Do not retry it.`);
       return { ok: true, status: 200, item: saved };
     },

@@ -60,7 +60,7 @@ export function makeQueue(cleanup: Cleanup, opts: { guard?: CommandGuard; timeou
       homeDir: path.join(dir, "home"),
       clock: () => now,
       onChanged: () => changes++,
-      audit: (summary) => audits.push(summary),
+      audit: (summary, _item, actor) => audits.push(actor ? `${summary} by ${actor.portKind} ${actor.deviceId}` : summary),
     });
     return { store, notices, service };
   };

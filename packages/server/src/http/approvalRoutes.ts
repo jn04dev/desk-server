@@ -50,6 +50,7 @@ export function registerApprovalRoutes(
     const maySee = (item: DeferredApproval): boolean =>
       isPaired() && (isUnlocked() || !isApprovalPrivateForRemote(item, publicWorkspaceIds(getSnapshot())));
     const caller: ApprovalCaller = {
+      actor: { portKind, deviceId },
       mayAct: (id) => {
         const item = approvals.get(id);
         return item !== null && maySee(item);
@@ -99,12 +100,13 @@ export function registerApprovalRoutes(
     if (decoded._tag === "Left") return c.json({ ok: false, error: "The body must hold 1 to 50 'ids' and nothing else." }, 400);
     const { ids } = decoded.right;
     const { caller, maySee } = callerOf(c);
-    const hidden = ids.filter((id) => {
+    // One answer for ids that do not exist and ids this caller may not know about.
+    const missingIds = ids.filter((id) => {
       const item = approvals.get(id);
-      return item !== null && !maySee(item);
+      return item === null || !maySee(item);
     });
-    if (hidden.length > 0) {
-      return send(c, { ok: false, status: 404, error: "Some approvals are not in the queue any more.", rejected: hidden });
+    if (missingIds.length > 0) {
+      return send(c, { ok: false, status: 404, error: "Some approvals are not in the queue any more.", rejected: missingIds });
     }
     return act(c, () => approvals.approveBatch(ids, caller));
   });
@@ -121,9 +123,9 @@ export function registerApprovalRoutes(
   });
 
   app.post("/api/approvals/:id/dismiss", (c) => {
-    const { maySee } = callerOf(c);
+    const { caller, maySee } = callerOf(c);
     const item = approvals.get(c.req.param("id"));
     if (!item || !maySee(item)) return missing(c);
-    return act(c, () => approvals.dismiss(item.id));
+    return act(c, () => approvals.dismiss(item.id, caller));
   });
 }

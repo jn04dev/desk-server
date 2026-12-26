@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createApprovalStore } from "@desk-v2/server";
 import { anyone, git, makeQueue } from "./support/approvalsKit.js";
 import { until, type Cleanup } from "./support/deskOverHerdr.js";
 
@@ -107,6 +106,14 @@ describe("approving one command", () => {
     expect(await until(() => q.service.get(item.id)?.status === "failed")).toBe(true);
     expect(q.service.get(item.id)).toMatchObject({ exitCode: 7, outputExcerpt: "API_TOKEN=[secret hidden]" });
     expect(read(q.file)).not.toContain("hunter2xyz99");
+  });
+
+  it("keeps nothing of one very long line, where a cut secret would not be recognised", async () => {
+    const q = makeQueue(cleanup);
+    const item = await q.queue("head -c 40000 /dev/zero | tr '\\0' 'k'");
+    await q.service.approve(item.id, false, anyone);
+    expect(await until(() => q.service.get(item.id)?.status === "succeeded")).toBe(true);
+    expect(q.service.get(item.id)?.outputExcerpt).toBe("[one long line of output, not kept]");
   });
 
   it("runs once, however many taps arrive at the same time", async () => {
@@ -218,6 +225,9 @@ describe("a folder that moved on", () => {
     const b = await q.queue("touch ran.txt");
     fs.writeFileSync(path.join(q.repo, ".git", "HEAD"), "ref: refs/heads/../../broken\n");
     expect(await q.service.approve(b.id, false, anyone)).toMatchObject({ ok: false, status: 409, item: { status: "stale" } });
+    // Nobody can have reviewed a state that Desk cannot read, so force does not help.
+    expect(await q.service.approve(b.id, true, anyone)).toMatchObject({ ok: false, status: 409, reason: "stale" });
+    expect(fs.existsSync(path.join(q.repo, "ran.txt"))).toBe(false);
   });
 
   it("warns on the waiting item before anybody taps, without making it stale", async () => {
@@ -323,16 +333,16 @@ describe("the queue file", () => {
     expect(next).toMatchObject({ item: { id: "DA-004" } });
   });
 
-  it("moves an unreadable file aside and continues above its ids", () => {
+  it("moves an unreadable file aside and continues above its ids", async () => {
     const q = makeQueue(cleanup);
+    const queueAfterRestart = () => q.restart().service.defer({ command: "ls", cwd: q.repo }, q.spaces);
     fs.mkdirSync(q.stateDir, { recursive: true });
     fs.writeFileSync(q.file, '{"version":1,"nextNumber":3,"items":[{"id":"DA-041", broken');
-    const store = createApprovalStore({ stateDir: q.stateDir });
-    expect(store.list()).toEqual([]);
-    const [aside] = fs.readdirSync(q.stateDir);
-    expect(aside).toMatch(/^deferred-approvals\.json\.unreadable-/);
-    fs.writeFileSync(q.file, JSON.stringify({ version: 1, nextNumber: 42, items: [] }));
-    expect(createApprovalStore({ stateDir: q.stateDir }).list()).toEqual([]);
+    expect(await queueAfterRestart()).toMatchObject({ status: 201, item: { id: "DA-042" } });
+    expect(q.restart().store.list()).toHaveLength(1);
+    expect(fs.readdirSync(q.stateDir).filter((f) => f.startsWith("deferred-approvals.json.unreadable-"))).toHaveLength(1);
+    fs.writeFileSync(q.file, JSON.stringify({ version: 1, nextNumber: 77, items: [] }));
+    expect(await queueAfterRestart()).toMatchObject({ status: 201, item: { id: "DA-077" } });
   });
 
   it("starts nothing when it cannot save that the command is running", async () => {

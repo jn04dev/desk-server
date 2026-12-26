@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -19,17 +21,27 @@ async function git(cwd: string, args: ReadonlyArray<string>): Promise<string> {
   return stdout.trim();
 }
 
+/** Whether this folder or one above it holds a `.git`. */
+function hasGitEntry(cwd: string): boolean {
+  for (let folder = cwd; ; folder = path.dirname(folder)) {
+    if (fs.existsSync(path.join(folder, ".git"))) return true;
+    if (path.dirname(folder) === folder) return false;
+  }
+}
+
 export async function readGitState(cwd: string): Promise<GitState> {
   try {
     await git(cwd, ["rev-parse", "--git-dir"]);
   } catch (err) {
     const stderr = String((err as { stderr?: unknown }).stderr ?? "");
-    return /not a git repository/i.test(stderr) ? { kind: "none" } : { kind: "error" };
+    // Git says the same about a folder without a repository and one whose repository is damaged.
+    return /not a git repository/i.test(stderr) && !hasGitEntry(cwd) ? { kind: "none" } : { kind: "error" };
   }
   try {
     const branch = await git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => null);
     const sha = await git(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"]).catch((err: { code?: unknown }) => {
-      if (err.code === 1) return null; // no commit yet
+      // A new repository has a branch but no commit yet. Without a branch as well, HEAD is damaged.
+      if (err.code === 1 && branch) return null;
       throw err;
     });
     return { kind: "repo", sha, branch };

@@ -83,7 +83,7 @@ export function createAutoDeferral(opts: {
       confirmTag: hint.confirmTag,
       paneId: hint.paneId,
       space: { id: prompt.spaceId, key: prompt.spaceKey, label: prompt.spaceLabel },
-      local: prompt.local,
+      local: prompt.local || hint.isPrivate,
     });
     if (closing) return;
     if (prepared.kind === "denied") {
@@ -108,10 +108,6 @@ export function createAutoDeferral(opts: {
       return;
     }
 
-    // An earlier try that could not be confirmed is replaced, so one prompt never leaves two entries.
-    for (const old of store.list()) {
-      if (old.confirmTag === hint.confirmTag && old.paneId === hint.paneId && old.status === "stale") store.remove(old.id);
-    }
     // Saved before the key is sent: a prompt is never cancelled without its command being kept.
     const { id, title, gitPrint } = store.insert({ ...prepared.item, arming: true });
     let res: SendPromptResponse;
@@ -138,6 +134,11 @@ export function createAutoDeferral(opts: {
       // Somebody answered first, or the prompt changed. Then the command is not ours to keep.
       store.remove(id);
       opts.audit(`Prompt not deferred: ${res.error ?? "it changed"}`, prompt);
+    }
+    // An earlier try that could not be confirmed is replaced, so one prompt never leaves two entries.
+    for (const old of store.list()) {
+      const samePrompt = old.id !== id && old.confirmTag === hint.confirmTag && old.paneId === hint.paneId;
+      if (samePrompt && old.status === "stale" && !old.queuedForRun) store.remove(old.id);
     }
     opts.onChanged();
   };

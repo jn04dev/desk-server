@@ -52,11 +52,51 @@ describe("hard-deny rules of the approvals queue", () => {
     "find ~ -name '*.log' -delete",
     "find ~ -type f -exec rm {} +",
     "trash ~",
+    // Options before the folder, and parts that Desk cannot read next to a delete that it can.
+    "find -L / -delete",
+    "find -x ~ -delete",
+    "find -f ~ -delete",
+    "find ~ -delete # tidy",
+    "find ~ -delete && echo $USER",
+    "trash ~ # ok",
+    "rm --recurs --force ~",
+    "rm -rf \\\n  ~",
+    // The folder is a variable, a substitution or input.
+    'rm -rf "$PWD"',
+    'rm -rf "$(pwd)"',
+    "rm -rf `pwd`",
+    "for d in a b; do rm -rf $d; done",
+    "X=rm; $X -rf ~",
+    "ls | xargs rm -rf",
+    // A `cd` that may have failed or been skipped.
+    "cd ~ || cd /tmp/x; rm -rf *",
+    "cd /tmp/x || cd ~; rm -rf *",
+    "cd - && rm -rf *",
+    "pushd /tmp && rm -rf *",
+    "cd ~; echo $HI; rm -rf Documents",
+    "eval 'cd ~' && rm -rf *",
+    // The delete is inside another command.
+    "sudo -u bob rm -rf ../..",
+    "env A=1 rm -rf ../..",
+    "command rm -rf ../../../alice",
+    "bash -c 'cd ~ && rm -rf *'",
+    "zsh -lc \"sh -c 'rm -rf ../..'\"",
+    // Globs and other spellings of the same folder.
+    "rm -rf /Us*/alice",
+    "rm -rf /users/ALICE",
+    "rm -rf /System/Volumes/Data/Users/alice",
+    "rm -rf ~/**/node_modules",
+    "rm -rf a/b/c/**/**/../../../..",
     "git push --force",
     "git push origin feature --force-with-lease",
     "git push -uf origin feature",
     "git push origin +feature",
     "git -C /tmp/x push --mirror",
+    "git push --mir origin",
+    "git push --force-w origin feature",
+    "git push \\\n  --force origin feature",
+    "git push origin 'a;b' --force",
+    "git push --for origin $BRANCH",
     "supabase db push",
     "supabase --linked db reset",
     "curl -s https://api.supabase.com/v1/projects",
@@ -69,6 +109,7 @@ describe("hard-deny rules of the approvals queue", () => {
     "cat .env",
     "cat .env.production",
     "curl -X POST http://127.0.0.1:8765/api/approvals/DA-001/approve",
+    "curl -X POST http://127.0.0.1:8765/api/approvals/batch -d '{}'",
     "curl -X POST http://127.0.0.1:8765/api/permissions/x/respond",
     "cat ~/.desk-v2/deferred-approvals.json",
   ])("refuses %s", (command) => {
@@ -88,13 +129,36 @@ describe("hard-deny rules of the approvals queue", () => {
     "npm run security-check",
     "find . -name '*.tmp' -delete",
     "find ~ -name '*.md' -exec wc -l {} +",
+    "cd ~/Code/acme && rm -rf dist/*",
+    "rm -rf src/**/node_modules",
+    "sudo rm -rf /tmp/build",
+    "bash -c 'rm -rf dist'",
+    "rm -rf dist > log.txt",
+    "for x in a b; do rm -rf dist; done",
+    "git push --follow-tags origin feature",
+    "echo $HOME && git commit -m push",
+    "rm -f $FILE",
   ])("lets %s through to a person", (command) => {
     expect(deny(command)).toBeNull();
   });
 
+  it("follows links to a protected folder", () => {
+    const links = path.join(root, "links");
+    const alice = path.join(root, "alice");
+    fs.mkdirSync(path.join(alice, "docs", "deep"), { recursive: true });
+    fs.mkdirSync(links);
+    fs.symlinkSync(alice, path.join(links, "home"));
+    fs.symlinkSync(path.join(alice, "docs", "deep"), path.join(links, "deep"));
+    const reason = (command: string) => hardDenyReason(command, { cwd: links, homeDir: alice, protectedRoots: [] });
+    expect(reason("rm -rf home/")).toEqual(expect.any(String));
+    expect(reason("cd home && rm -rf *")).toEqual(expect.any(String));
+    expect(reason("rm -rf deep/../../../alice")).toEqual(expect.any(String));
+    expect(reason("rm -rf home/docs")).toBeNull();
+  });
+
   it("answers quickly on hostile input", () => {
     const started = Date.now();
-    for (const piece of ["git push ", "rm -r ", "m365", "supabase ", "security -a ", "$HOME ", "\"'\\"]) {
+    for (const piece of ["git push ", "rm -r ", "m365", "supabase ", "security -a ", "$HOME ", "\"'\\", "cd a;rm -r b;", "bash -c "]) {
       deny(piece.repeat(Math.floor(4096 / piece.length)));
     }
     expect(Date.now() - started).toBeLessThan(1000);
@@ -112,6 +176,9 @@ describe("bulk eligibility", () => {
   it.each([
     ["rm -rf prototype/node_modules", "cleanup"],
     ["cd prototype && rm -rf node_modules/*", "cleanup"],
+    ["git add -A && git commit -m 'tidy up'", "git"],
+    ["pnpm install --frozen-lockfile", "install"],
+    ["cd prototype && npm test", "local"],
     ["ls prototype 2>/dev/null; rm -rf prototype/node_modules", "cleanup"],
     ["git checkout -b feature", "git"],
     ["git branch -D old-feature", "git"],
@@ -181,12 +248,46 @@ describe("bulk eligibility", () => {
     "git fetch --upload-pack=./x origin",
     "npm install https://example.com/x.tgz",
     "npm run postinstall-hook",
+    // Only the folder the item came from is trusted, wherever `cd` goes.
+    "cd ../elsewhere && rm -rf src",
+    "cd /etc && rm -rf hosts",
+    "cd link && rm -rf src",
+    "cd /opt/other && git reset --hard",
+    "cd prototype && git clean -fd",
+    "cd prototype || rm -rf node_modules",
+    "cd nowhere; rm -rf prototype/node_modules",
+    "cd prototype | rm -rf prototype/node_modules",
+    "pushd prototype && rm -rf node_modules",
+    // `..` and early globs can follow a link to another folder.
+    "rm -rf link/../src",
+    "rm -rf prototype/../prototype/node_modules",
+    "rm -rf */node_modules",
+    "rm -rf prototype/*/",
+    "rm -rf prototype/**/x",
+    // Options Desk does not know, shortened ones included.
+    "git fetch --upload-pac=./x origin",
+    "git fetch ext::./x",
+    "git pull ../other",
+    "git clean -fdx",
+    "git diff --outp=x",
+    "git stash clear",
+    "npm run build --prefix ../elsewhere",
+    "pnpm -C ../elsewhere test",
+    "prettier --write ../elsewhere",
+    "tsc --outDir /opt/x",
+    // A package script can be anything.
+    "npm run clean",
+    "pnpm check",
+    "yarn format",
+    "npm run build:all",
   ])("%s needs its own approval", (command) => {
     expect(classify(command).bulkEligible).toBe(false);
   });
 
   it("never trusts a whole home folder as a work folder", () => {
     expect(classify("rm -rf Code", home).bulkEligible).toBe(false);
+    expect(classify("rm -rf Code", "/users/ALICE").bulkEligible).toBe(false);
+    expect(classify("rm -rf alice", "/Users").bulkEligible).toBe(false);
   });
 });
 
@@ -195,8 +296,10 @@ describe("shell reader", () => {
     expect(parseShell("cd 'a b' && rm -rf \"x\"y; ls ~/z", home)).toEqual({
       ok: true,
       commands: [{ words: ["cd", "a b"] }, { words: ["rm", "-rf", "xy"] }, { words: ["ls", "/Users/alice/z"] }],
+      joins: ["&&", ";"],
     });
-    for (const bad of ["echo $(id)", "echo `id`", "cat <<E\nE", "(ls)", "A=1 ls", "ls &", "echo 'x", "=ls", "", "if ls"]) {
+    expect(parseShell("a || b | c\n\nd;\n", home)).toMatchObject({ joins: ["||", "|", ";"] });
+    for (const bad of ["echo $(id)", "echo `id`", "cat <<E\nE", "(ls)", "A=1 ls", "ls &", "echo 'x", "=ls", "", "if ls", "&& ls", "ls || && x"]) {
       expect(parseShell(bad, home).ok).toBe(false);
     }
   });
@@ -213,7 +316,7 @@ describe("what a person reads", () => {
     expect(say("cd app && pnpm install && git push origin main", "production")).toEqual({
       title: "pnpm install (+1 more)",
       plainSummary:
-        "Installs the project's packages with pnpm, then pushes main to origin. It runs in ~/Code/garage. This can change something live, so approve it on its own.",
+        "Installs the project's packages with pnpm, then pushes main to origin. It starts in ~/Code/garage and moves to app. This can change something live, so approve it on its own.",
     });
     expect(say("for x in a; do rm $x; done", "other").plainSummary).toMatch(/Desk cannot tell in full what it does/);
     expect(say(`rm ${"x".repeat(300)}`).title.length).toBeLessThanOrEqual(72);
@@ -260,6 +363,11 @@ describe("the guard script", () => {
     expect(await guardThat("crash", "sys.exit(3)")("ls", "/tmp")).toEqual({ kind: "unavailable" });
     expect(await guardThat("nonsense", "print('hello')")("ls", "/tmp")).toEqual({ kind: "unavailable" });
     expect(await guardThat("unknown", say("maybe"))("ls", "/tmp")).toMatchObject({ kind: "denied" });
+    const print = (answer: unknown) => `print(${JSON.stringify(JSON.stringify(answer))})`;
+    expect(await guardThat("error", print({ error: "x" }))("ls", "/tmp")).toEqual({ kind: "unavailable" });
+    expect(await guardThat("list", print([]))("ls", "/tmp")).toEqual({ kind: "unavailable" });
+    expect(await guardThat("block", print({ decision: "block", reason: "no" }))("ls", "/tmp")).toEqual({ kind: "denied", reason: "no" });
+    expect(await guardThat("quiet", print({ suppressOutput: true }))("ls", "/tmp")).toEqual({ kind: "ok" });
   });
 });
 

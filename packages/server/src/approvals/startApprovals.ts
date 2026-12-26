@@ -3,7 +3,7 @@ import type { DeferredApproval } from "@desk-v2/schema";
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
 import type { DeskConfig } from "../config.js";
 import type { EventStoreApi } from "../store/sqlite.js";
-import { createApprovalService, type ApprovalService } from "./approvalService.js";
+import { createApprovalService, type ApprovalActor, type ApprovalService } from "./approvalService.js";
 import { DEFAULT_APPROVALS_CONFIG } from "./approvalsConfig.js";
 import { createApprovalStore } from "./approvalStore.js";
 import { createAutoDeferral, type AutoDeferral, type CancelPrompt } from "./autoDeferral.js";
@@ -37,13 +37,17 @@ export function startApprovals(opts: {
       return res.delivered || res.uncertain === true;
     },
   });
-  const audit = (summary: string, item: Pick<DeferredApproval, "id" | "spaceKey" | "title" | "local">) =>
+  const audit = (
+    summary: string,
+    item: Pick<DeferredApproval, "id" | "spaceKey" | "title" | "local">,
+    actor: ApprovalActor = { portKind: "local", deviceId: null }
+  ) =>
     events.logEvent(
       "deferred_approval",
       item.spaceKey || null,
       `Approvals: ${summary}`,
       { id: item.id, title: item.title },
-      { deviceId: null, portKind: "local", isPrivate: item.local }
+      { ...actor, isPrivate: item.local }
     );
   const approvals = createApprovalService({
     store,

@@ -50,18 +50,31 @@ export function createGuardScript(scriptPath: string | null, timeoutMs = 8000): 
     });
 }
 
+/** The fields of a hook answer that say nothing about permission. */
+const QUIET_FIELDS = new Set(["continue", "suppressOutput", "systemMessage", "hookSpecificOutput"]);
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 function readVerdict(out: string): GuardVerdict {
   if (!out.trim()) return { kind: "ok" };
+  let answer: unknown;
   try {
-    const parsed = JSON.parse(out) as {
-      hookSpecificOutput?: { permissionDecision?: unknown; permissionDecisionReason?: unknown };
-    };
-    const answer = parsed.hookSpecificOutput;
-    if (answer?.permissionDecision === undefined || answer.permissionDecision === "ask" || answer.permissionDecision === "allow") {
-      return { kind: "ok" };
-    }
-    return { kind: "denied", reason: String(answer.permissionDecisionReason ?? "The safety guard forbids it.").slice(0, 400) };
+    answer = JSON.parse(out);
   } catch {
     return { kind: "unavailable" };
   }
+  if (!isRecord(answer)) return { kind: "unavailable" };
+  const details = isRecord(answer.hookSpecificOutput) ? answer.hookSpecificOutput : {};
+  const denied = (reason: unknown): GuardVerdict => ({
+    kind: "denied",
+    reason: (typeof reason === "string" && reason ? reason : "The safety guard forbids it.").slice(0, 400),
+  });
+  if (answer.continue === false || answer.decision === "block" || answer.decision === "deny") {
+    return denied(answer.reason ?? answer.stopReason);
+  }
+  const decision = details.permissionDecision;
+  if (decision === "ask" || decision === "allow") return { kind: "ok" };
+  if (decision !== undefined) return denied(details.permissionDecisionReason);
+  return Object.keys(answer).every((key) => QUIET_FIELDS.has(key)) ? { kind: "ok" } : { kind: "unavailable" };
 }

@@ -75,8 +75,10 @@ export function describeCommand(
   const more = steps.length > 1 ? ` (+${steps.length - 1} more)` : "";
   const actions = steps.slice(0, 4).map((s, i) => (i === 0 ? s.action : s.action[0]!.toLowerCase() + s.action.slice(1)));
   if (steps.length > 4) actions.push(`does ${steps.length - 4} more things`);
+  const moves = parsed.commands.filter((c) => c.words[0] === "cd").map((c) => c.words[1] ?? "your home folder");
+  const place = moves.length > 0 ? `It starts in ${folder} and moves to ${cut(moves.join(", then "), 200)}.` : `It runs in ${folder}.`;
   return {
     title: `${cut(steps[0]!.title, MAX_TITLE_CHARS - more.length)}${more}`,
-    plainSummary: `${cut(actions.join(", then "), 400)}. It runs in ${folder}.${warning}`,
+    plainSummary: `${cut(actions.join(", then "), 400)}. ${place}${warning}`,
   };
 }

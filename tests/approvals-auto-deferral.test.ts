@@ -119,15 +119,34 @@ describe("deferring a prompt nobody answers", () => {
     const prompt = promptFor(s.repo, "rm -rf dist");
     await s.show(prompt, 4 * MINUTE);
     s.auto.observe([]);
-    s.tick(20_000);
-    await s.show(prompt, 0);
-    s.auto.observe([]);
     s.tick(31_000);
     s.auto.observe([]);
     await s.show(prompt, 4 * MINUTE);
     expect(s.cancelled).toHaveLength(0);
     await s.show(prompt, MINUTE);
     expect(s.cancelled).toHaveLength(1);
+
+    const t = setup(() => ({ delivered: true }));
+    const other = promptFor(t.repo, "rm -rf dist");
+    await t.show(other, 4 * MINUTE);
+    t.auto.observe([]);
+    t.tick(20_000);
+    await t.show(other, 30_000);
+    expect(t.cancelled).toHaveLength(0);
+    await t.show(other, 10_000);
+    expect(t.cancelled).toHaveLength(1);
+  });
+
+  it("keeps a private prompt private", async () => {
+    for (const [over, local] of [
+      [{}, false],
+      [{ isPrivate: true }, true],
+      [{ command: "ls Health/x", exactCommand: "ls Health/x" }, true],
+    ] as const) {
+      const s = setup(() => ({ delivered: true }));
+      await s.show(promptFor(s.repo, "rm -rf dist", over), 5 * MINUTE);
+      expect(s.service.getSummary().items).toMatchObject([{ local }]);
+    }
   });
 
   it("keeps nothing when somebody answered first", async () => {
@@ -228,8 +247,7 @@ async function overHerdr() {
       " ❯ 1. Yes",
       "   2. No",
     ].join("\n");
-  const setState = (state: object) => fs.writeFileSync(file("herdr.json"), JSON.stringify(state));
-  setState({ status: "blocked", seq: 5, screen: screen(tag) });
+  fs.writeFileSync(file("herdr.json"), JSON.stringify({ status: "blocked", seq: 5, screen: screen(tag) }));
   fs.writeFileSync(
     file("herdr"),
     `#!/usr/bin/env node
@@ -243,15 +261,18 @@ const cmd = args.slice(0, 2).join(" ");
 if (cmd === "api snapshot") console.log(JSON.stringify({ result: { snapshot: { workspaces: [{ workspace_id: "w1A", number: 1, label: "GARAGE", tab_count: 1 }], tabs: [{ tab_id: "w1A:t1", workspace_id: "w1A" }], panes: [pane], agents: [pane] } } }));
 else if (cmd === "agent list") console.log(JSON.stringify({ result: { agents: [pane] } }));
 else if (cmd === "agent get") console.log(JSON.stringify({ result: { agent: pane } }));
-else if (cmd === "pane read") {
-  console.log(st.screen);
-  if (st.afterRead) fs.writeFileSync(stateFile, JSON.stringify(st.afterRead));
-}
+else if (cmd === "pane read") console.log(st.screen);
 else if (cmd === "pane send-keys") fs.writeFileSync(stateFile, JSON.stringify({ status: "idle", seq: st.seq + 1, screen: "ready" }));
 else if (cmd !== "agent prompt") process.exit(1);
 `,
     { mode: 0o755 }
   );
+  // The guard runs after the look at the screen and before the key, so a change made here is a real race.
+  fs.writeFileSync(
+    file("guard.py"),
+    `import os\nif os.path.exists(${JSON.stringify(file("next.json"))}):\n    os.replace(${JSON.stringify(file("next.json"))}, ${JSON.stringify(file("herdr.json"))})\n`
+  );
+  const changeBeforeKey = (state: object) => fs.writeFileSync(file("next.json"), JSON.stringify(state));
   const stateDir = file("desk");
   const hints = getPendingHookApprovalsDir(stateDir);
   fs.mkdirSync(hints, { recursive: true, mode: 0o700 });
@@ -281,7 +302,7 @@ else if (cmd !== "agent prompt") process.exit(1);
       scratchDir: file("scratch"),
       userName: "Alice",
       paths: { herdrBin: file("herdr"), vaultDir: null, ffBinDir: q.dir },
-      approvals: { ...DEFAULT_APPROVALS_CONFIG, timeoutMs: 0 },
+      approvals: { ...DEFAULT_APPROVALS_CONFIG, timeoutMs: 0, guardScript: file("guard.py") },
     })
   );
   const herdr = makeHerdrAdapter({ ...cfg, herdrBin: file("herdr"), store: events, privacy: cfg.privacy, permissionPostSendWaitMs: 0 });
@@ -298,7 +319,8 @@ else if (cmd !== "agent prompt") process.exit(1);
   };
   const calls = (name: string): string[][] =>
     fs.readFileSync(file("calls.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]).filter((a) => a.slice(0, 2).join(" ") === name);
-  return { queue, poll, calls, setState, screen, tag, command };
+  const audits = () => events.recentEvents().map((e) => e.summary);
+  return { queue, poll, calls, changeBeforeKey, screen, tag, command, audits };
 }
 
 describe("deferring over the real Herdr adapter", () => {
@@ -322,13 +344,14 @@ describe("deferring over the real Herdr adapter", () => {
       { status: "blocked", seq: 5, screen: "other" },
     ]) {
       const h = await overHerdr();
-      const snap = await h.poll();
-      expect(snap.hookPrompts).toHaveLength(1);
-      h.setState({
+      h.changeBeforeKey({
         ...next,
         screen: next.screen === "same" ? h.screen(h.tag) : next.screen === "other" ? h.screen("a1b2c3-ffffffff") : next.screen,
       });
-      await h.queue.autoDeferral!.close();
+      expect((await h.poll()).hookPrompts).toHaveLength(1);
+      const looks = h.calls("agent list").length + h.calls("api snapshot").length + h.calls("pane read").length;
+      expect(await until(() => h.audits().some((a) => a.includes("Prompt not deferred")))).toBe(true);
+      expect(h.calls("agent list").length + h.calls("api snapshot").length + h.calls("pane read").length).toBeGreaterThan(looks);
       expect(h.calls("pane send-keys")).toEqual([]);
       expect(h.queue.approvals.getSummary().items).toEqual([]);
     }

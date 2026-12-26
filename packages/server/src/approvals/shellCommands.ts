@@ -12,8 +12,11 @@ export interface SimpleCommand {
   readonly words: ReadonlyArray<string>;
 }
 
+export type ShellJoin = "&&" | "||" | ";" | "|";
+
 export type ParsedShell =
-  | { readonly ok: true; readonly commands: ReadonlyArray<SimpleCommand> }
+  /** `joins[i]` stands between `commands[i]` and `commands[i + 1]`. */
+  | { readonly ok: true; readonly commands: ReadonlyArray<SimpleCommand>; readonly joins: ReadonlyArray<ShellJoin> }
   | { readonly ok: false; readonly why: string };
 
 const HARMLESS_REDIRECT_RE = /^>\s*(?:&[12]|\/dev\/null)(?=[\s;|&]|$)/;
@@ -28,6 +31,7 @@ export const GLOB_RE = /[*?[\]]/;
 
 export function parseShell(command: string, homeDir = os.homedir()): ParsedShell {
   const commands: SimpleCommand[] = [];
+  const joins: ShellJoin[] = [];
   let words: string[] = [];
   let word = "";
   let inWord = false;
@@ -40,10 +44,14 @@ export function parseShell(command: string, homeDir = os.homedir()): ParsedShell
     inWord = false;
     quoted = false;
   };
-  const endCommand = () => {
+  /** Ends the command before a join. False when there was none, as in `&& ls`. */
+  const endCommand = (join: ShellJoin): boolean => {
     endWord();
-    if (words.length > 0) commands.push({ words });
+    if (words.length === 0) return false;
+    commands.push({ words });
+    joins.push(join);
     words = [];
+    return true;
   };
 
   for (let i = 0; i < command.length; i++) {
@@ -77,21 +85,23 @@ export function parseShell(command: string, homeDir = os.homedir()): ParsedShell
       i++;
     } else if (ch === " " || ch === "\t") {
       endWord();
-    } else if (ch === "\n" || ch === ";") {
-      if (ch === ";" && next === ";") return no("a case block");
-      endCommand();
+    } else if (ch === "\n") {
+      endCommand(";");
+    } else if (ch === ";") {
+      if (next === ";") return no("a case block");
+      if (!endCommand(";")) return no("a join without a command");
     } else if (ch === "&") {
       const redirect = HARMLESS_BOTH_REDIRECT_RE.exec(command.slice(i));
       if (redirect) {
         endWord();
         i += redirect[0].length - 1;
       } else if (next === "&") {
-        endCommand();
+        if (!endCommand("&&")) return no("a join without a command");
         i++;
       } else return no("a background job");
     } else if (ch === "|") {
       if (next === "&") return no("an unusual pipe");
-      endCommand();
+      if (!endCommand(next === "|" ? "||" : "|")) return no("a join without a command");
       if (next === "|") i++;
     } else if (ch === ">") {
       const redirect = HARMLESS_REDIRECT_RE.exec(command.slice(i));
@@ -124,19 +134,22 @@ export function parseShell(command: string, homeDir = os.homedir()): ParsedShell
       inWord = true;
     }
   }
-  endCommand();
+  endCommand(";");
   if (commands.length === 0) return no("no command");
   for (const { words: w } of commands) {
     if (RESERVED_WORDS.has(w[0]!)) return no("a shell block");
     if (ASSIGNMENT_RE.test(w[0]!)) return no("an environment change");
   }
-  return { ok: true, commands };
+  return { ok: true, commands, joins: joins.slice(0, -1) };
 }
 
 /** The absolute path a word names when used in `cwd`, without following links. */
 export function resolveWord(word: string, cwd: string): string {
   return path.resolve(cwd, word);
 }
+
+/** After a link or a glob, `..` leads somewhere else than the text says. */
+export const stepsUp = (word: string): boolean => word.split("/").includes("..");
 
 /** True when `target` is strictly below `root`. */
 export function isInside(target: string, root: string): boolean {

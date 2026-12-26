@@ -1,6 +1,7 @@
 import os from "node:os";
 import path from "node:path";
-import { commandName, GLOB_RE, isInside, parseShell, resolveWord } from "./shellCommands.js";
+import { commandName, parseShell } from "./shellCommands.js";
+import { treeDeleteReason } from "./treeDeletes.js";
 
 /**
  * Commands that may never enter the Deferred Approvals Queue and never run from it. This repeats the
@@ -15,14 +16,16 @@ export interface HardDenyContext {
   readonly protectedRoots?: ReadonlyArray<string>;
 }
 
+const FORCE_PUSH = "It force-pushes, which can erase work on the server.";
 const SEALED_READ = "It touches sealed sign-in tokens, keys or passwords.";
 const WHOLE_FOLDER = "It would delete a whole protected folder.";
 
+/** Force options of `git push`. Git accepts shortened long options, so `--mir` is `--mirror`. */
+const FORCE_OPTION = String.raw`(?:--(?:forc?e?|m[a-z]*)(?:-[a-z-]*)?(?![a-z])|-[a-zA-Z]*f[a-zA-Z]*\b|\+\S)`;
+const FORCE_WORD_RE = new RegExp(`^${FORCE_OPTION}`, "i");
+
 const RULES: ReadonlyArray<readonly [RegExp, string]> = [
-  [
-    /\bgit\b[^;|&\n]*\bpush\b[^;|&\n]*\s(?:--force(?:-with-lease|-if-includes)?\b|--mirror\b|-[a-zA-Z]*f[a-zA-Z]*\b|\+\S)/i,
-    "It force-pushes, which can erase work on the server.",
-  ],
+  [new RegExp(String.raw`\bgit\b[^;|&\n]*\bpush\b[^;|&\n]*\s${FORCE_OPTION}`, "i"), FORCE_PUSH],
   [/\bsupabase\b[^;|&\n]*\bdb\s+push\b/i, "It changes the live database."],
   [/\bsupabase\b(?=[^;|&\n]*--linked\b)[^;|&\n]*\bdb\s+reset\b/i, "It resets the live database."],
   [/api\.supabase\.com/i, "It talks to the live database service directly."],
@@ -43,7 +46,7 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
 ];
 
 /** `rm` with a recursive flag anywhere, up to the space before one of its targets. */
-const RECURSIVE_RM = String.raw`\brm\b(?=[^;|&\n]*\s(?:-[a-zA-Z]*r[a-zA-Z]*|--recursive)\b)[^;|&\n]*\s`;
+const RECURSIVE_RM = String.raw`\brm\b(?=[^;|&\n]*\s(?:-[a-zA-Z]*r[a-zA-Z]*|--r[a-z]*)\b)[^;|&\n]*\s`;
 /** The folder ends here: optionally `/`, `/*` or `/.`, then the end of the word. */
 const FOLDER_END = String.raw`(?:\/(?:\*|\.)?)?(?:\s|$|[;&|)])`;
 
@@ -54,20 +57,21 @@ function hasGlobbedTokenFolder(text: string): boolean {
   return text.split(/[\s'";|&]+/).some((t) => /m365/i.test(t) && /[*?[\]$]/.test(t));
 }
 
-/** The folder itself, any folder above it, and `/`. */
-function isProtectedFolder(target: string, roots: ReadonlyArray<string>): boolean {
-  return target === path.parse(target).root || roots.some((root) => target === root || isInside(root, target));
-}
-
-function deletesTrees(name: string, args: ReadonlyArray<string>): boolean {
-  if (name === "rm") return args.some((a) => /^-[a-zA-Z]*[rR]/.test(a) || a === "--recursive");
-  if (name === "find") return args.some((a) => a === "-delete" || commandName(a) === "rm");
-  return name === "trash";
+/** Reads the words themselves, so a quoted `;` between `push` and `--force` hides nothing. */
+function forcePushes(command: string, home: string): boolean {
+  const parsed = parseShell(command, home);
+  if (!parsed.ok) return /\bpush\b/i.test(command) && /(?:^|[\s"'])--(?:forc?e?\b|mi[a-z]*)/i.test(command);
+  return parsed.commands.some(({ words }) => {
+    const push = words.indexOf("push", words.findIndex((w) => commandName(w) === "git"));
+    return words.some((w) => commandName(w) === "git") && push > 0 && words.slice(push + 1).some((w) => FORCE_WORD_RE.test(w));
+  });
 }
 
 /** Returns why the command is refused, or null when no hard-deny rule matches. */
-export function hardDenyReason(command: string, ctx: HardDenyContext): string | null {
-  if (command.includes("\0")) return "It contains a hidden control character.";
+export function hardDenyReason(input: string, ctx: HardDenyContext): string | null {
+  if (input.includes("\0")) return "It contains a hidden control character.";
+  // The shell drops a backslash at the end of a line before it reads the command.
+  const command = input.replace(/\\\r?\n/g, "");
   const home = path.resolve(ctx.homeDir ?? os.homedir());
   const roots = [home, ...(ctx.protectedRoots ?? []).map((r) => path.resolve(r))];
   const folders = ["~", "$HOME", "${HOME}", ...roots].map(escapeRe).join("|");
@@ -84,28 +88,6 @@ export function hardDenyReason(command: string, ctx: HardDenyContext): string | 
     if (hasGlobbedTokenFolder(text)) return SEALED_READ;
     if (wholeFolderRm.test(text)) return WHOLE_FOLDER;
   }
-
-  const parsed = parseShell(command, home);
-  if (!parsed.ok) return null;
-  let cwd: string | null = path.resolve(ctx.cwd || "/");
-  for (const { words } of parsed.commands) {
-    const name = commandName(words[0]!) ?? path.basename(words[0]!);
-    const args = words.slice(1);
-    if (name === "cd") {
-      cwd = args.length === 0 ? home : cwd && args.length === 1 && args[0] !== "-" ? resolveWord(args[0]!, cwd) : null;
-      continue;
-    }
-    if (!deletesTrees(name, args)) continue;
-    for (const arg of args) {
-      if (arg.startsWith("-")) {
-        if (name === "find") break; // find's folders come before its first option
-        continue;
-      }
-      if (cwd === null && !path.isAbsolute(arg)) return "It deletes files, but Desk cannot tell in which folder.";
-      const target = resolveWord(arg, cwd ?? "/");
-      const folder = GLOB_RE.test(path.basename(target)) ? path.dirname(target) : target;
-      if (isProtectedFolder(folder, roots)) return WHOLE_FOLDER;
-    }
-  }
-  return null;
+  if (forcePushes(command, home)) return FORCE_PUSH;
+  return treeDeleteReason(command, ctx.cwd ? [path.resolve(ctx.cwd)] : null, { home, roots });
 }

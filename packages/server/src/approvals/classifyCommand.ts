@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { DeferredApprovalCategory } from "@desk-v2/schema";
-import { commandName, GLOB_RE, isInside, parseShell, resolveWord } from "./shellCommands.js";
+import { knownGitOptions, knownToolOptions } from "./knownOptions.js";
+import { commandName, GLOB_RE, isInside, parseShell, resolveWord, stepsUp } from "./shellCommands.js";
 
 /**
  * Decides whether a queued command may be part of a Bulk Approve. This is an allowlist: a command is
@@ -27,6 +28,15 @@ export interface CommandClass {
 
 type Verdict = CommandClass | "neutral";
 
+/** Where a part of the command runs. */
+interface Place {
+  readonly here: string;
+  /** Desk is sure that this is the folder the item was queued from. Only there is git drift checked. */
+  readonly inWorkFolder: boolean;
+  /** Only what lies below these folders may be changed in bulk. */
+  readonly roots: ReadonlyArray<string>;
+}
+
 const PRODUCTION: CommandClass = { category: "production", bulkEligible: false };
 const OTHER: CommandClass = { category: "other", bulkEligible: false };
 const safe = (category: DeferredApprovalCategory): CommandClass => ({ category, bulkEligible: true });
@@ -38,16 +48,20 @@ const PRODUCTION_TEXT_RE =
   /\bgit\b[^;|&\n]*\bpush\b|\bgh\b[^;|&\n]*\b(?:pr\s+merge|release|workflow|api)\b|\b(?:vercel|netlify|wrangler|flyctl|fly|heroku|firebase|gcloud|aws|terraform|pulumi|kubectl|helm|supabase|psql|pg_restore|railway)\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bdocker\s+push\b|\bmigrat(?:e|ion)\b/i;
 const LIVE_REFS = new Set(["main", "master", "production", "prod", "live", "release", "releases", "deploy", "head", "gh-pages", "trunk"]);
 const REF_RE = /^\w[\w./-]*(?::\w[\w./-]*)?$/;
+const REMOTE_NAME_RE = /^\w[\w.-]*$/;
 
 const READ_ONLY = new Set(["ls", "pwd", "echo", "true", "cat", "head", "tail", "wc", "grep", "test", "which", "stat", "du"]);
+const DELETES = new Set(["rm", "rmdir", "unlink", "trash"]);
 const FILE_ACTIONS = new Set(["mkdir", "touch", "mv", "cp"]);
 const LOCAL_TOOLS = new Set(["tsc", "vitest", "jest", "eslint", "prettier", "pytest", "ruff"]);
 const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 const INSTALL_ACTIONS = new Set(["install", "i", "add", "ci", "remove", "uninstall", "rm", "update", "up", "dedupe", "prune"]);
-const SAFE_SCRIPT_RE = /^(?:build|test|lint|typecheck|check|format|fmt|clean)(?:[:-][a-z0-9:-]+)?$/i;
-const GIT_ESCAPE_RE = /^--(?:exec|upload-pack|receive-pack|output|ext-diff|textconv|config|strategy)/;
-const GIT_READ_ONLY =new Set(["status", "log", "diff", "show", "fetch", "rev-parse"]);
+/** A package script can be anything, so only the three names whose meaning everybody shares are in. */
+const SAFE_SCRIPTS = new Set(["build", "test", "lint"]);
+const GIT_READ_ONLY = new Set(["status", "log", "diff", "show", "fetch", "rev-parse"]);
 const GIT_LOCAL = new Set(["add", "commit", "checkout", "switch", "restore", "merge", "rebase", "cherry-pick", "reset", "clean", "pull", "mv", "rm"]);
+const STASH_ACTIONS = new Set(["push", "save", "apply", "pop", "list", "show"]);
+const WORKTREE_ACTIONS = new Set(["add", "remove", "prune", "list"]);
 
 function isLiveRef(ref: string): boolean {
   const parts = ref.toLowerCase().split(/[/:]/);
@@ -71,94 +85,114 @@ function staysInside(target: string, root: string): boolean {
   }
 }
 
-function classifySimple(words: ReadonlyArray<string>, cwd: string, ctx: ClassifyContext): Verdict {
+function isSafeTarget(word: string, { here, roots }: Place): boolean {
+  if (stepsUp(word)) return false;
+  const target = resolveWord(word, here);
+  if (target.toLowerCase().split(path.sep).includes(".git")) return false;
+  // A glob is fine as the last part below a named folder (`dist/*`). Further up it could follow a link.
+  const parts = word.split("/");
+  const firstGlob = parts.findIndex((p) => GLOB_RE.test(p));
+  if (firstGlob >= 0 && firstGlob !== parts.length - 1) return false;
+  const named = firstGlob < 0 ? target : path.dirname(target);
+  return roots.some((root) => staysInside(named, root));
+}
+
+function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: ClassifyContext): Verdict {
   const name = commandName(words[0]!);
   const args = words.slice(1);
   if (!name) return OTHER;
   if (READ_ONLY.has(name)) return "neutral";
 
-  const home = path.resolve(ctx.homeDir ?? os.homedir());
-  const workFolder = cwd !== home && !isInside(home, cwd) && cwd !== path.parse(cwd).root ? [cwd] : [];
-  const roots = [...workFolder, ...(ctx.scratchDir ? [path.resolve(ctx.scratchDir)] : []), "/tmp", "/private/tmp"];
-  const isSafeTarget = (word: string): boolean => {
-    const target = resolveWord(word, cwd);
-    const segments = target.split(path.sep);
-    if (segments.includes(".git")) return false;
-    // A glob is fine below a named folder (`dist/*`), never as the folder itself (`*`).
-    const firstGlob = segments.findIndex((s) => GLOB_RE.test(s));
-    const literal = firstGlob < 0 ? target : segments.slice(0, firstGlob).join(path.sep);
-    return roots.some((root) => staysInside(literal, root));
-  };
+  const options = args.filter((a) => a.startsWith("-"));
   const targets = args.filter((a) => !a.startsWith("-"));
-  const allTargetsSafe = targets.length > 0 && targets.every(isSafeTarget);
-
-  if (name === "rm" || name === "rmdir" || name === "unlink" || name === "trash") {
-    return allTargetsSafe ? safe("cleanup") : alone("cleanup");
+  if (DELETES.has(name) || FILE_ACTIONS.has(name)) {
+    const category = DELETES.has(name) ? "cleanup" : "local";
+    return targets.length > 0 && targets.every((t) => isSafeTarget(t, place)) ? safe(category) : alone(category);
   }
-  if (FILE_ACTIONS.has(name)) return allTargetsSafe ? safe("local") : alone("local");
-  if (name === "git") return classifyGit(args, ctx, cwd);
+  if (name === "git") return classifyGit(args, ctx, place);
   if (name === "gh") return args[0] === "pr" && args[1] === "merge" ? PRODUCTION : OTHER;
 
   // From here on the words themselves say what is reached, so any hint of live work decides.
   if (words.some((w) => PRODUCTION_WORD_RE.test(w))) return PRODUCTION;
   if (args.some((a) => a.includes("://") || a.startsWith("git+") || a.startsWith("git@"))) return OTHER;
+  if (!knownToolOptions(options) || targets.some((t) => path.isAbsolute(t) || stepsUp(t))) return OTHER;
+  const action = args[0] ?? "";
   if (PACKAGE_MANAGERS.has(name)) {
-    const action = args[0] ?? "";
     if (INSTALL_ACTIONS.has(action)) return safe("install");
-    const script = action === "run" ? args[1] ?? "" : action;
-    return SAFE_SCRIPT_RE.test(script) ? safe("local") : OTHER;
+    return SAFE_SCRIPTS.has(action === "run" ? args[1] ?? "" : action) ? safe("local") : OTHER;
   }
-  if (name === "brew") return ["install", "upgrade", "uninstall"].includes(args[0] ?? "") ? safe("install") : OTHER;
-  if (name === "pip" || name === "pip3") return ["install", "uninstall"].includes(args[0] ?? "") ? safe("install") : OTHER;
-  if (name === "uv") return ["add", "sync", "remove", "lock"].includes(args[0] ?? "") ? safe("install") : OTHER;
-  if (name === "swift" || name === "cargo") return ["build", "test"].includes(args[0] ?? "") ? safe("local") : OTHER;
+  if (name === "brew") return ["install", "upgrade", "uninstall"].includes(action) ? safe("install") : OTHER;
+  if (name === "pip" || name === "pip3") return ["install", "uninstall"].includes(action) ? safe("install") : OTHER;
+  if (name === "uv") return ["add", "sync", "remove", "lock"].includes(action) ? safe("install") : OTHER;
+  if (name === "swift" || name === "cargo") return ["build", "test"].includes(action) ? safe("local") : OTHER;
   return LOCAL_TOOLS.has(name) ? safe("local") : OTHER;
 }
 
-function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, cwd: string): Verdict {
+function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: Place): Verdict {
   const sub = args[0] ?? "";
-  const rest = args.slice(1);
-  const names = rest.filter((a) => !a.startsWith("-"));
   // A global option (`-C`, `-c`, `--git-dir`) can point at another repository or change what git runs.
   if (sub.startsWith("-")) return args.includes("push") ? PRODUCTION : alone("git");
-  // Options that make git run another program or write to a chosen file.
-  if (sub !== "push" && rest.some((a) => GIT_ESCAPE_RE.test(a) || (sub === "rebase" && /^-\w*x/.test(a)))) {
-    return alone("git");
+  const options = args.slice(1).filter((a) => a.startsWith("-"));
+  const names = args.slice(1).filter((a) => !a.startsWith("-"));
+  const known = knownGitOptions(sub, options);
+  if (sub === "push") {
+    // Only `git push <remote> <named branches>` in the folder the item was queued from is bulk eligible.
+    const [remote, ...refs] = names;
+    const url = remote && place.inWorkFolder ? ctx.pushRemotes?.get(remote) : undefined;
+    if (!known || !url || refs.length === 0) return PRODUCTION;
+    if (refs.some((r) => !REF_RE.test(r) || isLiveRef(r))) return PRODUCTION;
+    const owned = ctx.productionOwners.some((o) => url.toLowerCase().split(/[/:@]/).includes(o.toLowerCase()));
+    return owned ? PRODUCTION : safe("git");
   }
+  if (!known) return alone("git");
+  // An address instead of the name of a remote can make git run a program.
+  if ((sub === "fetch" || sub === "pull") && names[0] !== undefined && !REMOTE_NAME_RE.test(names[0])) return alone("git");
   if (GIT_READ_ONLY.has(sub)) return "neutral";
+  if (!place.inWorkFolder) return alone("git");
   if (GIT_LOCAL.has(sub)) return safe("git");
   if (sub === "branch") return names.length > 0 && !names.some(isLiveRef) ? safe("git") : alone("git");
-  if (sub === "stash") return safe("git");
-  if (sub === "worktree") return ["add", "remove", "prune", "list"].includes(rest[0] ?? "") ? safe("git") : alone("git");
-  if (sub !== "push") return alone("git");
-
-  // Only `git push <remote> <named branches>` in the folder the item was queued from is bulk eligible.
-  const flags = rest.filter((a) => a.startsWith("-"));
-  const plainFlags = flags.every((f) => ["-u", "--set-upstream", "-q", "--quiet", "-d", "--delete"].includes(f));
-  const [remote, ...refs] = names;
-  const url = remote && cwd === path.resolve(ctx.cwd) ? ctx.pushRemotes?.get(remote) : undefined;
-  if (!plainFlags || !url || refs.length === 0) return PRODUCTION;
-  if (refs.some((r) => !REF_RE.test(r) || isLiveRef(r))) return PRODUCTION;
-  const owned = ctx.productionOwners.some((o) => url.toLowerCase().split(/[/:@]/).includes(o.toLowerCase()));
-  return owned ? PRODUCTION : safe("git");
+  if (sub === "stash") return names.length === 0 || STASH_ACTIONS.has(names[0]!) ? safe("git") : alone("git");
+  if (sub === "worktree") return WORKTREE_ACTIONS.has(names[0] ?? "") ? safe("git") : alone("git");
+  return alone("git");
 }
 
 export function classifyCommand(command: string, ctx: ClassifyContext): CommandClass {
   const parsed = parseShell(command, ctx.homeDir);
   if (!parsed.ok) return PRODUCTION_TEXT_RE.test(command) || PRODUCTION_WORD_RE.test(command) ? PRODUCTION : OTHER;
-  let cwd = path.resolve(ctx.cwd);
+
+  const work = path.resolve(ctx.cwd);
+  const home = path.resolve(ctx.homeDir ?? os.homedir());
+  // Lower case, because macOS treats `/users` and `/Users` as one folder.
+  const holdsHome = work.toLowerCase() === home.toLowerCase() || isInside(home.toLowerCase(), work.toLowerCase());
+  // Always the folder the item was queued from: a `cd` must not make another folder trusted.
+  const roots = [
+    ...(holdsHome || work === path.parse(work).root ? [] : [work]),
+    ...(ctx.scratchDir ? [path.resolve(ctx.scratchDir)] : []),
+    "/tmp",
+    "/private/tmp",
+  ];
+  // After `cd x && ...` the shell is in `x`. With any other join the `cd` may have failed or been skipped.
+  const certain = parsed.joins.every((join) => join === "&&");
+  let here = work;
+  let known = true;
   let result: CommandClass | null = null;
   for (const { words } of parsed.commands) {
     if (words[0] === "cd") {
-      if (words.length !== 2 || words[1] === "-" || GLOB_RE.test(words[1]!)) return OTHER;
-      cwd = resolveWord(words[1]!, cwd);
+      const to = words[1] ?? "";
+      if (!certain || words.length !== 2 || to.startsWith("-") || GLOB_RE.test(to) || stepsUp(to)) {
+        known = false;
+      } else {
+        here = resolveWord(to, here);
+        known &&= here === work || roots.some((root) => here === root || staysInside(here, root));
+      }
       continue;
     }
-    const verdict = classifySimple(words, cwd, ctx);
+    const verdict = classifySimple(words, { here, inWorkFolder: known && here === work, roots }, ctx);
     if (verdict === "neutral") continue;
     if (verdict.category === "production") return PRODUCTION;
     if (!result || (result.bulkEligible && !verdict.bulkEligible)) result = verdict;
   }
-  if (result?.bulkEligible === false && PRODUCTION_TEXT_RE.test(command)) return PRODUCTION;
-  return result ?? safe("local");
+  result ??= safe("local");
+  if (!known) result = alone(result.category);
+  return !result.bulkEligible && PRODUCTION_TEXT_RE.test(command) ? PRODUCTION : result;
 }

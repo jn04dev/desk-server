@@ -14,6 +14,8 @@ A Space that asks for permission used to stop until somebody answered. Now Desk 
 
 A hard-denied command is cancelled too, but never queued. When the guard does not answer, or the queue cannot be saved, the prompt stays as it is.
 
+Hard-denied are: force pushes, live database changes, reads of sign-in tokens and keys, calls to Desk's own approval routes, and deletes of a whole protected folder (home, vault, `/`). A recursive delete is also refused when Desk cannot tell what it would hit, for example `rm -rf "$DIR"` or `cd x; rm -rf *`. The Space is told to name each path in full.
+
 Only prompts with a confirm tag are deferred, so prompts of agy and prompts that did not come from the guard still wait for an answer.
 
 ## What happens on approval
@@ -21,13 +23,15 @@ Only prompts with a confirm tag are deferred, so prompts of agy and prompts that
 In this order, for every command: caller still allowed, built-in hard-deny rules, guard script, folder still there, (Bulk Approve only) classification read again, git commit and branch unchanged, caller still allowed. Then the item is saved as `running`, and only then the command starts.
 
 - **Once.** A second tap, or a tap on another device, gets `409`. After a restart a running item becomes `failed` ("result is unknown"); it is never started again.
-- **Drift.** A new commit or another branch since the command was queued makes the item `stale`. `allowStale: true` runs it after a review, on its own, and only while the folder is still in the state that was reviewed.
+- **Drift.** A new commit or another branch since the command was queued makes the item `stale`. `allowStale: true` runs it after a review, on its own, and only while the folder is still in the state that was reviewed. It never helps when Desk cannot read the git state.
 - **Exactly as asked.** The stored command runs unchanged through `zsh -lc`, in its folder, with a small environment and no input. Commands in one folder run one after the other.
 - **Not runnable.** A command that held a secret, or was too long for its hint (2048 characters), is shown but cannot run from Desk (`replayable: false`).
 
 ## Bulk Approve
 
-`bulkEligible` is an allowlist. It is true only when Desk can read the whole command and every part is a known local action: deleting inside the work folder, `~/scratch` or `/tmp`; local git work; a push of named, non-live branches; package installs; build, test and lint scripts.
+`bulkEligible` is an allowlist. It is true only when Desk can read the whole command and every part is a known local action: deleting inside the work folder, `~/scratch` or `/tmp`; local git work; a push of named, non-live branches; package installs; the package scripts `build`, `test` and `lint`.
+
+Not eligible, because the text does not say for certain what happens: a `cd` out of the work folder or before a join other than `&&`, a path with `..`, a glob that is not the last part of a path, git work in another folder than the item's own, and any option that is not in `knownOptions.ts`.
 
 Everything else is approved one at a time. Always production: pushes to `main`, `master`, `prod`, `release`, `live` or a version tag, any push without named branches, any push to a repository of `productionOwners`, every `gh pr merge`, and deploy, publish and database tools. `POST /api/approvals/batch` refuses the whole call with `400` if one id is not eligible, and runs nothing.
 

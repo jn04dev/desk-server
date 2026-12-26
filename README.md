@@ -42,7 +42,7 @@ Open `http://127.0.0.1:8765/` on the host machine to inspect status and generate
 
 ## Configuration
 
-Desk Server reads configuration from `~/.desk-server/config.json` (or `DESK_V2_STATE_DIR/config.json`) and environment variables.
+Desk Server reads configuration from `~/.desk-v2/config.json` (or `DESK_V2_STATE_DIR/config.json`) and environment variables.
 
 | Environment Variable | Purpose | Default |
 | --- | --- | --- |

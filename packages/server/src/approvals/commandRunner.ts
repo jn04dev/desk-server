@@ -26,7 +26,9 @@ const PASSED_ENV = ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TMPDIR
 
 function excerptOf(tail: string, truncated: boolean): string | null {
   // The first line may start in the middle of a secret, where no pattern would recognise it.
-  const whole = truncated ? tail.slice(tail.indexOf("\n") + 1) : tail;
+  const firstBreak = tail.indexOf("\n");
+  if (truncated && firstBreak < 0) return "[one long line of output, not kept]";
+  const whole = truncated ? tail.slice(firstBreak + 1) : tail;
   const clean = redactShellCommandSecrets(whole).trim();
   if (!clean) return null;
   return clean.length <= EXCERPT_CHARS ? clean : `...${clean.slice(clean.length - EXCERPT_CHARS + 3)}`;
