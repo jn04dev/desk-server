@@ -180,7 +180,11 @@ function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: P
   if (GIT_LOCAL.has(sub)) return safe("git");
   if (sub === "branch") return names.length > 0 && !names.some(isLiveRef) ? safe("git") : alone("git");
   if (sub === "stash") return names.length === 0 || STASH_ACTIONS.has(names[0]!) ? safe("git") : alone("git");
-  if (sub === "worktree") return WORKTREE_ACTIONS.has(names[0] ?? "") ? safe("git") : alone("git");
+  if (sub === "worktree") {
+    // A worktree is a folder of its own, so its path must be allowed too. A branch name passes as well.
+    const known = WORKTREE_ACTIONS.has(names[0] ?? "") && names.slice(1).every((n) => isSafeTarget(n, place));
+    return known ? safe("git") : alone("git");
+  }
   return alone("git");
 }
 

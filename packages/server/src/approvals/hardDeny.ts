@@ -76,10 +76,11 @@ function hasGlobbedTokenFolder(text: string): boolean {
   return text.split(/[\s'";|&]+/).some((t) => /m365/i.test(t) && /[*?[\]$]/.test(t));
 }
 
-function isSealedFolder(folder: string): boolean {
-  if (isSealed(folder)) return true;
+/** Whether the path, or what it links to, is sealed. */
+function leadsToSealed(target: string): boolean {
+  if (isSealed(target)) return true;
   try {
-    return isSealed(fs.realpathSync.native(folder));
+    return isSealed(fs.realpathSync.native(target));
   } catch {
     return false;
   }
@@ -91,14 +92,14 @@ function isSealedFolder(folder: string): boolean {
  * command is never bulk eligible, so a person reads it first.
  */
 function namesSealedPath(command: string, start: ReadonlyArray<string>, home: string, nested = 0): boolean {
-  if (start.some(isSealedFolder)) return true;
+  if (start.some(leadsToSealed)) return true;
   const text = command.replace(/\$(?:HOME\b|\{HOME\})/g, home);
   const parsed = parseShell(text, home);
   const commands = parsed.ok ? parsed.commands.map((c) => c.words) : looseCommands(text, { bracesGroup: true, comments: true });
   let folders = [...start];
   for (const words of commands) {
     const paths = words.filter((w) => !w.startsWith("-")).map((w) => w.replace(/^~(?=\/|$)/, home));
-    if (folders.some((folder) => isSealed(paths.map((p) => path.resolve(folder, p)).join("\n")))) return true;
+    if (folders.some((folder) => paths.some((p) => leadsToSealed(path.resolve(folder, p))))) return true;
     // `bash -c '...'`
     const scripts = nested < MAX_NESTED ? paths.filter((p) => /\s/.test(p) && FOLDER_WORD_RE.test(p)) : [];
     if (scripts.some((script) => namesSealedPath(script, folders, home, nested + 1))) return true;
@@ -106,7 +107,7 @@ function namesSealedPath(command: string, start: ReadonlyArray<string>, home: st
     const to = change < 0 ? undefined : paths[change + 1] ?? home;
     if (to === undefined) continue;
     const reached = folders.map((folder) => path.resolve(folder, to));
-    if (reached.some(isSealedFolder)) return true;
+    if (reached.some(leadsToSealed)) return true;
     folders = [...new Set([...folders, ...reached])];
     // Nobody moves through this many folders in one command. Too many to check is a reason to refuse.
     if (folders.length > MAX_FOLDERS) return true;
@@ -134,7 +135,10 @@ function forcePushes(command: string, home: string): boolean {
     const words = withoutMessages(c.words);
     const push = words.indexOf("push", words.findIndex((w) => commandName(w) === "git"));
     const direct = words.some((w) => commandName(w) === "git") && push > 0;
-    return (direct && words.slice(push + 1).some((w) => FORCE_WORD_RE.test(w))) || forcePushText(words.join(" "));
+    if (direct && words.slice(push + 1).some((w) => FORCE_WORD_RE.test(w))) return true;
+    // A script in quotes can hold quotes of its own.
+    const text = words.join(" ");
+    return forcePushText(text) || forcePushText(text.replace(/["'\\]/g, ""));
   });
 }
 

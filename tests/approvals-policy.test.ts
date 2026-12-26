@@ -194,6 +194,9 @@ describe("hard-deny rules of the approvals queue", () => {
     "eval eval eval eval eval eval rm -rf ../..",
     "git rebase --exec 'rm -rf ../..' main",
     "bash -c 'git push --force'",
+    "bash -c 'git push \"--force\" origin main'",
+    "sh -c 'git push --f\\orce origin main'",
+    "eval 'git push \"+main\" origin'",
     "git -c alias.x='push --force' x",
     // After a bracket a new command can begin.
     "case a in a) trash ~;; esac",
@@ -257,7 +260,9 @@ describe("hard-deny rules of the approvals queue", () => {
   it("sees a sealed folder behind a link", () => {
     fs.mkdirSync(path.join(root, "seal", ".ssh"), { recursive: true });
     fs.symlinkSync(path.join(root, "seal", ".ssh"), path.join(root, "seal", "innocent"));
-    expect(deny("cd innocent && cat config", path.join(root, "seal"))).toEqual(expect.any(String));
+    for (const command of ["cd innocent && cat config", "cat innocent", "ls innocent/"]) {
+      expect(deny(command, path.join(root, "seal"))).toEqual(expect.any(String));
+    }
   });
 
   it("follows links to a protected folder", () => {
@@ -300,6 +305,7 @@ describe("bulk eligibility", () => {
     ["ls prototype 2>/dev/null; rm -rf prototype/node_modules", "cleanup"],
     ["git checkout -b feature", "git"],
     ["git branch -D old-feature", "git"],
+    ["git worktree add -b feature trees/feature", "git"],
     ["git push -u origin feature", "git"],
     ["git push origin --delete old-feature", "git"],
     ["pnpm install", "install"],
@@ -425,6 +431,9 @@ describe("bulk eligibility", () => {
     "mv server.key notes.txt",
     "git mv .secrets notes.txt",
     "git show HEAD:.secrets",
+    "git worktree add ../elsewhere/out",
+    "git worktree add -b feature /opt/out",
+    "git worktree remove link/x",
     // After `--` a name may begin with `-`.
     "rm -rf dist -- -x/../../outside",
     "rm --one-file-system -r dist",
