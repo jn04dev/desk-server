@@ -8,6 +8,7 @@ import {
   stripAnsi,
   type PrivacyPathPolicy,
 } from "../privacy.js";
+import { exactHookCommand } from "../approvals/exactCommand.js";
 import { stripBoxBorder } from "./permissionKeys.js";
 import { AGY_APPROVAL_QUESTION_LINE_RE } from "./agyApprovalDialogs.js";
 
@@ -92,6 +93,7 @@ export interface PendingHookApprovalHint {
   readonly confirmTag: string;
   readonly toolName: string;
   readonly command: string;
+  readonly exactCommand: string | null;
   readonly reason: string;
   readonly cwd: string;
   readonly isPrivate: boolean;
@@ -783,6 +785,7 @@ export function readPendingHookHints(
       confirmTag,
       toolName,
       command,
+      exactCommand: exactHookCommand(rec, command),
       reason,
       cwd,
       isPrivate,

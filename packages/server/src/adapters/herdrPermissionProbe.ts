@@ -1,4 +1,5 @@
 import type { Pane, PermissionPrompt, PromptOption } from "@desk-v2/schema";
+import type { VisibleHookPrompt } from "../approvals/autoDeferral.js";
 import { sanitizeForDisplay, stripAnsi, type PrivacyPathPolicy } from "../privacy.js";
 import { AGY_APPROVAL_QUESTION_LINE_RE, titleSignalsNeedsAttention } from "./agyApprovalDialogs.js";
 import type { HerdrRuntimeState } from "./herdrTerminal.js";
@@ -58,6 +59,8 @@ export interface HerdrPermissionProberApi {
   }) => Promise<{
     readonly effectiveActivePanes: ReadonlyArray<Pane>;
     readonly permissions: ReadonlyArray<PermissionPrompt>;
+    /** Guard prompts on screen that carry a confirm tag Desk could match. */
+    readonly hookPrompts: ReadonlyArray<VisibleHookPrompt>;
     readonly blockedCount: number;
     readonly activePermissionPaneIds: ReadonlyArray<string>;
     /** Panes whose visible screen was probed this pass (their prompt cache is kept). */
@@ -253,6 +256,7 @@ export function createHerdrPermissionProber(opts: {
 
       const effectiveActivePanes: Pane[] = [];
       const permissions: PermissionPrompt[] = [];
+      const hookPrompts: VisibleHookPrompt[] = [];
       const activePermissionPaneIds: string[] = [];
       const probedPaneIds: string[] = [];
       const seenHookHintPaneIds: string[] = [];
@@ -344,6 +348,18 @@ export function createHerdrPermissionProber(opts: {
         activePermissionPaneIds.push(p.paneId);
         effectiveActivePanes.push(effectiveStatus === p.status ? p : { ...p, status: effectiveStatus });
         const promptFingerprint = promptInfo.promptFingerprint || undefined;
+        const isPromptLocal = isSpaceLocal || p.local || promptInfo.hintIsPrivate;
+        if (matchedHint && promptFingerprint) {
+          hookPrompts.push({
+            hint: matchedHint,
+            fingerprint: promptFingerprint,
+            agent: p.agent,
+            spaceId: p.workspaceId,
+            spaceKey,
+            spaceLabel: sanitizeForDisplay(spaceLabel),
+            local: isPromptLocal,
+          });
+        }
         permissions.push({
           id: makePermissionPromptId(p.paneId, promptFingerprint),
           spaceKey,
@@ -353,7 +369,7 @@ export function createHerdrPermissionProber(opts: {
           promptText: promptInfo.snippet,
           kind: effectiveStatus === "blocked" || Boolean(matchedHint) ? "approval" : "input",
           detectedAt: matchedHint ? matchedHint.createdAt : p.updatedAt,
-          local: isSpaceLocal || p.local || promptInfo.hintIsPrivate,
+          local: isPromptLocal,
           options: promptInfo.options,
           allowOther: promptInfo.allowOther,
           ...(promptFingerprint ? { promptFingerprint } : {}),
@@ -363,6 +379,7 @@ export function createHerdrPermissionProber(opts: {
       return {
         effectiveActivePanes,
         permissions,
+        hookPrompts,
         blockedCount,
         activePermissionPaneIds,
         probedPaneIds,

@@ -102,6 +102,8 @@ export interface RespondPermissionInput {
   readonly isPrivate?: boolean;
   readonly requireBiometricForAlways?: boolean;
   readonly biometricVerified?: boolean;
+  /** Refuse unless this exact guard prompt is on screen and the answer is nothing but one Esc. */
+  readonly cancelOnlyConfirmTag?: string;
 }
 
 export function makePermissionResponder(ctx: {
@@ -450,6 +452,15 @@ export function makePermissionResponder(ctx: {
               ...("reason" in plan && plan.reason ? { reason: plan.reason } : {}),
               error: plan.error,
             };
+          }
+          if (
+            input.cancelOnlyConfirmTag !== undefined &&
+            (extractVisibleConfirmTag(visibleText) !== input.cancelOnlyConfirmTag ||
+              Boolean(plan.text) ||
+              plan.keys.length !== 1 ||
+              plan.keys[0] !== "esc")
+          ) {
+            return { delivered: false, paneId, refused: true, reason: "prompt_changed", error: PROMPT_CHANGED_ERROR };
           }
           if (
             input.requireBiometricForAlways &&

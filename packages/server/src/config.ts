@@ -13,6 +13,7 @@ import {
   resolveSecurityAndPrivacyConfig,
   type SecuritySettingsController,
 } from "./configPersistence.js";
+import { resolveApprovalsConfig, type ApprovalsConfig } from "./approvals/approvalsConfig.js";
 import { debugCatch, refuseControlChars } from "./privacy.js";
 
 export {
@@ -125,6 +126,7 @@ export interface DeskConfig {
   readonly features?: FeaturesConfig;
   readonly paths?: PathsConfig;
   readonly linear?: LinearConfig;
+  readonly approvals?: ApprovalsConfig;
   readonly fixturePath: string | null;
 }
 
@@ -791,6 +793,7 @@ export function loadConfig(overrides: Partial<DeskConfig> = {}): Effect.Effect<D
       features,
       paths: pathsCfg,
       linear,
+      approvals: yield* resolveApprovalsConfig(rawJson, home, overrides.approvals),
       fixturePath: overrides.fixturePath ?? process.env.DESK_V2_FIXTURE ?? null,
     };
   });

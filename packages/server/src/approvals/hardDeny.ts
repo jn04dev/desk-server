@@ -1,0 +1,252 @@
+import os from "node:os";
+import path from "node:path";
+import { expandGroups, plainAddresses } from "./addresses.js";
+import { createLinkReader } from "./followLinks.js";
+import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
+import { commandName, joinLines, parseShell, withoutMessages } from "./shellCommands.js";
+import { treeDeleteReason } from "./treeDeletes.js";
+
+/**
+ * Commands that may never enter the Deferred Approvals Queue and never run from it. This repeats the
+ * PreToolUse guard's hard-deny rules on purpose: the queue must hold even if the guard is missing. It
+ * runs before a command is stored and again right before it runs, beside the configured guard script.
+ */
+
+export interface HardDenyContext {
+  readonly cwd: string;
+  readonly homeDir?: string;
+  /** Folders that may not be deleted as a whole (the vault), next to the home folder and `/`. */
+  readonly protectedRoots?: ReadonlyArray<string>;
+}
+
+const FORCE_PUSH = "It force-pushes, which can erase work on the server.";
+const SEALED_READ = "It touches sealed sign-in tokens, keys or passwords.";
+const WHOLE_FOLDER = "It would delete a whole protected folder.";
+const SELF_APPROVAL = "It would answer or change approvals by itself.";
+
+/** Force options of `git push`. Git accepts shortened long options, so `--mir` is `--mirror`. */
+const FORCE_OPTION = String.raw`(?:--(?:forc?e?|m[a-z]*)(?:-[a-z-]*)?(?![a-z])|-[a-zA-Z]*f[a-zA-Z]*\b|\+\S)`;
+const FORCE_WORD_RE = new RegExp(`^${FORCE_OPTION}`, "i");
+const FORCE_IN_TEXT_RE = new RegExp(String.raw`\s${FORCE_OPTION}`, "i");
+
+const RULES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\bsupabase\b[^;|&\n]*\bdb\s+push\b/i, "It changes the live database."],
+  [/\bsupabase\b(?=[^;|&\n]*--linked\b)[^;|&\n]*\bdb\s+reset\b/i, "It resets the live database."],
+  [/api\.supabase\.com/i, "It talks to the live database service directly."],
+  [/\bdb-password\b/i, SEALED_READ],
+  [/\bsecurity\s+(?:-\S+\s+)*(?:(?:find|add|delete|set|dump|unlock|show)-[a-z-]+|export\b)/i, SEALED_READ],
+  // The queue must not be able to approve itself.
+  [/\/api\/(?:approvals|permissions)\b|deferred-approvals\.json|pending-hook-approvals/i, SELF_APPROVAL],
+];
+
+/** An address on this Mac with a group that is not a plain number range. A second net below `plainAddresses`. */
+function hasLocalPattern(command: string): boolean {
+  return command.split(/[\s"']+/).some((word) => {
+    const host = /\blocalhost|\b127\.\d|\b0\.0\.0\.0|\[::1?\]/i.exec(word);
+    return host !== null && /\{|\[(?!\d+-\d+\])/.test(word.slice(host.index + host[0].length).split("?")[0]!);
+  });
+}
+
+/** Files and folders with sign-in tokens and keys. Matched on the text and on every path it names. */
+const SEALED_PATHS: ReadonlyArray<RegExp> = [
+  /\.keychain(?:-db)?\b|\bKeychains\b/i,
+  // Dot-folders that hold Microsoft 365 tokens, also when a glob shortens the name.
+  /\.[a-z0-9._-]*m365|-m365|-m36?[*?[]/i,
+  /(?<![\w-])\.(?:ssh|gnupg|aws|netrc|kube|docker)(?![\w.-])/i,
+  /(?<![\w-])\.env(?:\.(?!(?:example|sample|template)\b)[a-z0-9._-]+)?(?![\w.-])/i,
+  // Where npm, git, Python, databases, cloud tools and the agents keep sign-in tokens.
+  /\.(?:npmrc|yarnrc|git-credentials|pypirc|pgpass|my\.cnf|boto|s3cfg|terraformrc|dockercfg|htpasswd|password-store|1password)\b/i,
+  /\.config\/(?:gh|gcloud|op|git\/credentials|vercel|netlify|supabase|stripe)\b|com\.vercel\.cli|\.supabase\/access-token/i,
+  /\b(?:credentials|auth|service[-_]account)\.(?:json|toml|ya?ml|db)(?![\w.-])/i,
+  /\.(?:cargo|gem|terraform\.d)\/credentials/i,
+  /\.(?:pem|p12|pfx|p8|jks|keystore)\b|\/\.key(?![\w.-])/i,
+  // `server.key`, but not `.data.key` in a `jq` filter.
+  /(?<![\w.*?\]-])[\w*?[\]-][\w.*?[\]-]*\.key(?![\w.-])/i,
+  /\bid_(?:rsa|ed25519|ecdsa)\b(?!\.pub)/i,
+  /\.desk\/web\/key\b/i,
+];
+const isSealed = (text: string): boolean => SEALED_PATHS.some((rule) => rule.test(text));
+const MAX_FOLDERS = 32;
+const MAX_LINKED = 32;
+const MAX_DEPTH = 24;
+const MAX_NESTED = 4;
+/** A word that can hold a script of its own. `cat<x` needs no space. */
+const SCRIPT_RE = /[\s<>;|&`]/;
+
+/** `rm` with a recursive flag anywhere, up to the space before one of its targets. */
+const RECURSIVE_RM = String.raw`\brm\b(?=[^;|&\n]*\s(?:-[a-zA-Z]*r[a-zA-Z]*|--r[a-z]*)\b)[^;|&\n]*\s`;
+const WORD_END = "(?:\\s|$|[;&|)}<>`])";
+/** The folder ends here: optionally `/`, `/*` or `/.`, then the end of the word. */
+const FOLDER_END = String.raw`(?:\/(?:\*|\.)?)?${WORD_END}`;
+
+const escapeRe = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** A Microsoft 365 token folder spelled with a glob or a variable. */
+function hasGlobbedTokenFolder(text: string): boolean {
+  return text.split(/[\s'";|&]+/).some((t) => /m365/i.test(t) && /[*?[\]$]/.test(t));
+}
+
+/** Letters before a path that is joined to its option: `-fx`, `-sSfx`. */
+const MAX_JOINED = 6;
+
+/** The word itself, and paths inside it: `--file=x`, `if=x`, `@x`, `HEAD:x`, `-fx`, `{x,y}`. Null when there are too many. */
+function pathsIn(word: string): string[] | null {
+  const words = word.includes("{") ? expandGroups(word, true) : [word];
+  if (!words) return null;
+  return words.flatMap((w) => [
+    w,
+    ...(/[=@:,]/.test(w) ? w.split(/[=@:,]/).filter(Boolean) : []),
+    ...(/^-[a-z]/i.test(w) ? Array.from({ length: MAX_JOINED }, (_, i) => w.slice(i + 2)).filter(Boolean) : []),
+  ]);
+}
+
+/** `a/b/c`, `b/c` and `c`. Null when the path is too deep to try them all. */
+function endsOf(name: string): string[] | null {
+  const parts = name.split("/").filter((part) => part !== "" && part !== ".");
+  return parts.length > MAX_DEPTH ? null : parts.map((_, i) => parts.slice(i).join("/"));
+}
+
+/**
+ * Whether a folder, or a path named from it, is sealed: `cat config` in `~/.ssh` shows no sign of that in
+ * its own text. Every `cd` counts, also one that may fail. A `cd` to a variable cannot be followed; such a
+ * command is never bulk eligible, so a person reads it first.
+ */
+function namesSealedPath(
+  command: string,
+  start: ReadonlyArray<string>,
+  home: string,
+  nested = 0,
+  linksOf = createLinkReader(),
+  /** What the links point at that this command makes itself. They are not on disk yet. */
+  linked = new Set<string>(),
+): boolean {
+  /** Whether the path, or what it leads to, is sealed. A path that cannot be checked counts as sealed. */
+  const sealed = (folder: string, name = "."): boolean => {
+    const plain = path.resolve(folder, name);
+    if (isSealed(plain)) return true;
+    // `link/..` is the folder of the link for `cd`, and the folder above its target for all other commands.
+    const asWritten = path.isAbsolute(name) ? name : `${folder}/${name}`;
+    try {
+      return linksOf(plain).some(isSealed) || (name.includes("..") && linksOf(asWritten).some(isSealed));
+    } catch {
+      return true;
+    }
+  };
+  if (start.some((folder) => sealed(folder))) return true;
+  const text = command.replace(/\$(?:HOME\b|\{HOME\})/g, home);
+  const parsed = parseShell(text, home);
+  // A brace can group commands or list words, so text with braces is read both ways.
+  const commands = parsed.ok
+    ? parsed.commands.map((c) => c.words)
+    : [true, false].flatMap((bracesGroup) => looseCommands(text, { bracesGroup, comments: true }));
+  let folders = [...start];
+  for (const words of commands) {
+    const paths = words.filter((w) => !w.startsWith("-")).map((w) => w.replace(/^~(?=\/|$)/, home));
+    const named = new Set<string>();
+    for (const word of words) {
+      const inside = pathsIn(word);
+      if (!inside) return true;
+      for (const w of inside) named.add(w.replace(/^~(?=\/|$)/, home));
+    }
+    if (folders.some((folder) => [...named].some((p) => sealed(folder, p)))) return true;
+    // After `ln -s ~/x c`, `c/y` is `~/x/y`. Any part of a path can be the new link.
+    for (const target of linked) {
+      if ([...named].some((p) => endsOf(p)?.some((end) => sealed(target, end)) ?? true)) return true;
+    }
+    if (words.some((w) => commandName(w) === "ln")) {
+      const beside = folders.map((folder) => path.dirname(path.resolve(folder, paths[paths.length - 1] ?? ".")));
+      for (const folder of [...folders, ...beside]) for (const p of named) linked.add(path.resolve(folder, p));
+      if (linked.size > MAX_LINKED) return true;
+    }
+    // `bash -c '...'`
+    const scripts = nested < MAX_NESTED ? paths.filter((p) => SCRIPT_RE.test(p)) : [];
+    if (scripts.some((script) => namesSealedPath(script, folders, home, nested + 1, linksOf, linked))) return true;
+    const change = paths.findIndex((p) => FOLDER_CHANGES.has(p));
+    const to = change < 0 ? undefined : paths[change + 1] ?? home;
+    if (to === undefined) continue;
+    if (folders.some((folder) => sealed(folder, to))) return true;
+    // `cd -P` goes to the real folder behind a link, and a later `cd ..` starts from there.
+    let reached: string[];
+    try {
+      reached = folders.flatMap((folder) => [
+        path.resolve(folder, to),
+        ...linksOf(path.resolve(folder, to)),
+        ...linksOf(path.isAbsolute(to) ? to : `${folder}/${to}`),
+      ]);
+    } catch {
+      return true;
+    }
+    if (reached.some((folder) => sealed(folder))) return true;
+    folders = [...new Set([...folders, ...reached])];
+    // Nobody moves through this many folders in one command. Too many to check is a reason to refuse.
+    if (folders.length > MAX_FOLDERS) return true;
+  }
+  return false;
+}
+
+/** Looks for a force option after `git` and `push` in the plain text. One pattern for all three is slow. */
+function forcePushText(text: string): boolean {
+  return text.split(/[;|&\n]/).some((part) => {
+    const git = part.search(/\bgit\b/i);
+    const push = git < 0 ? -1 : part.slice(git).search(/\bpush\b/i);
+    return push >= 0 && FORCE_IN_TEXT_RE.test(part.slice(git + push));
+  });
+}
+
+/** Reads the words themselves where it can, so a quoted `;` hides nothing and a commit message is no push. */
+function forcePushes(command: string, home: string): boolean {
+  const parsed = parseShell(command, home);
+  if (!parsed.ok) {
+    const long = /\bpush\b/i.test(command) && /(?:^|[\s"'])--(?:forc?e?\b|mi[a-z]*)/i.test(command);
+    return long || forcePushText(command) || forcePushText(command.replace(/["'\\]/g, ""));
+  }
+  return parsed.commands.some((c) => {
+    const words = withoutMessages(c.words);
+    const push = words.indexOf("push", words.findIndex((w) => commandName(w) === "git"));
+    const direct = words.some((w) => commandName(w) === "git") && push > 0;
+    if (direct && words.slice(push + 1).some((w) => FORCE_WORD_RE.test(w))) return true;
+    // A script in quotes can hold quotes of its own.
+    const text = words.join(" ");
+    return forcePushText(text) || forcePushText(text.replace(/["'\\]/g, ""));
+  });
+}
+
+/** Returns why the command is refused, or null when no hard-deny rule matches. */
+export function hardDenyReason(input: string, ctx: HardDenyContext): string | null {
+  if (input.includes("\0")) return "It contains a hidden control character.";
+  // Read as the shell joins the lines, and once more with every line joined, in case Desk misjudged a quote.
+  for (const command of new Set([joinLines(input), input.replace(/\\\r?\n/g, "")])) {
+    const reason = reasonFor(command, ctx);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+function reasonFor(command: string, ctx: HardDenyContext): string | null {
+  const home = path.resolve(ctx.homeDir ?? os.homedir());
+  const cwd = ctx.cwd ? path.resolve(ctx.cwd) : null;
+  const roots = [home, ...(ctx.protectedRoots ?? []).map((r) => path.resolve(r))];
+  const folders = ["~", "$HOME", "${HOME}", ...roots].map(escapeRe).join("|");
+  const wholeFolderRm = new RegExp(
+    `${RECURSIVE_RM}(?:\\/(?:\\*|\\.)?${WORD_END}|(?:${folders})${FOLDER_END})`,
+    "i"
+  );
+
+  // Quotes and backslashes are dropped too, so `r"m" -rf ~` reads the same as `rm -rf ~`.
+  for (const text of [command, command.replace(/["'\\]/g, "")]) {
+    for (const [rule, reason] of RULES) {
+      if (rule.test(text)) return reason;
+    }
+    if (isSealed(text) || hasGlobbedTokenFolder(text)) return SEALED_READ;
+    if (wholeFolderRm.test(text)) return WHOLE_FOLDER;
+  }
+  if (hasLocalPattern(command)) return SELF_APPROVAL;
+  const addresses = plainAddresses(command);
+  if (addresses === null) return "It can stand for too many addresses to check.";
+  for (const [rule, reason] of RULES) {
+    if (rule.test(addresses)) return reason;
+  }
+  if (forcePushes(command, home)) return FORCE_PUSH;
+  if (namesSealedPath(command, [cwd ?? "/"], home)) return SEALED_READ;
+  return treeDeleteReason(command, cwd ? [cwd] : null, { home, roots });
+}

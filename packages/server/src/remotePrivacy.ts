@@ -1,10 +1,12 @@
 import type {
   AgendaItem,
   AgendaSummary,
+  ApprovalsSummary,
   ArtifactContentResponse,
   ArtifactPreview,
   ChecklistItem,
   DecisionCard,
+  DeferredApproval,
   DeskSnapshot,
   FeedItem,
   FleetTechStatsTelemetry,
@@ -419,6 +421,32 @@ export function redactAgendaForRemote(
   };
 }
 
+/** The Spaces a locked remote caller may see into. None while Herdr is offline: nobody can tell then. */
+export function publicWorkspaceIds(snap: Pick<DeskSnapshot, "herdrOnline" | "spaces">): ReadonlySet<string> {
+  if (!snap.herdrOnline) return new Set();
+  return new Set(snap.spaces.filter((s) => !isSpacePrivateForRemote(s)).map((s) => s.workspaceId));
+}
+
+/** A queued command is private when it is local itself, or when its Space is private or no longer live. */
+export function isApprovalPrivateForRemote(item: DeferredApproval, publicIds: ReadonlySet<string>): boolean {
+  return isLocalRecord(item) || !publicIds.has(item.spaceId);
+}
+
+/** A locked remote caller never learns that a private command is waiting, so the count leaves it out too. */
+export function redactApprovalsForRemote(
+  approvals: ApprovalsSummary | null | undefined,
+  publicIds: ReadonlySet<string>,
+  allowLocalSpaces: boolean
+): ApprovalsSummary | null | undefined {
+  if (allowLocalSpaces || !approvals) return approvals;
+  const items = approvals.items.filter((item) => !isApprovalPrivateForRemote(item, publicIds));
+  return {
+    version: 1,
+    openCount: items.filter((a) => a.status === "pending" || a.status === "stale").length,
+    items,
+  };
+}
+
 /**
  * Redacts all `local !== false` content from a DeskSnapshot before sending it over
  * the remote Tailscale HTTP or WebSocket listener (portKind === "remote").
@@ -555,6 +583,9 @@ export function redactSnapshotForRemote(
       : {}),
     ...(snap.agenda !== undefined
       ? { agenda: redactAgendaForRemote(snap.agenda, privateWorkspaceIds, allowLocalSpaces) }
+      : {}),
+    ...(snap.approvals !== undefined
+      ? { approvals: redactApprovalsForRemote(snap.approvals, publicWorkspaceIds(snap), allowLocalSpaces) }
       : {}),
     ...(snap.security !== undefined
       ? {

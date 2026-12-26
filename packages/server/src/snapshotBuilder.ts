@@ -33,7 +33,7 @@ export interface SnapshotBuilder {
    * The parts of a snapshot that mix stored items with the live Spaces. An item whose Space is not
    * live counts as private, so held Spaces are left out here even while they are on screen.
    */
-  readonly projectQueues: (snap: DeskSnapshot) => Pick<DeskSnapshot, "reviewQueue" | "agenda">;
+  readonly projectQueues: (snap: DeskSnapshot) => Pick<DeskSnapshot, "reviewQueue" | "agenda" | "approvals">;
 }
 
 export function createSnapshotBuilder(
@@ -72,6 +72,7 @@ export function createSnapshotBuilder(
         linearSnapshot: deps.linearRoadmap?.getSnapshot() ?? null,
       }),
       ...(deps.agenda ? { agenda: deps.agenda.getSummary({ spaces }, { compact: true }) } : {}),
+      ...(deps.approvals ? { approvals: deps.approvals.getSummary() } : {}),
     };
   };
 
@@ -106,7 +107,11 @@ export function createSnapshotBuilder(
                   decisions.filter((d) => d.spaceKey === s.spaceKey && d.status === "open")
                 ),
         }));
-    if (herdr.online) ctx.promptQueue.observeAndDrain(enrichedSpaces);
+    if (herdr.online) {
+      ctx.promptQueue.observeAndDrain(enrichedSpaces);
+      deps.approvals?.observe(enrichedSpaces);
+      deps.autoDeferral?.observe(herdr.hookPrompts ?? []);
+    }
     const spaces = deps.staleAgyGuard ? deps.staleAgyGuard.applyToSpaces(enrichedSpaces) : enrichedSpaces;
     const rolloverCandidates = deps.rollover.computeCandidates(spaces);
     const baseTelemetry = deps.telemetry ? deps.telemetry.getTelemetry(spaces) : EMPTY_FLEET_TELEMETRY;

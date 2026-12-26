@@ -6,6 +6,7 @@ Backend daemon and schema package for orchestrating terminal-based AI coding age
 
 - **Effect-based Node.js backend (`@desk-v2/server`, `@desk-v2/schema`)**: Strongly typed HTTP and WebSocket API backed by SQLite state storage and schema-validated snapshots.
 - **Herdr terminal bridge**: Discovers live workspaces, tabs, and agent panes (`agy`, `claude`, `codex`), streams live terminal output, routes chat prompts and permission approvals, and supports one-tap workspace rollover.
+- **Deferred Approvals Queue**: Cancels a command prompt nobody answers within 5 minutes, keeps the exact command for a later one-tap or bulk approval, and lets the Space go on. See [docs/APPROVALS.md](docs/APPROVALS.md).
 - **Live Voice and CAM++ speaker gate**: Bidirectional audio bridge (`packages/audio-bridge`) with echo guarding, live pane tailing, and local ONNX CAM++ owner speaker verification (`bin/desk-voice-enroll`).
 - **Local admin and device pairing UI**: Minimal self-contained HTML admin page served strictly on `127.0.0.1` for generating one-time QR pairing codes, managing paired devices, and inspecting daemon health.
 - **ATHENA Fast Index**: Optional local SQLite FTS5 Markdown indexer (`scripts/athena-indexer.py`) with Darwin no-hydration guards (`setiopolicy_np`), bi-temporal fact tracking, and fail-closed privacy filtering.
@@ -41,7 +42,7 @@ Open `http://127.0.0.1:8765/` on the host machine to inspect status and generate
 
 ## Configuration
 
-Desk Server reads configuration from `~/.desk-server/config.json` (or `DESK_V2_STATE_DIR/config.json`) and environment variables.
+Desk Server reads configuration from `~/.desk-v2/config.json` (or `DESK_V2_STATE_DIR/config.json`) and environment variables.
 
 | Environment Variable | Purpose | Default |
 | --- | --- | --- |
@@ -59,6 +60,8 @@ Desk Server reads configuration from `~/.desk-server/config.json` (or `DESK_V2_S
 | `DESK_MAC_RELEASE_DIR` | Local directory for verified macOS update manifests | `<stateDir>/releases/mac` |
 | `ATHENA_ENTITIES_JSON` | Optional JSON file defining custom ATHENA vault dirs, cards, and entity rules | built-in generic defaults |
 | `ATHENA_EXTRA_DENIED_DIRS` | Comma-separated extra directory names excluded from ATHENA indexing | unset |
+
+The `approvals` block of `config.json` sets the approval timeout and the guard script: see [docs/APPROVALS.md](docs/APPROVALS.md#config).
 
 ### Custom ATHENA Entities (`ATHENA_ENTITIES_JSON`)
 
