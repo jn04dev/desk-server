@@ -27,7 +27,9 @@ const FINISHED_KEEP_MS = 24 * 60 * 60 * 1000;
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const ID_RE = /^DA-(\d{3,9})$/;
 
-export const isFinished = (a: Pick<StoredApproval, "status">): boolean =>
+export const QUEUE_FULL = "The approvals queue is full. Approve or dismiss some items first.";
+
+export const isFinished =(a: Pick<StoredApproval, "status">): boolean =>
   a.status === "succeeded" || a.status === "failed" || a.status === "dismissed";
 
 export interface ApprovalStore {
@@ -35,6 +37,8 @@ export interface ApprovalStore {
   readonly get: (id: string) => StoredApproval | undefined;
   /** The same command, already waiting in the same folder: asking twice must not run it twice. */
   readonly findPending: (command: string, cwd: string) => StoredApproval | undefined;
+  /** Ask right before `insert`, with no wait in between: several requests can be under way at once. */
+  readonly isFull: () => boolean;
   /** Saves a new item under the next free id. Throws when it cannot be written, and then keeps nothing. */
   readonly insert: (item: Omit<StoredApproval, "id">) => StoredApproval;
   /** Saves a change to one item. Throws when it cannot be written, and then changes nothing. */
@@ -160,6 +164,7 @@ export function createApprovalStore(opts: { readonly stateDir?: string; readonly
     get: (id) => items.find((a) => a.id === id),
     findPending: (command, cwd) =>
       items.find((a) => a.status === "pending" && !a.arming && a.replayable && a.command === command && a.cwd === cwd),
+    isFull: () => items.filter((a) => !isFinished(a)).length >= MAX_OPEN_APPROVALS,
     insert(item) {
       const saved: StoredApproval = { ...withoutSecrets(item), id: `DA-${String(nextNumber).padStart(3, "0")}` };
       write(prune([...items, saved]), nextNumber + 1);

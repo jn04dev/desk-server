@@ -10,7 +10,7 @@ import {
 } from "@desk-v2/schema";
 import { isHookHintPrivate, redactShellCommandSecrets, type PendingHookApprovalHint } from "../adapters/hookApprovals.js";
 import type { PrivacyPathPolicy } from "../privacy.js";
-import { isFinished, MAX_OPEN_APPROVALS, type ApprovalStore, type StoredApproval } from "./approvalStore.js";
+import { isFinished, QUEUE_FULL, type ApprovalStore, type StoredApproval } from "./approvalStore.js";
 import { classifyCommand, type CommandClass } from "./classifyCommand.js";
 import type { CommandRunner, RunResult } from "./commandRunner.js";
 import { describeCommand } from "./describeCommand.js";
@@ -194,9 +194,7 @@ export function createApprovalService(opts: {
     if (!folder && c.source === "planned") {
       return { kind: "invalid", reason: "'cwd' must be the full path of an existing folder." };
     }
-    if (store.list().filter((a) => !isFinished(a)).length >= MAX_OPEN_APPROVALS) {
-      return { kind: "unavailable", reason: "The approvals queue is full. Approve or dismiss some items first." };
-    }
+    if (store.isFull()) return { kind: "unavailable", reason: QUEUE_FULL };
     const cwd = folder ?? c.cwd;
     const replayable = c.exact && folder !== null && c.command.length <= APPROVALS_MAX_COMMAND_CHARS;
     const verdict = await checkForbidden(c.command, cwd, replayable);
@@ -481,6 +479,7 @@ export function createApprovalService(opts: {
         return refuse(403, `This command can never be queued: ${prepared.reason}`, { reason: "hard_denied" });
       }
       if (prepared.kind !== "ready") return refuse(prepared.kind === "invalid" ? 400 : 503, prepared.reason);
+      if (store.isFull()) return refuse(503, QUEUE_FULL);
       const item = toPublic(store.insert(prepared.item));
       opts.onChanged();
       opts.audit(`${item.id} queued ahead of time`, item);

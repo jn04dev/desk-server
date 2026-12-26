@@ -198,6 +198,34 @@ describe("approving one command", () => {
   });
 });
 
+describe("what git settings and names can hide", () => {
+  it("approves no push in bulk when a setting can send the branch somewhere else", async () => {
+    for (const setting of [["remote.origin.push", "refs/heads/topic:refs/heads/main"], ["push.default", "upstream"], ["remote.origin.mirror", "true"]]) {
+      const q = makeQueue(cleanup);
+      expect((await q.queue("git push origin topic")).bulkEligible).toBe(true);
+      git(q.repo, "config", setting[0]!, setting[1]!);
+      expect((await q.queue("git push origin other")).bulkEligible).toBe(false);
+    }
+  });
+
+  it("tells a branch named detached from no branch at all", async () => {
+    const q = makeQueue(cleanup);
+    git(q.repo, "checkout", "-q", "-b", "detached");
+    const item = await q.queue("touch ran.txt");
+    git(q.repo, "checkout", "-q", "--detach");
+    expect(await q.service.approve(item.id, false, anyone)).toMatchObject({ ok: false, status: 409, item: { status: "stale" } });
+  });
+
+  it("holds its limit when many requests arrive at once", async () => {
+    const q = makeQueue(cleanup);
+    const all = await Promise.all(
+      Array.from({ length: 104 }, (_, i) => q.service.defer({ command: `touch f${i}`, cwd: q.repo }, q.spaces))
+    );
+    expect(all.filter((r) => r.ok)).toHaveLength(100);
+    expect(all.find((r) => !r.ok)).toMatchObject({ status: 503 });
+  }, 30_000);
+});
+
 describe("a folder that moved on", () => {
   it("goes stale after a new commit, and runs only after a review of exactly that state", async () => {
     const q = makeQueue(cleanup);

@@ -7,16 +7,29 @@ import { programPlaces } from "./shellVariables.js";
  * shell. Desk cannot read those words, and they can be others by the time a person approves.
  */
 
+const MAX_COMMANDS = 5000;
+
 /** Programs that run the text they are given. */
 const RUNS_TEXT_RE = new RegExp(String.raw`\b(?:eval|ssh|xargs|${[...SHELLS].join("|")})\b`);
 const SUBSTITUTION_RE = /\$\(|`|[<>]\(|(?:^|\s)=\(/;
-const INTERPRETER_RE = /^(?:python|node|deno|bun|ruby|perl|php|osascript)[\d.]*$/;
 const AWK_RE = /^[gmn]?awk$/;
 /** The option that brings the script along, so nothing is read from the pipe. */
 const SHELL_SCRIPT_RE = /^-[a-z]*c[a-z]*$|^--(?:version|help)$/;
-const OWN_SCRIPT_RE = /^-[a-zA-Z]*[ce]$|^-[mpvV]$|^--(?:eval|print|version|help|test)\b/;
+const NODE_SCRIPT_RE = /^-[a-z]*[ep]$|^-[vh]$|^--(?:eval|print|version|help|test)\b/;
+/** The same letter means other things: `python3 -v` still reads the pipe, `node -v` does not. */
+const OWN_SCRIPT: Readonly<Record<string, RegExp>> = {
+  python: /^-[a-zA-Z]*[cmV]$|^-h$|^--(?:version|help)$/,
+  node: NODE_SCRIPT_RE,
+  deno: NODE_SCRIPT_RE,
+  bun: NODE_SCRIPT_RE,
+  ruby: /^-[a-zA-Z]*e$|^--(?:version|help)$/,
+  perl: /^-[a-zA-Z0-9]*[eE]$|^-v$/,
+  php: /^-[rvi]$|^--(?:run|version|help)$/,
+  osascript: /^-e$/,
+};
 /** The next word is the value of this option, not a script. */
-const TAKES_VALUE_RE = /^[-+][a-zA-Z]*o$|^-[rWXI]$|^--(?:require|import|loader)$/;
+const SHELL_VALUE_RE = /^[-+][a-zA-Z]*[oO]$|^--(?:rcfile|init-file)$/;
+const TAKES_VALUE_RE = /^-[rWXICE]$|^--(?:require|import|loader|experimental-loader|conditions|env-file)$/;
 /** A redirect and its target. What is left are the program and its arguments. */
 const REDIRECT_RE = /(?:\d|&)?>{1,2}(?:&\d|\s*[^\s;|&]+)?/g;
 
@@ -47,13 +60,37 @@ export function runText(command: string, home: string): RunText {
   return { text: text.join("\n"), words };
 }
 
-/** After these, a word can stand for another one: `alias -g F=--force`, `hash ls=/bin/rm`, `IFS=x`. */
-const CHANGES_SHELL_RE =
-  /(?:^|[;|&({}\n]|\b(?:builtin|command|do|then|else|eval)\s)\s*(?:alias|hash|setopt|unsetopt|shopt|emulate|enable|disable|autoload|zmodload|functions)(?:\s|$)|\b[gs]?aliases\b|\bIFS=/;
-
-export function changesShell({ text }: RunText): boolean {
-  return [text, text.replace(/["'\\]/g, "")].some((t) => CHANGES_SHELL_RE.test(t));
+/** The commands in the text. When it holds a script of its own, also as they read without any quotes. */
+function commandsIn({ text, words }: RunText): ReadonlyArray<ReadonlyArray<string>> {
+  const loose = (from: string) =>
+    [true, false].flatMap((bracesGroup) => looseCommands(from.replace(REDIRECT_RE, " "), { bracesGroup, comments: true }));
+  const commands = [...(words ?? loose(text))];
+  const bare = text.replace(/["'\\]/g, "");
+  if (!RUNS_TEXT_RE.test(bare)) return commands;
+  commands.push(...loose(bare));
+  // `bash -c '...'`: the script is one word here. This also visits the commands that it adds.
+  for (const command of commands) {
+    for (const word of command) if (/\s/.test(word)) commands.push(...loose(word));
+    // Too much to check counts as something that cannot be read.
+    if (commands.length > MAX_COMMANDS) return [["xargs"]];
+  }
+  return commands;
 }
+
+/** After these, a word can stand for another one: `alias -g F=--force`, `hash ls=/bin/rm`. */
+const CHANGES_SHELL = new Set([
+  "alias", "hash", "setopt", "unsetopt", "shopt", "emulate", "enable", "disable", "autoload", "zmodload", "functions",
+]);
+/** The same through a variable of the shell itself: `commands[ls]=/bin/rm`, `IFS=x`. */
+const SHELL_TABLE_RE = /\b(?:commands|functions|[gs]?aliases|options|builtins|nameddirs)(?:\[|\+?=)|\bIFS\+?=/;
+
+export function changesShell(run: RunText): boolean {
+  if (SHELL_TABLE_RE.test(run.text.replace(/["'\\]/g, ""))) return true;
+  return commandsIn(run).some((words) => programPlaces(words).some((at) => CHANGES_SHELL.has(words[at]!)));
+}
+
+/** An `awk` program that starts other programs, or one that is in a file. */
+const AWK_RUNS_RE = /\bsystem\b|\bgetline\b|(?<!\|)\|(?!\|)&?\s*["a-zA-Z_(]|^-f|^--file/;
 
 /** `... | sh`, `... | python3 -`, `bash -s x`, `... | xargs git` */
 function readsInput(words: ReadonlyArray<string>): boolean {
@@ -65,25 +102,29 @@ function readsInput(words: ReadonlyArray<string>): boolean {
     if (name === "curl") return words.some((w) => /^-[a-zA-Z]*K|^--config/.test(w));
     if (name === "crontab") return !words.includes("-l");
     const shell = SHELLS.has(name);
-    if (!shell && !INTERPRETER_RE.test(name)) return false;
+    const language = name.replace(/[\d.]+$/, "");
+    const ownScript = shell ? SHELL_SCRIPT_RE : Object.hasOwn(OWN_SCRIPT, language) ? OWN_SCRIPT[language]! : null;
+    if (!ownScript) return false;
     // Only what stands before the first script or value counts: in `sh -s x -c`, `-c` is for the script.
     for (let i = at + 1; i < words.length; i++) {
       const word = words[i]!;
-      if ((shell ? SHELL_SCRIPT_RE : OWN_SCRIPT_RE).test(word)) return false;
+      if (ownScript.test(word)) return false;
       if (word === "-" || (shell && /^-[a-z]*s[a-z]*$/.test(word))) return true;
-      if (TAKES_VALUE_RE.test(word)) i++;
-      else if (!/^[-+]/.test(word)) return false;
+      if ((shell ? SHELL_VALUE_RE : TAKES_VALUE_RE).test(word)) i++;
+      // `deno run -`
+      else if (!/^[-+]/.test(word)) return !shell && words.includes("-", i);
     }
     return true;
   });
 }
 
-export function buildsText({ text, words }: RunText): boolean {
+export function buildsText(run: RunText): boolean {
+  const { text, words } = run;
   const runsText = RUNS_TEXT_RE.test(text.replace(/["'\\]/g, ""));
   // `\$(` and an escaped backtick are only text, unless another shell reads them once more.
   if (SUBSTITUTION_RE.test(words || runsText ? text : text.replace(/\\[\s\S]/g, "__"))) return true;
-  const loose = (from: string) =>
-    [true, false].flatMap((bracesGroup) => looseCommands(from.replace(REDIRECT_RE, " "), { bracesGroup, comments: true }));
-  const commands = [...(words ?? loose(text)), ...(runsText ? loose(text.replace(/["'\\]/g, "")) : [])];
-  return commands.some(readsInput);
+  return commandsIn(run).some((command) => {
+    const awk = command.findIndex((word) => AWK_RE.test(commandName(word) ?? ""));
+    return readsInput(command) || (awk >= 0 && command.slice(awk + 1).some((word) => AWK_RUNS_RE.test(word)));
+  });
 }

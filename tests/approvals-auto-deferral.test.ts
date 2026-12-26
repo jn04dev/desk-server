@@ -114,6 +114,29 @@ describe("deferring a prompt nobody answers", () => {
     expect(s.sent[0]!.text).toMatch(/^Your command was deferred as DA-001 because nobody answered for 5 minutes: rm dist\. It did not run\. Do not retry it\. Continue with work/);
   });
 
+  it("keeps one entry when two Spaces wait for the same command at the same time", async () => {
+    // Neither cancel ends before the other one has begun.
+    let begun = 0;
+    const s = setup(async () => {
+      begun++;
+      await until(() => begun === 2);
+      return { delivered: true };
+    });
+    const prompts = [
+      promptFor(s.repo, "rm -rf dist"),
+      promptFor(s.repo, "rm -rf dist", { paneId: "w1B:p1", workspaceId: "w1B", confirmTag: "a1b2c3-00000002" }),
+    ];
+    for (let t = 0; t < 5 * MINUTE; t += 10_000) {
+      s.auto.observe(prompts);
+      s.tick(10_000);
+    }
+    s.auto.observe(prompts);
+    await s.auto.settled();
+    expect(s.cancelled).toHaveLength(2);
+    expect(s.service.getSummary().items).toHaveLength(1);
+    expect(s.audits.join("\n")).toMatch(/already waits as DA-00/);
+  });
+
   it("starts the clock again when the prompt was gone for a while, but not after one missed read", async () => {
     const s = setup(() => ({ delivered: true }));
     const prompt = promptFor(s.repo, "rm -rf dist");

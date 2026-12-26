@@ -1,7 +1,7 @@
 import type { AgentKind, SendPromptResponse } from "@desk-v2/schema";
 import type { PendingHookApprovalHint } from "../adapters/hookApprovals.js";
 import type { ApprovalService } from "./approvalService.js";
-import type { ApprovalStore } from "./approvalStore.js";
+import { QUEUE_FULL, type ApprovalStore } from "./approvalStore.js";
 import type { PaneNotices } from "./paneNotices.js";
 
 /**
@@ -120,6 +120,11 @@ export function createAutoDeferral(opts: {
       return;
     }
 
+    if (store.isFull()) {
+      opts.audit(`Prompt left open after ${waited}: ${QUEUE_FULL}`, prompt);
+      return;
+    }
+
     // Saved before the key is sent: a prompt is never cancelled without its command being kept.
     const { id, title, gitPrint } = store.insert({ ...prepared.item, arming: true });
     let res: SendPromptResponse;
@@ -136,6 +141,12 @@ export function createAutoDeferral(opts: {
       store.remove(id);
       opts.audit(`Prompt not queued again: it was decided as ${decided.id}`, prompt);
       if (res.delivered) tell(prompt, alreadyKnown(decided));
+    } else if (res.delivered && hint.exactCommand !== null && store.findPending(prepared.item.command, prepared.item.cwd)) {
+      // Another Space asked for the same command and got its entry in during the cancel. One entry is enough.
+      const same = store.findPending(prepared.item.command, prepared.item.cwd)!;
+      store.remove(id);
+      opts.audit(`Prompt not queued again: its command already waits as ${same.id}`, prompt);
+      tell(prompt, alreadyKnown(same));
     } else if (res.delivered) {
       store.update(id, { arming: false, updatedAt: clock() });
       opts.audit(`${id} deferred after ${waited}`, prompt);

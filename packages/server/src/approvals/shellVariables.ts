@@ -1,85 +1,82 @@
 import { looseCommands } from "./looseShell.js";
 
 const MAX_TEXT = 65_536;
-const MAX_ROUNDS = 8;
-const MAX_NESTED_VALUES = 256;
 
-/** `NAME=value` or `NAME+=value` at the start of a word. */
-const SETS_RE = /(?<=^|[\s;|&({`"'])([a-z_]\w*)(\+?=)((?:"[^"]*"|'[^']*'|\\[\s\S]|[^\s;|&)"'`\\])*)/gi;
 /** `$NAME` and `${NAME}`. */
 const USES_RE = /\$(?:\{([a-z_]\w*)\}|([a-z_]\w*))/gi;
-
 /** `${NAME:-x}`, `${!NAME}` and, in zsh, `$NAME[1,3]`, `$NAME:h` and `$=NAME`: more than only the value. */
 const COMPLEX_USE_RE = /\$\{(?![a-z_]\w*\})|\$(?:[a-z_]\w*|\{\w+\})(?:\[|:[a-z&])|\$[=~^+#]+\{?[a-z_]/i;
 /** `$1` and `$@`. They are empty, or hold what a function or a nested shell was given. */
 const ARGUMENT_RE = /\$\{?[\d@*]/;
-/** Commands that give a variable a value which is not in the text. */
-const BINDS_RE = /\b(?:read|mapfile|readarray|getopts|vared|zparseopts|unset|let)\b|\bprintf\s+-v\b|\b\w+\[[^\]]*\]\+?=/;
-const LOOP_RE = /\b(?:for|foreach|select)\s+([a-z_]\w*)(?:\s+in\s+([^;\n]*))?/gi;
+/** Commands that give a variable another value, or take it away, without a `NAME=` that says so. */
+const BINDS_RE =
+  /\b(?:read|mapfile|readarray|sysread|getopts|getln|vared|zparseopts|zstat|strftime|zformat|unset|let|local|declare|typeset|integer|float|private|env|exec)\b|\bprintf?\s+-\w*v\b|\bset\s+[-+]A\b/;
+
+/** `NAME=value` as a command of its own, at the place where the last one ended. */
+const FIRST_SET_RE =
+  /\s*(?:export\s+)?([a-z_]\w*)=((?:"[^"`\\]*"|'[^'$]*'|\$\{\w+\}|[^\s;|&<>(){}"'`\\])*)[ \t]*(?:;(?!;)|&&|\n)/iy;
+const FIRST_LOOP_RE = /\s*for\s+([a-z_]\w*)\s+in[ \t]+([^;\n]*)[;\n]\s*do\s/iy;
+/** Every place that sets a variable, wherever it stands. */
+const ANY_SET_RE = /(?<![\w-])([a-z_]\w*)(?:\[[^\]]*\])?\+?=|\b(?:for|foreach|select)\s+([a-z_]\w*)/gi;
+const LONGER_PATH_RE = /\bPATH=\S*\$(?:PATH\b|\{PATH\})/g;
 
 /** Set in the queue as well, and never empty: an empty one would join the text around it, as in `p${X}ush`. */
 const ALWAYS_SET = new Set(["HOME", "PWD", "SHELL", "TERM"]);
-const PASSED_ON = new Set(["USER", "LOGNAME", "PATH", "TMPDIR"]);
+const PASSED_ON = new Set(["USER", "LOGNAME", "PATH"]);
 const isKnown = (name: string): boolean => ALWAYS_SET.has(name) || (PASSED_ON.has(name) && Boolean(process.env[name]));
 
-/** What a loop variable stands for: `{a,b}` in `for x in a b`. Undefined when the list is not plain words. */
-function loopValue(list: string | undefined): string | undefined {
-  const words = list?.trim().split(/\s+/) ?? [];
-  if (words.length === 0 || words.some((w) => !/^[^$`("'\\{},]+$/.test(w))) return undefined;
-  return words.length === 1 ? words[0] : `{${words.join(",")}}`;
-}
-
-/** What the command sets its variables to. Undefined when only the shell knows, as for one that is set twice. */
-function valuesIn(command: string): Map<string, string | undefined> | null {
-  const values = new Map<string, string | undefined>();
-  const set = (name: string, value: string | undefined) => values.set(name, values.has(name) ? undefined : value);
-  // A value can be a script that sets variables of its own.
-  const texts = [command];
-  for (let i = 0; i < texts.length; i++) {
-    if (i > MAX_NESTED_VALUES) return null;
-    const text = texts[i]!;
-    for (const [, name, list] of text.matchAll(LOOP_RE)) set(name!, loopValue(list));
-    for (const match of text.matchAll(SETS_RE)) {
-      const [all, name, operator, value] = match as unknown as [string, string, string, string];
-      const bare = value.replace(/["'\\]/g, "");
-      if (bare.includes("=")) texts.push(bare);
-      const usesItself = [...bare.matchAll(USES_RE)].some(([, a, b]) => (a ?? b) === name);
-      // `PATH=$PATH:/x` is common, and what it adds cannot turn into anything else.
-      if (usesItself && name === "PATH" && !values.has(name)) continue;
-      // Not plain text: `X+=b`, `X=$(cat x)`, `X=(a b)`.
-      const generated = operator === "+=" || /[(`]/.test(value) || text[match.index + all.length] === "`";
-      set(name, usesItself || generated ? undefined : bare);
-    }
-  }
-  return values;
+/** What a loop variable stands for: `{a,b}` in `for x in a b`. Null when the list is not plain words. */
+function loopValue(list: string): string | null {
+  const words = list.trim().split(/\s+/);
+  if (words.some((w) => !/^[^$`("'\\{},]+$/.test(w))) return null;
+  return words.length === 1 ? words[0]! : `{${words.join(",")}}`;
 }
 
 /**
- * The command with its variables filled in, wherever they are set: `R=rm; $R -rf x` becomes `R=rm; rm -rf x`.
- * Null when it uses a variable whose value is not in the text. A queued command gets no variables from its
- * Space, so such a command would not do what it says in any case.
+ * The command with its variables filled in: `R=rm; $R -rf x` becomes `R=rm; rm -rf x`. Only what the command
+ * sets first of all counts, as plain text and only once, or as the list of a loop. Anywhere else it may not
+ * run, or not in time: `true X=a`, `false && X=a`, `(X=a)`. Null when it uses any other variable. A queued
+ * command gets none of its Space's variables, so it would not do what it says in any case.
  */
 export function fillVariables(command: string): string | null {
-  const uses = command.search(USES_RE) >= 0;
   if (COMPLEX_USE_RE.test(command) || ARGUMENT_RE.test(command)) return null;
-  if (uses && (BINDS_RE.test(command) || BINDS_RE.test(command.replace(/["'\\]/g, "")))) return null;
-  const values = valuesIn(command);
-  if (!values) return null;
-  let text = command;
-  for (let round = 0; round < MAX_ROUNDS; round++) {
-    let unclear = false;
-    const next = text.replace(USES_RE, (use, a?: string, b?: string) => {
-      const name = (a ?? b)!;
-      if (!values.has(name) && isKnown(name)) return use;
-      unclear ||= values.get(name) === undefined;
-      return values.get(name) ?? "";
-    });
-    if (unclear || next.length > MAX_TEXT) return null;
-    if (next === text) return text;
-    text = next;
+  if (command.search(USES_RE) < 0) return command;
+  const bare = command.replace(/["'\\]/g, "");
+  if (BINDS_RE.test(command) || BINDS_RE.test(bare)) return null;
+
+  const timesSet = new Map<string, number>();
+  for (const [, a, b] of bare.replace(LONGER_PATH_RE, "").matchAll(ANY_SET_RE)) {
+    timesSet.set((a ?? b)!, (timesSet.get((a ?? b)!) ?? 0) + 1);
   }
-  return null;
+  const values = new Map<string, string>();
+  const fill = (text: string): string | null => {
+    let unclear = false;
+    const filled = text.replace(USES_RE, (use, a?: string, b?: string) => {
+      const name = (a ?? b)!;
+      const value = timesSet.get(name) === 1 ? values.get(name) : undefined;
+      unclear ||= value === undefined && (timesSet.has(name) || !isKnown(name));
+      return value ?? use;
+    });
+    return unclear || filled.length > MAX_TEXT ? null : filled;
+  };
+
+  let at = 0;
+  const next = (re: RegExp): RegExpExecArray | null => {
+    re.lastIndex = at;
+    const match = re.exec(command);
+    if (match) at = re.lastIndex;
+    return match;
+  };
+  for (let set = next(FIRST_SET_RE); set; set = next(FIRST_SET_RE)) {
+    const value = fill(set[2]!.replace(/["']/g, ""));
+    if (value !== null) values.set(set[1]!, value);
+  }
+  const loop = next(FIRST_LOOP_RE);
+  const list = loop && loopValue(loop[2]!);
+  if (loop && list) values.set(loop[1]!, list);
+  return fill(command);
 }
+
 
 /**
  * In zsh and bash, `$'\x2df'` is `-f`. Reads such codes everywhere, wherever the quotes begin or end. Null when

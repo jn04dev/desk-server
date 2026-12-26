@@ -50,15 +50,23 @@ export async function readGitState(cwd: string): Promise<GitState> {
   }
 }
 
-/** One string per state, so "has anything moved?" is one comparison. */
+/** One string per state, so "has anything moved?" is one comparison. A branch name cannot hold a space. */
 export function gitPrint(state: GitState): string {
-  return state.kind === "repo" ? `repo:${state.sha ?? "unborn"}:${state.branch ?? "detached"}` : state.kind;
+  return state.kind === "repo" ? `repo:${state.sha ?? "unborn"}:${state.branch ?? "no branch"}` : state.kind;
 }
 
-/** Push address per remote. A remote that pushes to several places is left out. */
+/**
+ * Push address per remote. A remote that pushes to several places is left out, and so is every remote when a
+ * setting can send a branch to one with another name: then `git push origin topic` can change `main`.
+ */
 export async function readPushRemotes(cwd: string): Promise<ReadonlyMap<string, string>> {
   const remotes = new Map<string, string>();
   const unclear = new Set<string>();
+  // Ends with code 1 when there is no such setting.
+  const maps = await git(cwd, ["config", "--get-regexp", String.raw`^(remote\..*\.(push|mirror)|push\.default)$`]).catch(
+    (err: { code?: unknown }) => (err.code === 1 ? "" : "unknown")
+  );
+  if (maps.split("\n").some((line) => line && !/^push\.default (?:simple|current|nothing|matching)$/i.test(line))) return remotes;
   const out = await git(cwd, ["remote", "-v"]).catch(() => "");
   for (const line of out.split("\n")) {
     const m = /^(\S+)\t(\S+) \(push\)/.exec(line);

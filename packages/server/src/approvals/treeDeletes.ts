@@ -26,7 +26,7 @@ const INPUT_READERS =new Set(["xargs", "parallel"]);
 const DELETERS = new Set(["rm", "find", "trash"]);
 /** Shell text without quotes, so that `r"m"` reads as `rm`. */
 const bareOf = (text: string): string => text.replace(/["'\\]/g, "");
-const mentionsDelete = (text: string): boolean => /\b(?:rm|find|trash)\s/.test(bareOf(text));
+const mentionsDelete = (text: string): boolean => /\b(?:rm|find|trash)(?:[\s<>;|&)]|$)/.test(bareOf(text));
 const MAX_FOLDERS = 16;
 const MAX_NESTED = 4;
 /** More deletes than this in one command is nothing a person can review. */
