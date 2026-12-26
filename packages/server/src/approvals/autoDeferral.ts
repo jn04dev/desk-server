@@ -36,12 +36,14 @@ interface Watched {
 
 export interface AutoDeferral {
   readonly observe: (prompts: ReadonlyArray<VisibleHookPrompt>) => void;
+  /** Resolves when no prompt is being deferred any more. */
+  readonly settled: () => Promise<void>;
   readonly close: () => Promise<void>;
 }
 
 export function createAutoDeferral(opts: {
   readonly timeoutMs: number;
-  readonly approvals: Pick<ApprovalService, "prepare" | "notify">;
+  readonly approvals: Pick<ApprovalService, "prepare" | "notify" | "discard">;
   readonly store: ApprovalStore;
   readonly notices: PaneNotices;
   readonly cancelPrompt: CancelPrompt;
@@ -65,6 +67,8 @@ export function createAutoDeferral(opts: {
       key: prompt.hint.confirmTag,
       paneId: prompt.hint.paneId,
       spaceId: prompt.spaceId,
+      spaceKey: prompt.spaceKey,
+      local: prompt.local || prompt.hint.isPrivate,
       text,
       since: clock(),
       onSettled: () => {},
@@ -136,14 +140,20 @@ export function createAutoDeferral(opts: {
       opts.audit(`Prompt not deferred: ${res.error ?? "it changed"}`, prompt);
     }
     // An earlier try that could not be confirmed is replaced, so one prompt never leaves two entries.
+    const replaced = res.delivered || res.uncertain === true;
     for (const old of store.list()) {
       const samePrompt = old.id !== id && old.confirmTag === hint.confirmTag && old.paneId === hint.paneId;
-      if (samePrompt && old.status === "stale" && !old.queuedForRun) store.remove(old.id);
+      if (replaced && samePrompt && old.status === "stale") approvals.discard(old.id);
     }
     opts.onChanged();
   };
 
+  const settled = async (): Promise<void> => {
+    await Promise.all([...active]);
+  };
+
   return {
+    settled,
     observe(prompts) {
       if (closing) return;
       const now = clock();
@@ -171,7 +181,7 @@ export function createAutoDeferral(opts: {
     },
     async close() {
       closing = true;
-      await Promise.all([...active]);
+      await settled();
     },
   };
 }

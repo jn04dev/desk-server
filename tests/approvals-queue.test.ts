@@ -95,7 +95,7 @@ describe("approving one command", () => {
     expect(q.service.get(item.id)).toMatchObject({ exitCode: 0, outputExcerpt: "done", note: null });
     q.service.observe(q.spaces);
     expect(await until(() => q.sent.length === 1)).toBe(true);
-    expect(q.sent[0]).toEqual({ paneId: "w1A:p1", text: expect.stringMatching(/^Deferred command DA-001 was approved, ran and succeeded: /) });
+    expect(q.sent[0]).toMatchObject({ paneId: "w1A:p1", text: expect.stringMatching(/^Deferred command DA-001 was approved, ran and succeeded: /) });
     expect(q.sent[0]!.text).not.toContain("\n");
   });
 
@@ -343,6 +343,18 @@ describe("the queue file", () => {
     expect(fs.readdirSync(q.stateDir).filter((f) => f.startsWith("deferred-approvals.json.unreadable-"))).toHaveLength(1);
     fs.writeFileSync(q.file, JSON.stringify({ version: 1, nextNumber: 77, items: [] }));
     expect(await queueAfterRestart()).toMatchObject({ status: 201, item: { id: "DA-077" } });
+  });
+
+  it("keeps a good queue when it cannot be saved at startup", async () => {
+    const q = makeQueue(cleanup);
+    const item = await q.queue("touch a.txt");
+    fs.chmodSync(q.stateDir, 0o500);
+    try {
+      expect(q.restart().store.get(item.id)).toMatchObject({ status: "pending" });
+    } finally {
+      fs.chmodSync(q.stateDir, 0o700);
+    }
+    expect(fs.readdirSync(q.stateDir)).toEqual(["deferred-approvals.json"]);
   });
 
   it("starts nothing when it cannot save that the command is running", async () => {

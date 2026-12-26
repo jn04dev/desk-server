@@ -143,6 +143,33 @@ export function parseShell(command: string, homeDir = os.homedir()): ParsedShell
   return { ok: true, commands, joins: joins.slice(0, -1) };
 }
 
+/**
+ * Removes line continuations the way the shell does: a backslash right before a line feed, unless that
+ * backslash is itself escaped, stands in single quotes or in a comment. (`\\` + CR + LF is none.)
+ */
+export function joinLines(command: string): string {
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (ch === "\\" && quote !== "'") {
+      if (command[i + 1] !== "\n") out += ch + (command[i + 1] ?? "");
+      i++;
+      continue;
+    }
+    if (ch === "#" && !quote && (i === 0 || /[\s;|&()]/.test(command[i - 1]!))) {
+      const end = command.indexOf("\n", i);
+      const stop = end < 0 ? command.length : end;
+      out += command.slice(i, stop);
+      i = stop - 1;
+      continue;
+    }
+    if (quote ? ch === quote : ch === "'" || ch === '"') quote = quote ? "" : ch;
+    out += ch;
+  }
+  return out;
+}
+
 /** The absolute path a word names when used in `cwd`, without following links. */
 export function resolveWord(word: string, cwd: string): string {
   return path.resolve(cwd, word);

@@ -84,6 +84,8 @@ export interface ApprovalService {
   readonly dismiss: (id: string, caller?: ApprovalCaller) => ApprovalResult;
   /** Queues a message for the pane that asked, and remembers it across a restart. */
   readonly notify: (id: string, text: string) => void;
+  /** Drops an entry that a newer one replaces, unless somebody has just approved it. */
+  readonly discard: (id: string) => void;
   /** Called on every good Herdr read: sends waiting messages and refreshes the drift warnings. */
   readonly observe: (spaces: ReadonlyArray<Space>) => void;
   readonly close: () => Promise<void>;
@@ -247,13 +249,15 @@ export function createApprovalService(opts: {
     if (!item?.paneId) return;
     const since = clock();
     store.update(id, { notice: text, noticeSince: since });
-    postNotice(id, item.paneId, item.spaceId, text, since);
+    postNotice(item, item.paneId, text, since);
   };
-  const postNotice = (id: string, paneId: string, spaceId: string, text: string, since: number): void =>
+  const postNotice = ({ id, spaceId, spaceKey, local }: StoredApproval, paneId: string, text: string, since: number): void =>
     notices.post({
       key: id,
       paneId,
       spaceId,
+      spaceKey,
+      local,
       text,
       since,
       onSettled: () => {
@@ -267,7 +271,7 @@ export function createApprovalService(opts: {
       },
     });
   for (const a of store.list()) {
-    if (a.notice && a.paneId) postNotice(a.id, a.paneId, a.spaceId, a.notice, a.noticeSince);
+    if (a.notice && a.paneId) postNotice(a, a.paneId, a.notice, a.noticeSince);
   }
 
   const finish = (id: string, run: RunResult): void => {
@@ -431,6 +435,10 @@ export function createApprovalService(opts: {
 
     prepare,
     notify,
+
+    discard(id) {
+      if (!claimed.has(id)) store.remove(id);
+    },
 
     async defer(req, spaces) {
       const command = req.command.trim();

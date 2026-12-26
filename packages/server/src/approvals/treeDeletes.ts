@@ -97,7 +97,7 @@ function targetReason(word: string, folders: Folders, ctx: TreeDeleteContext): s
 
 function deletesTrees(name: string, args: ReadonlyArray<string>): boolean {
   if (name === "rm") return args.some((a) => /^-[a-z]*r/i.test(a) || /^--r[a-z]*$/.test(a));
-  if (name === "find") return args.some((a) => a === "-delete" || nameOf(a) === "rm");
+  if (name === "find") return args.some((a) => a === "-delete" || /(?:^|[\s/;|&])(?:rm|trash)(?:\s|$)/.test(a));
   return name === "trash";
 }
 
@@ -152,31 +152,86 @@ function afterMove(name: string, args: ReadonlyArray<string>, folders: Folders, 
   return folders?.map((folder) => resolveWord(to, folder)) ?? null;
 }
 
+/**
+ * Splits text that `parseShell` cannot read into commands and words. Quoted and escaped characters stay
+ * inside their word, and a comment is skipped.
+ */
+function looseCommands(text: string): ReadonlyArray<ReadonlyArray<string>> {
+  const commands: string[][] = [[]];
+  let word: string | null = null;
+  const endWord = () => {
+    if (word !== null) commands[commands.length - 1]!.push(word);
+    word = null;
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      word = (word ?? "") + (text[++i] ?? "");
+    } else if (ch === "'" || ch === '"') {
+      let end = i + 1;
+      while (end < text.length && text[end] !== ch) end += ch === '"' && text[end] === "\\" ? 2 : 1;
+      // Without a closing quote this is an ordinary character.
+      if (end >= text.length) continue;
+      const inside = text.slice(i + 1, end);
+      word = (word ?? "") + (ch === '"' ? inside.replace(/\\(["\\$`])/g, "$1") : inside);
+      i = end;
+    } else if (/[;|&\n()`]/.test(ch)) {
+      endWord();
+      commands.push([]);
+    } else if (/[\s<>]/.test(ch)) {
+      endWord();
+    } else if (ch === "#" && word === null) {
+      const end = text.indexOf("\n", i);
+      i = (end < 0 ? text.length : end) - 1;
+    } else {
+      word = (word ?? "") + ch;
+    }
+  }
+  endWord();
+  return commands;
+}
+
 /** For commands with variables, loops and the like: every delete in the text must have plain targets. */
-function unreadableReason(command: string, folders: Folders, ctx: TreeDeleteContext): string | null {
-  const text = command.replace(/["'\\]/g, "");
-  const parts = text.split(/[;|&\n(){}`]+/).map((part) => part.split(/\s+/).filter(Boolean));
-  const moves = parts.some((words) => words.some((word) => FOLDER_CHANGES.has(word)));
-  for (const words of parts) {
-    const at = words.findIndex((word, i) => {
-      const name = nameOf(word);
-      return name === "rm" || name === "find" || (name === "trash" && i === 0);
-    });
-    if (at < 0) {
-      // `$X -rf ...` may be `rm`.
-      if (words[0]?.startsWith("$") && deletesTrees("rm", words.slice(1))) return UNKNOWN_TARGET;
-      continue;
-    }
-    const name = nameOf(words[at]!);
-    const args = words.slice(at + 1);
-    if (!deletesTrees(name, args)) continue;
-    const targets = deleteTargets(name, args);
-    if (targets.length === 0 || words.slice(0, at).includes("xargs")) return UNKNOWN_TARGET;
-    for (const target of targets) {
-      if (target.includes("$") || /^~[^/]/.test(target)) return UNKNOWN_TARGET;
-      const reason = targetReason(target.replace(/^~/, ctx.home), moves ? null : folders, ctx);
-      if (reason) return reason;
-    }
+function unreadableReason(command: string, folders: Folders, ctx: TreeDeleteContext, nested: number): string | null {
+  const strict = looseCommands(command);
+  // Once more without any quotes, so a command inside a quoted text is seen as well.
+  const flat = command
+    .replace(/["'\\]/g, "")
+    .split(/[;|&\n()`]+/)
+    .map((part) => part.split(/[\s<>]+/).filter(Boolean));
+  const moves = [...strict, ...flat].some((words) => words.some((word) => FOLDER_CHANGES.has(word)));
+  const here = moves ? null : folders;
+  for (const words of [...strict, ...flat]) {
+    const reason = looseReason(words, here, ctx);
+    if (reason) return reason;
+  }
+  for (const word of strict.flat()) {
+    if (!/\s/.test(word) || !/(?:rm|find|trash)\s/.test(word)) continue;
+    const reason = nested >= MAX_NESTED ? UNKNOWN_TARGET : treeDeleteReason(word, here, ctx, nested + 1);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+function looseReason(words: ReadonlyArray<string>, folders: Folders, ctx: TreeDeleteContext): string | null {
+  const at = words.findIndex((word, i) => {
+    const name = nameOf(word);
+    return name === "rm" || name === "find" || (name === "trash" && i === 0);
+  });
+  if (at < 0) {
+    // `$X -rf ...` may be `rm`.
+    return words[0]?.startsWith("$") && deletesTrees("rm", words.slice(1)) ? UNKNOWN_TARGET : null;
+  }
+  const name = nameOf(words[at]!);
+  const args = words.slice(at + 1);
+  if (!deletesTrees(name, args)) return null;
+  const targets = deleteTargets(name, args);
+  if (targets.length === 0 || words.slice(0, at).includes("xargs")) return UNKNOWN_TARGET;
+  for (const target of targets) {
+    // `{a,b}` stands for several paths.
+    if (/[${}]/.test(target) || /^~[^/]/.test(target)) return UNKNOWN_TARGET;
+    const reason = targetReason(target.replace(/^~/, ctx.home), folders, ctx);
+    if (reason) return reason;
   }
   return null;
 }
@@ -184,7 +239,7 @@ function unreadableReason(command: string, folders: Folders, ctx: TreeDeleteCont
 /** Returns why a command that deletes whole folders is refused, or null. */
 export function treeDeleteReason(command: string, folders: Folders, ctx: TreeDeleteContext, nested = 0): string | null {
   const parsed = parseShell(command, ctx.home);
-  if (!parsed.ok) return unreadableReason(command, folders, ctx);
+  if (!parsed.ok) return unreadableReason(command, folders, ctx, nested);
   // After `cd x && ...` the shell is in `x`. With any other join the `cd` may have failed or been skipped.
   const certain = parsed.joins.every((join) => join === "&&");
   let here = folders;

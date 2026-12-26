@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import { commandName, parseShell } from "./shellCommands.js";
+import { commandName, joinLines, parseShell } from "./shellCommands.js";
 import { treeDeleteReason } from "./treeDeletes.js";
 
 /**
@@ -25,7 +25,6 @@ const FORCE_OPTION = String.raw`(?:--(?:forc?e?|m[a-z]*)(?:-[a-z-]*)?(?![a-z])|-
 const FORCE_WORD_RE = new RegExp(`^${FORCE_OPTION}`, "i");
 
 const RULES: ReadonlyArray<readonly [RegExp, string]> = [
-  [new RegExp(String.raw`\bgit\b[^;|&\n]*\bpush\b[^;|&\n]*\s${FORCE_OPTION}`, "i"), FORCE_PUSH],
   [/\bsupabase\b[^;|&\n]*\bdb\s+push\b/i, "It changes the live database."],
   [/\bsupabase\b(?=[^;|&\n]*--linked\b)[^;|&\n]*\bdb\s+reset\b/i, "It resets the live database."],
   [/api\.supabase\.com/i, "It talks to the live database service directly."],
@@ -35,6 +34,12 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   // Dot-folders that hold Microsoft 365 tokens.
   [/\.[a-z0-9._-]*m365|-m365|mango-m3|flora-m3/i, SEALED_READ],
   [/(?:^|[\s/'"=:])\.(?:ssh|gnupg|aws|netrc|kube|docker)(?:$|[\s/'":;,&|])/i, SEALED_READ],
+  // Files in which npm, git, Python, databases, cloud tools and the agents keep sign-in tokens.
+  [/\.(?:npmrc|yarnrc|git-credentials|pypirc|pgpass|my\.cnf|boto|s3cfg|terraformrc|dockercfg|htpasswd|password-store|1password)\b/i, SEALED_READ],
+  [/\.config\/(?:gh|gcloud|op|git\/credentials|vercel|netlify|supabase|stripe)\b|com\.vercel\.cli|\.supabase\/access-token/i, SEALED_READ],
+  [/(?:^|[\s/'"=:.])(?:credentials|auth|service[-_]account)(?:\.(?:json|toml|ya?ml|db))(?:$|[\s'":;,&|])/i, SEALED_READ],
+  [/\.(?:cargo|gem|terraform\.d)\/credentials/i, SEALED_READ],
+  [/\w\.(?:pem|p12|pfx|p8|jks|keystore)\b/i, SEALED_READ],
   [/\bid_(?:rsa|ed25519|ecdsa)\b(?!\.pub)/i, SEALED_READ],
   [/\.desk\/web\/key\b/i, SEALED_READ],
   [/(?:^|[\s/'"=:])\.env(?:\.(?!(?:example|sample|template)\b)[a-z0-9._-]+)?(?:$|[\s/'":;,&|])/i, SEALED_READ],
@@ -57,6 +62,17 @@ function hasGlobbedTokenFolder(text: string): boolean {
   return text.split(/[\s'";|&]+/).some((t) => /m365/i.test(t) && /[*?[\]$]/.test(t));
 }
 
+const FORCE_IN_TEXT_RE = new RegExp(String.raw`\s${FORCE_OPTION}`, "i");
+
+/** Looks for a force option after `git` and `push` in the plain text. One pattern for all three is slow. */
+function forcePushText(text: string): boolean {
+  return text.split(/[;|&\n]/).some((part) => {
+    const git = part.search(/\bgit\b/i);
+    const push = git < 0 ? -1 : part.slice(git).search(/\bpush\b/i);
+    return push >= 0 && FORCE_IN_TEXT_RE.test(part.slice(git + push));
+  });
+}
+
 /** Reads the words themselves, so a quoted `;` between `push` and `--force` hides nothing. */
 function forcePushes(command: string, home: string): boolean {
   const parsed = parseShell(command, home);
@@ -70,8 +86,15 @@ function forcePushes(command: string, home: string): boolean {
 /** Returns why the command is refused, or null when no hard-deny rule matches. */
 export function hardDenyReason(input: string, ctx: HardDenyContext): string | null {
   if (input.includes("\0")) return "It contains a hidden control character.";
-  // The shell drops a backslash at the end of a line before it reads the command.
-  const command = input.replace(/\\\r?\n/g, "");
+  // Read as the shell joins the lines, and once more with every line joined, in case Desk misjudged a quote.
+  for (const command of new Set([joinLines(input), input.replace(/\\\r?\n/g, "")])) {
+    const reason = reasonFor(command, ctx);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+function reasonFor(command: string, ctx: HardDenyContext): string | null {
   const home = path.resolve(ctx.homeDir ?? os.homedir());
   const roots = [home, ...(ctx.protectedRoots ?? []).map((r) => path.resolve(r))];
   const folders = ["~", "$HOME", "${HOME}", ...roots].map(escapeRe).join("|");
@@ -82,6 +105,7 @@ export function hardDenyReason(input: string, ctx: HardDenyContext): string | nu
 
   // Quotes and backslashes are dropped too, so `r"m" -rf ~` reads the same as `rm -rf ~`.
   for (const text of [command, command.replace(/["'\\]/g, "")]) {
+    if (forcePushText(text)) return FORCE_PUSH;
     for (const [rule, reason] of RULES) {
       if (rule.test(text)) return reason;
     }

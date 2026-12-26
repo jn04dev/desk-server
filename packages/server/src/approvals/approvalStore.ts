@@ -130,9 +130,10 @@ export function createApprovalStore(opts: { readonly stateDir?: string; readonly
       const raw = JSON.parse(text) as { nextNumber?: unknown; items?: unknown };
       if (!Array.isArray(raw.items)) throw new Error("no items");
       const loaded = raw.items.map((item) => Schema.decodeUnknownSync(StoredApproval)(item));
+      items = prune(loaded.map((a) => afterRestart(a, clock())));
       const highest = Math.max(0, ...loaded.map((a) => Number(ID_RE.exec(a.id)?.[1] ?? 0)));
       const saved = Number.isSafeInteger(raw.nextNumber) ? Number(raw.nextNumber) : 1;
-      write(prune(loaded.map((a) => afterRestart(a, clock()))), Math.max(saved, highest + 1));
+      nextNumber = Math.max(saved, highest + 1);
     } catch (err) {
       // Keep the unreadable file for a person, and never hand out an id it may already have used.
       const aside = `${file}.unreadable-${clock()}`;
@@ -141,6 +142,13 @@ export function createApprovalStore(opts: { readonly stateDir?: string; readonly
       const saved = Number(/"nextNumber"\s*:\s*(\d{1,9})/.exec(text)?.[1] ?? 1);
       nextNumber = Math.max(saved, 1, ...used.map((n) => n + 1));
       console.warn(`[desk-server] The approvals queue could not be read and was moved to ${aside}: ${String(err)}`);
+      return;
+    }
+    try {
+      write(items, nextNumber);
+    } catch (err) {
+      // The queue itself was fine. It is corrected again at the next start.
+      console.warn(`[desk-server] The approvals queue could not be saved at startup: ${String(err)}`);
     }
   };
   load();

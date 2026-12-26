@@ -10,6 +10,9 @@ export interface PaneNotice {
   readonly paneId: string;
   /** The Space the pane belonged to. Pane ids can be used again, so both must still match. */
   readonly spaceId: string;
+  readonly spaceKey: string;
+  /** The text is about a private Space or command, and the audit log must say so. */
+  readonly local: boolean;
   readonly text: string;
   readonly since: number;
   /** Called once the message was sent, or can no longer be. */
@@ -27,7 +30,7 @@ const RETRY_MS = 15_000;
 
 export function createPaneNotices(opts: {
   /** Resolves true when the message was, or may have been, delivered. */
-  readonly send: (paneId: string, text: string, requestId: string) => Promise<boolean>;
+  readonly send: (notice: PaneNotice, requestId: string) => Promise<boolean>;
   readonly clock: () => number;
 }): PaneNotices {
   const waiting = new Map<string, PaneNotice>();
@@ -57,7 +60,7 @@ export function createPaneNotices(opts: {
         if (!pane || pane.status === "blocked" || pane.status === "waiting" || pane.status === "stopped") continue;
         sending.add(notice.paneId);
         void opts
-          .send(notice.paneId, notice.text, `approval-${notice.key}-${notice.since}`)
+          .send(notice, `approval-${notice.key}-${notice.since}`)
           .catch(() => false)
           .then((sent) => {
             sending.delete(notice.paneId);

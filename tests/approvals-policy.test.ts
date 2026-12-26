@@ -25,6 +25,7 @@ beforeAll(() => {
   fs.mkdirSync(path.join(work, "prototype", "node_modules"), { recursive: true });
   fs.mkdirSync(path.join(root, "elsewhere"));
   fs.symlinkSync(path.join(root, "elsewhere"), path.join(work, "link"));
+  fs.symlinkSync(path.join(root, "elsewhere", "hosts"), path.join(work, "prototype", "hosts"));
 });
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -112,6 +113,37 @@ describe("hard-deny rules of the approvals queue", () => {
     "curl -X POST http://127.0.0.1:8765/api/approvals/batch -d '{}'",
     "curl -X POST http://127.0.0.1:8765/api/permissions/x/respond",
     "cat ~/.desk-v2/deferred-approvals.json",
+    // Files with sign-in tokens.
+    "cat ~/.npmrc",
+    "head -5 .npmrc",
+    "cat ~/.git-credentials",
+    "cat ~/.pypirc",
+    "cat ~/.pgpass",
+    "cat ~/.config/gh/hosts.yml",
+    "cat ~/.config/gcloud/credentials.db",
+    "cat ~/.codex/auth.json",
+    "cat ~/.claude/.credentials.json",
+    "cat ~/.cargo/credentials.toml",
+    "cat certs/server.pem",
+    // The shell joins lines only at a backslash that is not escaped, quoted or in a comment.
+    "echo a\\\\\nrm -rf ~",
+    "echo 'a\\\n'; cd ~ && rm -rf *",
+    "echo a\\\r\nrm -rf ~",
+    "ls # it's\nrm -rf \\\n  ~",
+    "ls # \\\ncd ~ && rm -rf *",
+    "git push \\\n  -f origin feature",
+    // Targets behind quotes, braces, brackets and redirects in a command Desk cannot read in full.
+    `find "${vault}" -delete # tidy`,
+    `trash "${vault}" > /tmp/log`,
+    `rm -rf "${vault}/sub/.." > /tmp/log`,
+    "rm -rf ~>/tmp/log",
+    "rm -rf /Users/alice>/tmp/log",
+    "rm -rf {~,/tmp/x}",
+    "rm -rf a/{b,../../../..}",
+    "find ~ \\( -name x -o -name y \\) -delete # tidy",
+    "find ~ '(' -name x ')' -exec rm {} + # tidy",
+    "bash -c 'find ~ \\( -name x \\) -delete' # tidy",
+    "find ~ -exec sh -c 'rm \"$1\"' _ {} +",
   ])("refuses %s", (command) => {
     expect(deny(command)).toEqual(expect.any(String));
   });
@@ -138,6 +170,12 @@ describe("hard-deny rules of the approvals queue", () => {
     "git push --follow-tags origin feature",
     "echo $HOME && git commit -m push",
     "rm -f $FILE",
+    "rm -rf dist \\\n  build",
+    "find . \\\n  -name '*.tmp' -delete",
+    "find dist \\( -name x -o -name y \\) -delete # tidy",
+    "{ rm -rf dist; }",
+    "echo $USER # don't worry",
+    "cat src/auth.ts",
   ])("lets %s through to a person", (command) => {
     expect(deny(command)).toBeNull();
   });
@@ -188,6 +226,8 @@ describe("bulk eligibility", () => {
     ["brew install jq", "install"],
     ["npm run build && npm test", "local"],
     ["mkdir -p src/new", "local"],
+    ["cp prototype/a prototype/b", "local"],
+    ["grep -n TODO src/index.ts | head -5", "local"],
   ])("%s is %s and bulk eligible", (command, category) => {
     expect(classify(command)).toEqual({ category, bulkEligible: true });
   });
@@ -280,12 +320,33 @@ describe("bulk eligibility", () => {
     "pnpm check",
     "yarn format",
     "npm run build:all",
+    // Tools and git run code from the folder they start in, so a scratch folder is not enough.
+    "cd /tmp/x && npm test",
+    "cd /tmp/x && pnpm install",
+    "cd /tmp/x && git status",
+    "cd prototype && git status",
+    // Only a delete is safe with a glob, and `cp` may write through a link.
+    "cp prototype/* dist",
+    "touch dist/*",
+    "mv dist/* prototype",
+    "cp hosts link",
+    "cp hosts prototype",
+    "cp -R src dist",
+    // Files that may hold tokens, or lie outside the project.
+    "cat /etc/hosts",
+    "cat ~/notes.txt",
+    "cat link/x",
+    "cat .secrets",
+    "cat .n*",
+    "grep -r TOKEN prototype",
+    "cat server.key",
   ])("%s needs its own approval", (command) => {
     expect(classify(command).bulkEligible).toBe(false);
   });
 
   it("never trusts a whole home folder as a work folder", () => {
     expect(classify("rm -rf Code", home).bulkEligible).toBe(false);
+    expect(classify("npm install", home).bulkEligible).toBe(false);
     expect(classify("rm -rf Code", "/users/ALICE").bulkEligible).toBe(false);
     expect(classify("rm -rf alice", "/Users").bulkEligible).toBe(false);
   });
@@ -348,11 +409,13 @@ describe("the guard script", () => {
     `print(json.dumps({"hookSpecificOutput": {"permissionDecision": "${decision}", "permissionDecisionReason": payload["tool_input"]["command"] + "|" + payload["cwd"] + "|" + os.environ.get("HERDR_PANE_ID", "no pane")}}))`;
 
   it("passes on a deny, and treats ask or silence as allowed for a person to decide", async () => {
+    const before = process.env.HERDR_PANE_ID;
     process.env.HERDR_PANE_ID = "w1:p1";
     try {
       expect(await guardThat("deny", say("deny"))("rm x", "/tmp")).toEqual({ kind: "denied", reason: "rm x|/tmp|no pane" });
     } finally {
-      delete process.env.HERDR_PANE_ID;
+      if (before === undefined) delete process.env.HERDR_PANE_ID;
+      else process.env.HERDR_PANE_ID = before;
     }
     expect(await guardThat("ask", say("ask"))("rm x", "/tmp")).toEqual({ kind: "ok" });
     expect(await guardThat("silent", "pass")("rm x", "/tmp")).toEqual({ kind: "ok" });

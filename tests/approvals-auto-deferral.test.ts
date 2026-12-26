@@ -73,11 +73,11 @@ function setup(answer: () => Partial<SendPromptResponse> | Promise<Partial<SendP
   const show = async (prompt: VisibleHookPrompt, ms: number) => {
     for (let t = 0; t < ms; t += 10_000) {
       auto.observe([prompt]);
+      await auto.settled();
       q.tick(10_000);
     }
     auto.observe([prompt]);
-    await until(() => q.store.list().every((a) => !a.arming), 500);
-    await new Promise((r) => setTimeout(r, 150));
+    await auto.settled();
   };
   return { ...q, auto, cancelled, seenWhileCancelling, show };
 }
@@ -146,6 +146,9 @@ describe("deferring a prompt nobody answers", () => {
       const s = setup(() => ({ delivered: true }));
       await s.show(promptFor(s.repo, "rm -rf dist", over), 5 * MINUTE);
       expect(s.service.getSummary().items).toMatchObject([{ local }]);
+      s.service.observe(s.spaces);
+      expect(await until(() => s.sent.length === 1)).toBe(true);
+      expect(s.sent[0]).toMatchObject({ spaceKey: "garage", local });
     }
   });
 
@@ -169,6 +172,17 @@ describe("deferring a prompt nobody answers", () => {
     outcome = { delivered: true };
     await s.show(prompt, 70_000);
     expect(s.service.getSummary().items).toMatchObject([{ id: "DA-002", status: "pending", driftWarning: null }]);
+  });
+
+  it("keeps the entry to review when a second try finds the prompt already answered", async () => {
+    let outcome: Partial<SendPromptResponse> = { uncertain: true };
+    const s = setup(() => outcome);
+    const prompt = promptFor(s.repo, "rm -rf dist");
+    await s.show(prompt, 5 * MINUTE);
+    outcome = { refused: true, error: "already answered" };
+    await s.show(prompt, 70_000);
+    expect(s.cancelled).toHaveLength(2);
+    expect(s.service.getSummary().items).toMatchObject([{ id: "DA-001", status: "stale" }]);
   });
 
   it("treats a crash while cancelling as unconfirmed", async () => {

@@ -31,8 +31,10 @@ export function startApprovals(opts: {
   const store = createApprovalStore({ stateDir: demo ? undefined : cfg.stateDir, clock });
   const notices = createPaneNotices({
     clock,
-    send: async (paneId, text, requestId) => {
-      const res = await Effect.runPromise(herdr.sendPrompt(paneId, text, requestId, { portKind: "local", automatic: true }));
+    send: async ({ paneId, text, spaceKey, local }, requestId) => {
+      const res = await Effect.runPromise(
+        herdr.sendPrompt(paneId, text, requestId, { portKind: "local", automatic: true, spaceKey, isPrivate: local })
+      );
       // After an unclear send, saying it twice is worse than maybe not at all.
       return res.delivered || res.uncertain === true;
     },

@@ -33,6 +33,8 @@ interface Place {
   readonly here: string;
   /** Desk is sure that this is the folder the item was queued from. Only there is git drift checked. */
   readonly inWorkFolder: boolean;
+  /** The work folder or a real folder below it. Tools run code from the folder they start in. */
+  readonly inProject: boolean;
   /** Only what lies below these folders may be changed in bulk. */
   readonly roots: ReadonlyArray<string>;
 }
@@ -50,9 +52,15 @@ const LIVE_REFS = new Set(["main", "master", "production", "prod", "live", "rele
 const REF_RE = /^\w[\w./-]*(?::\w[\w./-]*)?$/;
 const REMOTE_NAME_RE = /^\w[\w.-]*$/;
 
-const READ_ONLY = new Set(["ls", "pwd", "echo", "true", "cat", "head", "tail", "wc", "grep", "test", "which", "stat", "du"]);
+const READ_ONLY = new Set(["ls", "pwd", "echo", "true", "test", "which", "stat", "du"]);
+/** These show what is in a file, and the queue keeps an excerpt of it. */
+const READS_FILES = new Set(["cat", "head", "tail", "wc", "grep"]);
+const READ_OPTION_RE = /^-(?:[nciLlvEFqwoh]+|[nc]?\d+)$/;
+/** Hidden files and key files often hold tokens. */
+const PRIVATE_FILE_RE = /(?:^|\/)\.[^./]|\.key$/i;
 const DELETES = new Set(["rm", "rmdir", "unlink", "trash"]);
 const FILE_ACTIONS = new Set(["mkdir", "touch", "mv", "cp"]);
+const FILE_ACTION_OPTIONS = new Set(["-p", "-v", "-n", "-f"]);
 const LOCAL_TOOLS = new Set(["tsc", "vitest", "jest", "eslint", "prettier", "pytest", "ruff"]);
 const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 const INSTALL_ACTIONS = new Set(["install", "i", "add", "ci", "remove", "uninstall", "rm", "update", "up", "dedupe", "prune"]);
@@ -85,14 +93,15 @@ function staysInside(target: string, root: string): boolean {
   }
 }
 
-function isSafeTarget(word: string, { here, roots }: Place): boolean {
+function isSafeTarget(word: string, { here, roots }: Place, globs = false): boolean {
   if (stepsUp(word)) return false;
   const target = resolveWord(word, here);
   if (target.toLowerCase().split(path.sep).includes(".git")) return false;
-  // A glob is fine as the last part below a named folder (`dist/*`). Further up it could follow a link.
+  // To delete, a glob is fine as the last part below a named folder (`dist/*`): a link goes, not what it
+  // points at. Further up, or for any other action, it could follow a link.
   const parts = word.split("/");
   const firstGlob = parts.findIndex((p) => GLOB_RE.test(p));
-  if (firstGlob >= 0 && firstGlob !== parts.length - 1) return false;
+  if (firstGlob >= 0 && (!globs || firstGlob !== parts.length - 1)) return false;
   const named = firstGlob < 0 ? target : path.dirname(target);
   return roots.some((root) => staysInside(named, root));
 }
@@ -105,9 +114,19 @@ function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: Classif
 
   const options = args.filter((a) => a.startsWith("-"));
   const targets = args.filter((a) => !a.startsWith("-"));
-  if (DELETES.has(name) || FILE_ACTIONS.has(name)) {
-    const category = DELETES.has(name) ? "cleanup" : "local";
-    return targets.length > 0 && targets.every((t) => isSafeTarget(t, place)) ? safe(category) : alone(category);
+  if (READS_FILES.has(name)) {
+    const plain = options.every((o) => READ_OPTION_RE.test(o));
+    return plain && targets.every((t) => !PRIVATE_FILE_RE.test(t) && isSafeTarget(t, place)) ? "neutral" : OTHER;
+  }
+  if (DELETES.has(name)) {
+    return targets.length > 0 && targets.every((t) => isSafeTarget(t, place, true)) ? safe("cleanup") : alone("cleanup");
+  }
+  if (FILE_ACTIONS.has(name)) {
+    const last = targets[targets.length - 1] ?? "";
+    // `cp x folder` writes to `folder/x`, and that may be a link.
+    const written = name === "cp" ? targets.slice(0, -1).map((t) => path.join(last, path.basename(t))) : [];
+    const known = targets.length > 0 && options.every((o) => FILE_ACTION_OPTIONS.has(o));
+    return known && [...targets, ...written].every((t) => isSafeTarget(t, place)) ? safe("local") : alone("local");
   }
   if (name === "git") return classifyGit(args, ctx, place);
   if (name === "gh") return args[0] === "pr" && args[1] === "merge" ? PRODUCTION : OTHER;
@@ -115,7 +134,7 @@ function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: Classif
   // From here on the words themselves say what is reached, so any hint of live work decides.
   if (words.some((w) => PRODUCTION_WORD_RE.test(w))) return PRODUCTION;
   if (args.some((a) => a.includes("://") || a.startsWith("git+") || a.startsWith("git@"))) return OTHER;
-  if (!knownToolOptions(options) || targets.some((t) => path.isAbsolute(t) || stepsUp(t))) return OTHER;
+  if (!place.inProject || !knownToolOptions(options) || targets.some((t) => path.isAbsolute(t) || stepsUp(t))) return OTHER;
   const action = args[0] ?? "";
   if (PACKAGE_MANAGERS.has(name)) {
     if (INSTALL_ACTIONS.has(action)) return safe("install");
@@ -147,8 +166,9 @@ function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: P
   if (!known) return alone("git");
   // An address instead of the name of a remote can make git run a program.
   if ((sub === "fetch" || sub === "pull") && names[0] !== undefined && !REMOTE_NAME_RE.test(names[0])) return alone("git");
-  if (GIT_READ_ONLY.has(sub)) return "neutral";
+  // Even `git status` can run a program that the settings of that folder name.
   if (!place.inWorkFolder) return alone("git");
+  if (GIT_READ_ONLY.has(sub)) return "neutral";
   if (GIT_LOCAL.has(sub)) return safe("git");
   if (sub === "branch") return names.length > 0 && !names.some(isLiveRef) ? safe("git") : alone("git");
   if (sub === "stash") return names.length === 0 || STASH_ACTIONS.has(names[0]!) ? safe("git") : alone("git");
@@ -165,8 +185,9 @@ export function classifyCommand(command: string, ctx: ClassifyContext): CommandC
   // Lower case, because macOS treats `/users` and `/Users` as one folder.
   const holdsHome = work.toLowerCase() === home.toLowerCase() || isInside(home.toLowerCase(), work.toLowerCase());
   // Always the folder the item was queued from: a `cd` must not make another folder trusted.
+  const isProject = !holdsHome && work !== path.parse(work).root;
   const roots = [
-    ...(holdsHome || work === path.parse(work).root ? [] : [work]),
+    ...(isProject ? [work] : []),
     ...(ctx.scratchDir ? [path.resolve(ctx.scratchDir)] : []),
     "/tmp",
     "/private/tmp",
@@ -187,7 +208,9 @@ export function classifyCommand(command: string, ctx: ClassifyContext): CommandC
       }
       continue;
     }
-    const verdict = classifySimple(words, { here, inWorkFolder: known && here === work, roots }, ctx);
+    const inWorkFolder = known && isProject && here === work;
+    const inProject = inWorkFolder || (known && isProject && staysInside(here, work));
+    const verdict = classifySimple(words, { here, inWorkFolder, inProject, roots }, ctx);
     if (verdict === "neutral") continue;
     if (verdict.category === "production") return PRODUCTION;
     if (!result || (result.bulkEligible && !verdict.bulkEligible)) result = verdict;

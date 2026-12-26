@@ -32,7 +32,8 @@ export function makeQueue(cleanup: Cleanup, opts: { guard?: CommandGuard; timeou
   git(repo, "remote", "add", "origin", "git@github.com:jn04dev/garage.git");
 
   let now = 1_800_000_000_000;
-  const sent: Array<{ paneId: string; text: string }> = [];
+  const sent: Array<{ paneId: string; text: string; spaceKey: string; local: boolean }> = [];
+  const services: Array<{ close: () => Promise<void> }> = [];
   const audits: string[] = [];
   let changes = 0;
   const guardCalls: string[] = [];
@@ -42,8 +43,8 @@ export function makeQueue(cleanup: Cleanup, opts: { guard?: CommandGuard; timeou
     const store = createApprovalStore({ stateDir, clock: () => now });
     const notices = createPaneNotices({
       clock: () => now,
-      send: async (paneId, text) => {
-        sent.push({ paneId, text });
+      send: async ({ paneId, text, spaceKey, local }) => {
+        sent.push({ paneId, text, spaceKey, local });
         return true;
       },
     });
@@ -62,11 +63,12 @@ export function makeQueue(cleanup: Cleanup, opts: { guard?: CommandGuard; timeou
       onChanged: () => changes++,
       audit: (summary, _item, actor) => audits.push(actor ? `${summary} by ${actor.portKind} ${actor.deviceId}` : summary),
     });
+    services.push(service);
     return { store, notices, service };
   };
   const first = start();
   cleanup.push(async () => {
-    await first.service.close();
+    await Promise.all(services.map((s) => s.close()));
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
