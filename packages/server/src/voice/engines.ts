@@ -2,6 +2,7 @@ import dns from "node:dns/promises";
 import net from "node:net";
 import type { VoiceDtxReason, VoiceEngineStatus, VoiceMode, VoiceStatus } from "@desk-v2/schema";
 import { isPrivateIp, isPrivateLanUrl, type VoiceConfig } from "../config.js";
+import type { PortKind } from "../security/guard.js";
 import { GeminiLiveEngine, resolveGeminiApiKeyStatus } from "./geminiLiveEngine.js";
 import type { TurnStamp } from "./turnPlayout.js";
 
@@ -25,6 +26,7 @@ export interface VoiceEngineContext {
   readonly targetLabel: string;
   readonly userName: string;
   readonly origin: string;
+  readonly portKind?: PortKind;
   readonly takeover?: boolean;
   readonly echoGuardEnabled?: boolean;
 }

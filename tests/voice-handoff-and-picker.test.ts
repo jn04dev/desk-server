@@ -12,6 +12,7 @@ import {
   type NativeCliController,
   type VoiceConfig,
   type VoiceEngine,
+  type VoiceEngineContext,
   type VoiceServiceApi,
 } from "@desk-v2/server";
 import { GEMINI_LIVE_VOICES, type DeskSnapshot } from "@desk-v2/schema";
@@ -27,6 +28,7 @@ class FakeEngine {
   readonly label = "fake";
   readonly isCloud = true;
   readonly audioOut = "pcm16" as const;
+  ctx: VoiceEngineContext | null = null;
   emit: (ev: EngineEvent) => void = () => {};
   closed = false;
   dropped = 0;
@@ -40,7 +42,8 @@ class FakeEngine {
     const { name: engine, label, isCloud, audioOut } = this;
     return { engine, label, ready: true, isCloud, audioOut, hint: "" };
   }
-  async open(_ctx: unknown, emit: (ev: EngineEvent) => void) {
+  async open(ctx: VoiceEngineContext, emit: (ev: EngineEvent) => void) {
+    this.ctx = ctx;
     this.emit = emit;
   }
   updateContext() {}
@@ -163,8 +166,9 @@ describe("reconnecting a call after the network changed (JND-168)", () => {
     await controller.acquire("lost-call", "phone", async () => {
       await new Promise((r) => setTimeout(r, 20));
       hungUp = true;
-    });
+    }, "remote");
     expect(await post({ resumeSessionId: "lost-call" }, "another-phone")).toMatchObject({ ok: false, busy: true });
+    expect(await post({ resumeSessionId: "lost-call" }, "phone", "local")).toMatchObject({ ok: false, busy: true });
     expect(hungUp).toBe(false);
     expect(await post({ resumeSessionId: "lost-call" })).toMatchObject({ ok: true, resumed: true });
     expect(hungUp).toBe(true);
@@ -183,7 +187,7 @@ describe("reconnecting a call after the network changed (JND-168)", () => {
     let hungUp = false;
     await controller.acquire(first.sessionId, "phone", async () => {
       hungUp = true;
-    });
+    }, call.engine.ctx?.portKind);
     await post({ resumeSessionId: first.sessionId }, "phone", "local");
     expect(hungUp).toBe(false);
     expect(call.socket.closedWith).toBeNull();

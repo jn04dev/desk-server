@@ -297,6 +297,7 @@ export function attachVoiceWebSocketSession(opts: {
             targetLabel: target?.label ?? "ATHENA",
             userName: opts.userName,
             origin: ticket.origin,
+            portKind: ticket.portKind,
             takeover: allowTakeover,
             echoGuardEnabled,
           },

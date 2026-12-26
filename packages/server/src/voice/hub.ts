@@ -249,7 +249,9 @@ export function makeVoiceService(opts: {
     }
     // The server may have noticed the drop itself and be hanging up already: wait until the Mac is free again.
     const native = nativeController.getActiveSession();
-    if (native?.sessionId === sessionId && native.origin === origin) await nativeController.forceCloseActive();
+    if (native?.sessionId === sessionId && native.origin === origin && native.portKind === portKind) {
+      await nativeController.forceCloseActive();
+    }
   };
 
   return {

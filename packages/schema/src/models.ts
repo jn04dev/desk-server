@@ -220,7 +220,7 @@ export const VoiceEngineStatus = Schema.Struct({
   voiceName: Schema.optional(Schema.String),
   voices: Schema.optional(Schema.Array(Schema.String)),
 });
-export type VoiceEngineStatus= typeof VoiceEngineStatus.Type;
+export type VoiceEngineStatus = typeof VoiceEngineStatus.Type;
 
 export const VoicePendingConfirm = Schema.Struct({
   confirmId: Schema.String,
