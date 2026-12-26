@@ -52,7 +52,8 @@ const LIVE_REFS = new Set(["main", "master", "production", "prod", "live", "rele
 const REF_RE = /^\w[\w./-]*(?::\w[\w./-]*)?$/;
 const REMOTE_NAME_RE = /^\w[\w.-]*$/;
 
-const READ_ONLY = new Set(["ls", "pwd", "echo", "true", "test", "which", "stat", "du"]);
+const READ_ONLY = new Set(["pwd", "echo", "true", "test", "which"]);
+const LISTS_FILES = new Set(["ls", "stat", "du"]);
 /** These show what is in a file, and the queue keeps an excerpt of it. */
 const READS_FILES = new Set(["cat", "head", "tail", "wc", "grep"]);
 const READ_OPTION_RE = /^-(?:[nciLlvEFqwoh]+|[nc]?\d+)$/;
@@ -118,6 +119,9 @@ function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: Classif
   if (READ_ONLY.has(name)) return "neutral";
 
   const { options, targets, unclear } = splitArgs(args);
+  if (LISTS_FILES.has(name)) {
+    return !unclear && targets.every((t) => resolveWord(t, place.here) === place.here || isSafeTarget(t, place, true)) ? "neutral" : OTHER;
+  }
   if (READS_FILES.has(name)) {
     const plain = !unclear && options.every((o) => READ_OPTION_RE.test(o));
     return plain && targets.every((t) => !isPrivateFile(t, place) && isSafeTarget(t, place)) ? "neutral" : OTHER;
@@ -171,8 +175,8 @@ function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: P
     const owned = ctx.productionOwners.some((o) => url.toLowerCase().split(/[/:@]/).includes(o.toLowerCase()));
     return owned ? PRODUCTION : safe("git");
   }
-  // `git mv .secrets x`, `git show HEAD:.secrets`
-  if (!known || names.some((n) => PRIVATE_FILE_RE.test(n.replace(/^[^:]*:/, "")))) return alone("git");
+  // `git mv .secrets x`, `git show HEAD:.secrets`, `git show :0:.secrets`, `git show ':(top).secrets'`
+  if (!known || names.some((n) => n.startsWith(":(") || n.split(":").some((part) => PRIVATE_FILE_RE.test(part)))) return alone("git");
   // An address instead of the name of a remote can make git run a program.
   if ((sub === "fetch" || sub === "pull") && names[0] !== undefined && !REMOTE_NAME_RE.test(names[0])) return alone("git");
   // Even `git status` can run a program that the settings of that folder name.

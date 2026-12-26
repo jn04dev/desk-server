@@ -56,7 +56,7 @@ export function registerApprovalRoutes(
         return item !== null && maySee(item);
       },
     };
-    return { isUnlocked, maySee, caller };
+    return { isPaired, isUnlocked, maySee, caller };
   };
 
   const send = (c: Context, res: ApprovalResult) => {
@@ -77,8 +77,9 @@ export function registerApprovalRoutes(
 
   app.get("/api/approvals", (c) => {
     c.header("Cache-Control", "private, no-store");
-    const { isUnlocked } = callerOf(c);
-    return c.json(redactApprovalsForRemote(approvals.getSummary(), publicWorkspaceIds(getSnapshot()), isUnlocked()));
+    const { isPaired, isUnlocked } = callerOf(c);
+    const seesAll = isPaired() && isUnlocked();
+    return c.json(redactApprovalsForRemote(approvals.getSummary(), publicWorkspaceIds(getSnapshot()), seesAll));
   });
 
   app.post("/api/approvals/defer", async (c) => {

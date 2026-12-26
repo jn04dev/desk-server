@@ -20,7 +20,9 @@ const STARTERS = new Set([
   "sudo", "doas", "env", "command", "builtin", "exec", "nohup", "nice", "time", "caffeinate", "setsid",
   "do", "then", "else", "if", "elif", "while", "until", "!", "{", "-", "noglob",
 ]);
-const INPUT_READERS = new Set(["xargs", "parallel"]);
+/** These run other text in the same shell, so afterwards the shell can be in any folder. */
+const RUNS_HERE = new Set(["eval", "source", "."]);
+const INPUT_READERS =new Set(["xargs", "parallel"]);
 const DELETERS = new Set(["rm", "find", "trash"]);
 const MENTIONS_DELETE_RE = /\b(?:rm|find|trash)\s/;
 const MAX_FOLDERS = 16;
@@ -235,8 +237,10 @@ function scriptReason(command: string, how: Reading, ctx: TreeDeleteContext): st
       if (certain) here = next;
       else here = next && here ? [...new Set([...here, ...next])] : null;
       if (here && here.length > MAX_FOLDERS) here = null;
-    } else if (name === "eval" && words.some((word) => /\b(?:cd|chdir|pushd|popd)\b/.test(word))) {
-      here = null;
+    } else {
+      // `builtin -- cd x`. A `.` further on is only a folder, as in `git add .`.
+      const command = words.find((word) => !STARTERS.has(nameOf(word)) && !word.startsWith("-")) ?? "";
+      if (RUNS_HERE.has(command) || withoutMessages(words).some((word) => FOLDER_CHANGES.has(word))) here = null;
     }
   }
   return null;
