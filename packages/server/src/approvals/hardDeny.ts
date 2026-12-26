@@ -42,6 +42,8 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/api\.supabase\.com/i, "It talks to the live database service directly."],
   [/\bdb-password\b/i, SEALED_READ],
   [/\bsecurity\s+(?:-\S+\s+)*(?:(?:find|add|delete|set|dump|unlock|show)-[a-z-]+|export\b)/i, SEALED_READ],
+  // `git -c remote.origin.push=+main push` needs no force option.
+  [/\bremote\.[^\s=]*\.?(?:push|mirror)\b/i, FORCE_PUSH],
   // The queue must not be able to approve itself.
   [/\/api\/(?:approvals|permissions)\b|deferred-approvals\.json|pending-hook-approvals/i, SELF_APPROVAL],
 ];
@@ -49,7 +51,7 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
 /** `python3 -c "shutil.rmtree(...)"` and the same in other languages. Desk cannot read which folder that is. */
 const INTERPRETER_RE = /\b(?:python|node|deno|bun|tsx|ruby|perl|php|swift|osascript)[\d.]*\b/i;
 const DELETES_IN_CODE_RE =
-  /\brmtree\b|\brm(?:dir)?Sync\b|\brimraf\b|\bfs(?:\.promises|p)?\.rm(?:dir)?\b|\bpromises\.rm\b|\brm_r?f\b|\brm_r\b|\bremove_(?:dir|entry|tree)\w*|\bremoveItem\b/i;
+  /\brmtree\b|\brm(?:dir)?Sync\b|\brimraf\b|\.rm(?:dir)?\b|\brm(?:dir)?\s*\(|\[\s*["'`]rm|\brm_r?f\b|\brm_r\b|\bremove_(?:dir|entry|tree)\w*|\bremoveItem\b/i;
 const DELETES_IN_CODE = "It deletes folders from inside a script, where Desk cannot see which ones. Use rm with the full path.";
 
 /** An address on this Mac with a group that is not a plain number range. A second net below `plainAddresses`. */
@@ -247,11 +249,16 @@ function forcePushes(command: string, home: string, nested = 0): boolean {
 /** Returns why the command is refused, or null when no hard-deny rule matches. */
 export function hardDenyReason(input: string, ctx: HardDenyContext): string | null {
   // Read as the shell joins the lines, and once more with every line joined, in case Desk misjudged a quote.
-  const commands = new Set([joinLines(input), input.replace(/\\\r?\n/g, "")].flatMap((text) => [text, readCodes(text)]));
+  const commands = new Set([joinLines(input), input.replace(/\\\r?\n/g, "")]);
+  for (const command of [...commands]) {
+    const read = readCodes(command);
+    if (read === null) return "It hides a quote or a backslash in a code.";
+    commands.add(read);
+  }
   for (const command of [...commands]) {
     if (command.includes("\0")) return "It contains a hidden control character.";
     const filled = fillVariables(command);
-    if (filled === null) return "Its variables stand for too much text to check.";
+    if (filled === null) return "Desk cannot tell what its variables stand for. Set each one only once, or write the value out.";
     if (hidesProgram(filled)) return "A variable hides which program it runs.";
     commands.add(filled);
   }

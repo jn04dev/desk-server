@@ -47,7 +47,7 @@ const alone = (category: DeferredApprovalCategory): CommandClass => ({ category,
 const PRODUCTION_WORD_RE = /(?:^|[^a-z])(?:prod|production|deploy(?:ment|s)?|promote|publish|release|live)(?:$|[^a-z])/i;
 /** Tools that act on live services. Matched on the raw text, so an unreadable command is still labelled. */
 const PRODUCTION_TEXT_RE =
-  /\bgit\b[^;|&\n]*\bpush\b|\bgh\b[^;|&\n]*\b(?:pr\s+merge|release|workflow|api)\b|\b(?:vercel|netlify|wrangler|flyctl|fly|heroku|firebase|gcloud|aws|terraform|pulumi|kubectl|helm|supabase|psql|pg_restore|mysql|mariadb|sqlite3|mongosh|redis-cli|railway)\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bdocker\s+push\b|\bmigrat(?:e|ion)\b/i;
+  /\bgit\b[^;|&\n]*\bpush\b|\bgh\b[^;|&\n]*\b(?:pr\s+merge|release|workflow|api)\b|\b(?:vercel|netlify|wrangler|flyctl|fly|heroku|firebase|gcloud|aws|terraform|pulumi|kubectl|helm|supabase|psql|pg_restore|mysql|mariadb|sqlite3|mongosh|redis-cli|railway|alembic|flyway|liquibase|dbmate)\b|\bprisma\s+db\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bdocker\s+push\b|\bmigrat(?:e|ion)\b/i;
 const LIVE_REFS = new Set(["main", "master", "production", "prod", "live", "release", "releases", "deploy", "head", "gh-pages", "trunk"]);
 const REF_RE = /^\w[\w./-]*(?::\w[\w./-]*)?$/;
 const REMOTE_NAME_RE = /^\w[\w.-]*$/;
