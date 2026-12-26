@@ -159,7 +159,8 @@ function namesSealedPath(
       if (linked.size > MAX_LINKED) return true;
     }
     // `bash -c '...'`
-    const scripts = nested < MAX_NESTED ? paths.filter((p) => SCRIPT_RE.test(p)) : [];
+    const scripts = paths.filter((p) => SCRIPT_RE.test(p));
+    if (scripts.length > 0 && nested >= MAX_NESTED) return true;
     if (scripts.some((script) => namesSealedPath(script, folders, home, nested + 1, linksOf, linked))) return true;
     const change = paths.findIndex((p) => FOLDER_CHANGES.has(p));
     if (change < 0) continue;
@@ -202,7 +203,9 @@ function forcePushes(command: string, home: string): boolean {
   const parsed = parseShell(command, home);
   if (!parsed.ok) {
     const long = /\bpush\b/i.test(command) && /(?:^|[\s"'])--(?:forc?e?\b|mi[a-z]*)/i.test(command);
-    return long || forcePushText(command) || forcePushText(command.replace(/["'\\]/g, ""));
+    if (long || forcePushText(command) || forcePushText(command.replace(/["'\\]/g, ""))) return true;
+    // `--{force,x}` is `--force --x`.
+    return plainAddresses(command)?.split("\n").some(forcePushText) ?? true;
   }
   return parsed.commands.some((c) => {
     const words = withoutMessages(c.words);

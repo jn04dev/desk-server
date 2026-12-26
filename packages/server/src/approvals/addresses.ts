@@ -67,7 +67,7 @@ export function plainAddresses(command: string): string | null {
   // In quotes, `{x y,z}` is one group. Read that way too, next to the reading in which a space ends a word.
   const inner = text.replace(/\{[^{}]*\}/g, (group) => group.replace(/\s+/g, "_"));
   // `curl` takes an escaped `\}` or `\,` as an ordinary character of the group it stands in.
-  const escaped = joinGroups(command.replace(/\\[{}[\],]/g, "_").replace(/["'\\]/g, ""));
+  const escaped = joinGroups(command.replace(/\\([\s\S])/g, (pair, next: string) => (/[{}[\],\\]/.test(next) ? "_" : pair)).replace(/["'\\]/g, ""));
   const lines = [...new Set([text, inner, joinGroups(text), escaped])].map(plainLines);
   return lines.includes(null) ? null : lines.join("\n");
 }

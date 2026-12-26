@@ -18,6 +18,8 @@ export const anyone = { mayAct: () => true };
 export function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", ["-C", cwd, "-c", "user.name=T", "-c", "user.email=t@example.com", ...args], {
     encoding: "utf8",
+    // Inside a git hook, GIT_DIR and friends would point these commands at the real repository.
+    env: Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))),
   }).trim();
 }
 
