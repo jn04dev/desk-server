@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import type { AgentKind, FeedRole } from "@desk-v2/schema";
 import { isPrivatePath, sanitizeForDisplay, stripAnsi } from "../privacy.js";
-import { parseAgyFeedId } from "./feedOrdering.js";
+import { parseAgyFeedId } from "./agyFeedIds.js";
 
 export const MAX_EVENT_TEXT = 24_000;
 export const FEED_TRUNCATION_SUFFIX = "\n\n... [Truncated at 24,000 chars; open Terminal for full output]";
@@ -147,6 +147,8 @@ function extractTalkerTurns(block: string): ReadonlyArray<ParsedTalkerTurn> {
   for (const turn of rawTurns) {
     const lineIso = normalizeIsoTimestamp(turn.rawTs);
     if (lineIso) lastValidIso = lineIso;
+    // Words the user spoke always carry a timestamp. A bare `user:` line is the talker's own instruction to the planner.
+    if (turn.role === "user" && turn.rawTs === undefined) continue;
 
     let text = unwrapVoiceQuotes(turn.body);
     text = stripPasted(text.replace(REMINDER_RE, "")).trim();
