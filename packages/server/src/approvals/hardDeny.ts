@@ -5,6 +5,7 @@ import { buildsText, changesShell, commandsIn, isUnreadable, runText, type RunTe
 import { createLinkReader } from "./followLinks.js";
 import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
 import { commandName, joinLines, parseShell, withoutMessages } from "./shellCommands.js";
+import { readShell } from "./readShell.js";
 import { fillVariables, hidesProgram, readCodes } from "./shellVariables.js";
 import { treeDeleteReason } from "./treeDeletes.js";
 
@@ -26,7 +27,7 @@ const FORCE_PUSH =
 const SEALED_READ = "It touches sealed sign-in tokens, keys or passwords.";
 const WHOLE_FOLDER = "It would delete a whole protected folder.";
 const BUILT_TEXT =
-  "Another program writes a part of it while it runs, as with $(...), xargs or a pipe into a shell. Desk cannot read that part, so write it out.";
+  "Desk cannot read a part of it: words that another program writes while it runs, as with $(...), xargs or a pipe into a shell, or code for another program, as with python3 -c. Write it out, or put it in a script file.";
 const UNREADABLE =
   "It uses shell syntax that Desk cannot read, such as a here-document or a bracket pattern. Write it in a simpler way, or put it in a script file.";
 const UNKNOWN_VARIABLE =
@@ -302,22 +303,30 @@ export function hardDenyReason(input: string, ctx: HardDenyContext): string | nu
   const home = path.resolve(ctx.homeDir ?? os.homedir());
   for (const command of commands) {
     const run = runText(command, home);
-    if (buildsText(run)) return BUILT_TEXT;
-    if (isUnreadable(run)) return UNREADABLE;
-    const broken = brokenInWords(run);
-    if (broken) return broken;
-    if (changesShell(run)) return "It changes how the shell reads the rest of the command, as alias and setopt do.";
+    const reason = unreadReason(run, ctx);
+    if (reason) return reason;
     if (run.words && fillVariables(run.text)?.every((text) => text === run.text)) continue;
     const texts = fillVariables(run.words ? command : run.text);
     if (texts === null) return UNKNOWN_VARIABLE;
     for (const filled of texts) {
       if (hidesProgram(filled)) return "A variable hides which program it runs.";
       if (filled === command) continue;
-      const reason = reasonFor(filled, ctx) ?? brokenInWords(runText(filled, home));
-      if (reason) return reason;
+      const now = reasonFor(filled, ctx) ?? unreadReason(runText(filled, home), ctx);
+      if (now) return now;
     }
   }
   return null;
+}
+
+/** Why Desk cannot read all of the command, or what it finds once redirects and comments are out of the way. */
+function unreadReason(run: RunText, ctx: HardDenyContext): string | null {
+  if (buildsText(run)) return BUILT_TEXT;
+  if (isUnreadable(run)) return UNREADABLE;
+  if (changesShell(run)) return "It changes how the shell reads the rest of the command, as alias and setopt do.";
+  const broken = brokenInWords(run);
+  if (broken || run.words) return broken;
+  const plain = readShell(run.text);
+  return plain === null || plain === run.text ? null : reasonFor(plain, ctx);
 }
 
 function reasonFor(command: string, ctx: HardDenyContext): string | null {

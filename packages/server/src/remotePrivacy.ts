@@ -444,6 +444,7 @@ export function redactApprovalsForRemote(
     version: 1,
     openCount: items.filter((a) => a.status === "pending" || a.status === "stale").length,
     items,
+    ...(approvals.truncated ? { truncated: true } : {}),
   };
 }
 

@@ -5,6 +5,8 @@
 
 export const FOLDER_CHANGES = new Set(["cd", "chdir", "pushd", "popd"]);
 
+const REDIRECT_RE = /^(?:&>{1,2}[|!]?|>{1,2}&?[|!]?|<[>&]?)/;
+
 /** Stands for text that only the shell can work out, such as the output of `$(...)`. */
 const UNKNOWN_WORD = "$";
 
@@ -59,6 +61,10 @@ export function looseCommands(text: string, how: { bracesGroup: boolean; comment
       if (inBackticks) close();
       else open();
       inBackticks = !inBackticks;
+    } else if (/[<>&]/.test(ch) && REDIRECT_RE.test(text.slice(i, i + 4))) {
+      // The `&` of `>&log` and the `|` of `>|log` end no command. The file stays in the list of words.
+      endWord();
+      i += REDIRECT_RE.exec(text.slice(i, i + 4))![0].length - 1;
     } else if (/[;|&\n]/.test(ch)) {
       endCommand();
     } else if (/[\s<>]/.test(ch)) {
