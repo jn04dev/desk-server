@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { makeMemoryWorld } from "./helpers/memoryWorld.js";
+import { DAY_MS, makeMemoryWorld } from "./helpers/memoryWorld.js";
 
 let world: ReturnType<typeof makeMemoryWorld>;
 beforeEach(() => {
@@ -124,6 +124,25 @@ describe("tiered memory: new privacy rules and sessions whose original is gone",
     await service.runNow();
     expect(service.search("narwhal").hits).toHaveLength(1);
     expect(world.archives(world.coldRoot)).toHaveLength(2);
+  });
+
+  it("holds a session back while another of its files ends in a half-written line", async () => {
+    const service = world.service();
+    service.updateSettings({ enabled: true, coldRoot: world.coldRoot });
+    const main = world.claude(turn("narwhal"), 40);
+    const agent = path.join(path.dirname(main.path), main.sid, "subagents", "agent-1.jsonl");
+    const file = path.join(world.home, "05 Health", "a.md");
+    const toolUse = { type: "assistant", message: { content: [{ type: "tool_use", input: { file_path: file } }] } };
+    // Still being written: the line has no newline yet.
+    world.write(agent, JSON.stringify(toolUse), 0);
+    await service.runNow();
+    expect(service.search("narwhal").hits).toEqual([]);
+    expect(world.archives(world.coldRoot)).toEqual([]);
+
+    world.state.now += DAY_MS;
+    await service.runNow();
+    expect(service.search("narwhal").hits).toEqual([]);
+    expect((await service.getStats()).sealedSkipped).toBe(2);
   });
 
   it("still checks after the first attempt to adopt the new rules failed", async () => {

@@ -222,11 +222,13 @@ export function createMemoryStore(dbPath: string) {
       });
     },
 
-    finishRead(id: string, seen: { size: number; mtimeMs: number; inode: string }): void {
-      sql("UPDATE docs SET read_size = ?, read_mtime_ms = ?, read_inode = ?, unchecked = 0 WHERE id = ?").run(
+    /** Records how far a file was read, and whether what is on disk cleared it. */
+    finishRead(id: string, seen: { size: number; mtimeMs: number; inode: string }, cleared: boolean): void {
+      sql("UPDATE docs SET read_size = ?, read_mtime_ms = ?, read_inode = ?, unchecked = ? WHERE id = ?").run(
         seen.size,
         seen.mtimeMs,
         seen.inode,
+        cleared ? 0 : 1,
         id
       );
     },

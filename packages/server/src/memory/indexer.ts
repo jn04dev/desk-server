@@ -80,6 +80,8 @@ export async function readIntoIndex(req: ReadRequest): Promise<ReadResult> {
     pending = [];
   };
   let sealedInWindow = false;
+  // Set when a half-written line already names a sealed path. The whole line will decide.
+  let doubtful = false;
   const reader = readTranscriptLines(source.path, {
     start,
     zstd: source.zstd,
@@ -87,6 +89,9 @@ export async function readIntoIndex(req: ReadRequest): Promise<ReadResult> {
     settled: req.settled || source.zstd,
     onOversized: (window) => {
       sealedInWindow ||= seal.window(window);
+    },
+    onPartial: (text) => {
+      doubtful = seal.window(text);
     },
   });
   for await (const line of reader) {
@@ -118,6 +123,6 @@ export async function readIntoIndex(req: ReadRequest): Promise<ReadResult> {
     return { bytes: offset - start, sealed: true };
   }
   flush();
-  if (!stopped()) store.finishRead(doc.id, { ...source, size: source.zstd ? source.size : offset });
+  if (!stopped()) store.finishRead(doc.id, { ...source, size: source.zstd ? source.size : offset }, !doubtful);
   return { bytes: offset - start, sealed: false };
 }

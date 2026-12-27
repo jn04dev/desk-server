@@ -30,6 +30,8 @@ export async function* readTranscriptLines(
     readonly settled?: boolean;
     /** Given every part of a line over `MAX_LINE_BYTES`, in overlapping windows. */
     readonly onOversized?: (window: string) => void;
+    /** Given the unfinished last line that is left for the next read. */
+    readonly onPartial?: (text: string) => void;
   }
 ): AsyncGenerator<TranscriptLine> {
   const noFollow = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
@@ -77,6 +79,8 @@ export async function* readTranscriptLines(
     }
     if (opts.settled && held > 0) {
       yield { text: oversized ? null : Buffer.concat(parts).toString("utf8"), end: position };
+    } else if (held > 0 && !oversized) {
+      opts.onPartial?.(Buffer.concat(parts).toString("utf8"));
     }
   } finally {
     raw.destroy();
