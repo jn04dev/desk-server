@@ -20,10 +20,11 @@ const TERMINAL_TAIL_LINES = 8;
 const TERMINAL_TAIL_BYTES = 800;
 /**
  * Characters a card shows as nothing, so the owner could not read what they carry. The two joiners and the
- * emoji selector stay where emoji and some scripts need them: after a non-ASCII character, and never in a run.
+ * emoji selector stay only where emoji and some scripts need them: after a visible non-ASCII character (not a
+ * space of any kind), a joiner also before a visible one, and never in a run.
  */
 const INVISIBLE_RE =
-  /(?![\u200C\u200D\uFE0F])[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cn}\u2800]|(?<![^\x00-\x7F])[\u200C\u200D\uFE0F]|[\u200C\u200D][\u200C\u200D\uFE0F]|\uFE0F{2}/u;
+  /(?![\u200C\u200D\uFE0F])[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cn}\u2800]|(?<![^\x00-\x7F\s])[\u200C\u200D\uFE0F]|[\u200C\u200D](?=[\s\u200C\u200D\uFE0F]|$)|\uFE0F{2}/u;
 
 type Refusal = { readonly ok: false; readonly error: string };
 type ToolResult = Record<string, unknown>;

@@ -195,6 +195,11 @@ describe("a task dispatched by Gemini Live waits for the owner's tap", () => {
     ["a private-use character", "say\uE000hi"],
     ["a joiner between plain letters", "say\u200Dhi"],
     ["a run of joiners", "é\u200C\u200D\u200Chi"],
+    ["joiners that break up wide spaces", `say${"\u3000\u200D".repeat(400)}hi`],
+    ["joiners that break up blank lines", `say${"\n\u00A0\u200D".repeat(400)}hi`],
+    ["a selector after a no-break space", "say\u00A0\uFE0Fhi"],
+    ["a joiner before a space", "é\u200D hi"],
+    ["a joiner at the end", "salut é\u200D"],
   ])("refuses a task with %s, which the card could not show", async (_name, task) => {
     const c = await call();
     await c.dispatch(task);
