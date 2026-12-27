@@ -110,12 +110,12 @@ function sealStep(ctx: CycleContext): void {
   for (const doc of docs) {
     if (!doc.sealed && doc.cwd && isPrivatePath(doc.cwd, ctx.privacy)) sealed.add(`${doc.provider}:${doc.sessionId}`);
   }
-  const storeId = readyStoreId(ctx);
   const root = ctx.settings().coldRoot;
   for (const doc of docs) {
     if (!sealed.has(`${doc.provider}:${doc.sessionId}`)) continue;
     if (!doc.sealed) ctx.store.seal(doc.id);
-    if (doc.coldPath && doc.coldStore === storeId && root && removeArchive(root, doc.coldPath)) {
+    // Checked before each file: the drive can leave while a run is going.
+    if (doc.coldPath && root && doc.coldStore === readyStoreId(ctx) && removeArchive(root, doc.coldPath)) {
       ctx.store.clearCold(doc.id, false);
     }
   }
@@ -187,7 +187,7 @@ function coldCapStep(ctx: CycleContext): void {
   const docs = ctx.store.listDocs();
   let total = coldBytes(docs, storeId);
   for (const doc of coldVictims(docs, storeId, ctx.clock())) {
-    if (total <= coldCapMb * MEGABYTE) break;
+    if (total <= coldCapMb * MEGABYTE || readyStoreId(ctx) !== storeId) break;
     if (!removeArchive(coldRoot, doc.coldPath!)) continue;
     ctx.store.clearCold(doc.id, true);
     total -= doc.coldBytes;

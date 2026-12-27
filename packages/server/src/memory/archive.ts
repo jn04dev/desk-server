@@ -114,9 +114,16 @@ export function removeArchive(root: string, rel: string): boolean {
   if (!ARCHIVE_NAME_RE.test(rel)) return false;
   const file = path.join(root, rel);
   const folder = path.dirname(file);
+  let base: string;
+  try {
+    base = fs.realpathSync(root);
+  } catch {
+    // The drive or the folder has gone, so nothing was removed.
+    return false;
+  }
   try {
     // A folder swapped for a link would point the delete somewhere else.
-    if (fs.realpathSync(folder) !== path.join(fs.realpathSync(root), path.dirname(rel))) return false;
+    if (fs.realpathSync(folder) !== path.join(base, path.dirname(rel))) return false;
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === "ENOENT";
   }

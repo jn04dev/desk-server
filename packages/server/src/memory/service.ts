@@ -144,11 +144,15 @@ export function createMemoryService(opts: MemoryServiceOptions): MemoryServiceAp
     return discovered.sources;
   };
 
+  /** The archive in use. Null once the folder is cleared, though its id is still on record. */
+  const storeIdIn = (store: MemoryStore | null): string | null =>
+    settings.coldRoot ? (store?.getMeta(COLD_STORE_META) ?? null) : null;
+
   const getStats = async (): Promise<MemoryStats> => {
     const sources = await transcripts();
     const store = existingStore();
     const docs: MemoryDoc[] = store?.listDocs() ?? [];
-    const storeId = store?.getMeta(COLD_STORE_META) ?? null;
+    const storeId = storeIdIn(store);
     const status = coldRootStatus(settings.coldRoot, storeId, env);
     const hot = hotTier(sources, settings, clock());
     const sealed = new Set(docs.filter((d) => d.sealed).map((d) => d.id));
@@ -201,7 +205,7 @@ export function createMemoryService(opts: MemoryServiceOptions): MemoryServiceAp
     const store = existingStore();
     if (!match || !store) return { ok: true, query, hits: [] };
     const want = Math.min(Math.max(1, limit ?? MEMORY_DEFAULT_SEARCH_LIMIT), MEMORY_MAX_SEARCH_LIMIT);
-    const storeId = store.getMeta(COLD_STORE_META);
+    const storeId = storeIdIn(store);
     const hits: MemorySearchHit[] = [];
     for (const found of store.search(match, provider, want)) {
       const doc = store.getDoc(found.docId);
@@ -225,16 +229,22 @@ export function createMemoryService(opts: MemoryServiceOptions): MemoryServiceAp
 
   const updateSettings = (patch: MemorySettingsPatch): UpdateMemorySettingsResult => {
     const next: MemorySettings = { ...settings, ...patch };
-    const rootChosen = typeof patch.coldRoot === "string";
+    let newArchive = false;
+    // Sending back the folder in force changes nothing, unless it needs setting up again.
+    const rootChosen =
+      typeof patch.coldRoot === "string" &&
+      (patch.coldRoot !== settings.coldRoot ||
+        coldRootStatus(settings.coldRoot, storeIdIn(existingStore()), env) === "unavailable");
     if (rootChosen) {
       const prepared = prepareColdRoot(patch.coldRoot as string, env);
       if (!prepared.ok) return prepared;
+      newArchive = openStore().getMeta(COLD_STORE_META) !== prepared.storeId;
       openStore().setMeta(COLD_STORE_META, prepared.storeId);
       Object.assign(next, { coldRoot: prepared.root });
     }
     const store = existingStore();
     if (next.warmCapMb > settings.warmCapMb) store?.restoreEvicted();
-    if (next.coldCapMb > settings.coldCapMb || rootChosen) store?.restorePruned();
+    if (next.coldCapMb > settings.coldCapMb || newArchive) store?.restorePruned();
     saveMemorySettings(settingsFile, next);
     settings = next;
     again = running !== null;

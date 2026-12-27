@@ -42,7 +42,7 @@ export function hotTier(
       bytes += s.size;
     }
   }
-  let overCap = false;
+  let overCap = bytes > cap;
   for (const s of [...sources].sort((a, b) => b.mtimeMs - a.mtimeMs)) {
     if (ids.has(s.id) || clock.now - s.mtimeMs >= settings.hotDays * DAY_MS) continue;
     if (bytes + s.size > cap) {
@@ -68,8 +68,9 @@ export function dueForArchive(
   clock: Clock
 ): MemoryDoc[] {
   const session = (d: MemoryDoc) => `${d.provider}:${d.sessionId}`;
-  // One sealed or uncleared file holds back every file of its session.
-  const held = new Set(docs.filter((d) => d.sealed || d.check !== "done").map(session));
+  // One sealed, uncleared or partly read file holds back every file of its session.
+  const unread = (d: MemoryDoc) => d.sourcePresent && !isReadThrough(d);
+  const held = new Set(docs.filter((d) => d.sealed || d.check !== "done" || unread(d)).map(session));
   return docs
     .filter((d) => {
       if (!d.sourcePresent || held.has(session(d)) || hot.has(d.id) || isActive(d, clock)) return false;
