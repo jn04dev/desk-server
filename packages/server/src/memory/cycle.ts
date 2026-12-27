@@ -54,7 +54,7 @@ async function indexStep(ctx: CycleContext, sources: ReadonlyArray<TranscriptSou
   for (const source of sources) {
     if (ctx.stopped() || !ctx.settings().enabled) break;
     const doc = ctx.store.getDoc(source.id);
-    if (!doc || doc.sealed || isReadThrough(doc)) continue;
+    if (!doc || doc.sealed || (isReadThrough(doc) && doc.check === "done")) continue;
     if (spent >= ctx.byteBudget) {
       backlog = true;
       break;

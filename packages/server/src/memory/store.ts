@@ -36,8 +36,9 @@ export interface MemoryDoc {
   /** Removed for the cold cap, so it is not archived again. */
   readonly coldPruned: boolean;
   /**
-   * Where this file stands against the privacy rules in force: `due` after they changed, and
-   * `unverifiable` when the only copy left cannot prove what was indexed.
+   * Where this file stands against the privacy rules in force: `due` while it has not been read as it
+   * is now, or after the rules changed, and `unverifiable` when the only copy left cannot prove what
+   * was indexed.
    */
   readonly check: "done" | "due" | "unverifiable";
 }
@@ -61,7 +62,7 @@ const DDL = `
     cold_path TEXT, cold_store TEXT, cold_bytes INTEGER NOT NULL DEFAULT 0,
     cold_source_size INTEGER NOT NULL DEFAULT 0, cold_source_mtime_ms INTEGER NOT NULL DEFAULT 0,
     cold_pruned INTEGER NOT NULL DEFAULT 0,
-    unchecked INTEGER NOT NULL DEFAULT 0
+    unchecked INTEGER NOT NULL DEFAULT 1
   );
   CREATE TABLE IF NOT EXISTS chunks (
     id INTEGER PRIMARY KEY, doc_id TEXT NOT NULL, role TEXT NOT NULL, at TEXT NOT NULL, text TEXT NOT NULL
@@ -182,7 +183,9 @@ export function createMemoryStore(dbPath: string) {
             `INSERT INTO docs (id, provider, session_id, subagent, source_path, inode, size, mtime_ms)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET source_path = excluded.source_path, inode = excluded.inode,
-               size = excluded.size, mtime_ms = excluded.mtime_ms, source_present = 1`
+               size = excluded.size, mtime_ms = excluded.mtime_ms, source_present = 1,
+               unchecked = CASE WHEN read_size = excluded.size AND read_mtime_ms = excluded.mtime_ms
+                 AND read_inode = excluded.inode THEN unchecked ELSE 1 END`
           ).run(s.id, s.provider, s.sessionId, s.subagent ? 1 : 0, s.path, s.inode, s.size, s.mtimeMs);
         }
       });

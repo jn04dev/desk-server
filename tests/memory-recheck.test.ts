@@ -109,6 +109,23 @@ describe("tiered memory: new privacy rules and sessions whose original is gone",
     expect(sealed.search("narwhal").hits).toEqual([]);
   });
 
+  it("holds a session back while one of its files has not been read", async () => {
+    const service = world.service();
+    service.updateSettings({ enabled: true, coldRoot: world.coldRoot });
+    const main = world.claude(turn("narwhal"), 40);
+    const agent = path.join(path.dirname(main.path), main.sid, "subagents", "agent-1.jsonl");
+    world.write(agent, "{}\n", 40);
+    fs.chmodSync(agent, 0o000);
+    await service.runNow();
+    expect(service.search("narwhal").hits).toEqual([]);
+    expect(world.archives(world.coldRoot)).toEqual([]);
+
+    fs.chmodSync(agent, 0o600);
+    await service.runNow();
+    expect(service.search("narwhal").hits).toHaveLength(1);
+    expect(world.archives(world.coldRoot)).toHaveLength(2);
+  });
+
   it("still checks after the first attempt to adopt the new rules failed", async () => {
     openedSecretFile("narwhal", 1);
     const open = world.service();
