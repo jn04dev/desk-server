@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { DEFAULT_PRIVATE_PATH_PATTERN_SOURCES, isPrivatePath, type PrivacyPathPolicy } from "../privacy.js";
 
@@ -6,12 +7,18 @@ import { DEFAULT_PRIVATE_PATH_PATTERN_SOURCES, isPrivatePath, type PrivacyPathPo
  * Decides whether a transcript touched a sealed folder. Sealed means: the session worked in one, or a
  * tool was given a path inside one. Shell command text is not parsed for paths.
  *
- * A "path" argument outside `fileRoots` is as likely a web route such as `/api/health`, so it is not a
- * file. `.env` files are left to credential redaction, or every coding session would be sealed.
+ * A path is checked as written, with its `..` resolved as text (as most tools do), and as the system
+ * would follow it through links. Any of the three can seal; a path that cannot be followed does.
+ *
+ * An absolute "path" argument that leads nowhere under `fileRoots` is as likely a web route such as
+ * `/api/health`, so it is not a file. The name `.env` alone seals nothing, or every coding session would
+ * be sealed: such a file counts as an ordinary file of its folder, and credential redaction does the rest.
  */
 
 /** Raise when what this module looks at changes, so stored sessions are checked again. */
-const SEAL_RULES_VERSION = 3;
+const SEAL_RULES_VERSION = 4;
+
+const ENV_FILE_RE = /^\.env(?:\.|$)/;
 
 const FOLDER_KEYS = new Set(["cwd", "workdir", "working_directory"]);
 const PATH_KEYS = new Set([
@@ -48,6 +55,37 @@ export interface SealCheck {
   readonly window: (text: string) => boolean;
 }
 
+/**
+ * Where an absolute path leads, following each link before the `..` after it. The part that no longer
+ * exists is taken as text. Null when a link leads nowhere or a folder may not be read. Opens no file.
+ */
+function followPath(file: string): string | null {
+  const names = file.split(path.sep).filter((name) => name && name !== ".");
+  for (let known = names.length; ; known--) {
+    const existing = path.sep + names.slice(0, known).join(path.sep);
+    try {
+      return path.join(fs.realpathSync.native(existing), ...names.slice(known));
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (known === 0 || (code !== "ENOENT" && code !== "ENOTDIR")) return null;
+      if (isLink(existing)) return null;
+    }
+  }
+}
+
+function isLink(file: string): boolean {
+  try {
+    return fs.lstatSync(file).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/** For a `.env` file, an ordinary name in the same folder; any other path as it is. */
+function withoutEnvName(file: string): string {
+  return ENV_FILE_RE.test(path.basename(file)) ? `${path.dirname(file)}${path.sep}env` : file;
+}
+
 /** `fileRoots[0]` is the home folder; `cwd` is what earlier lines of the session recorded. */
 export function createSealCheck(
   privacy: PrivacyPathPolicy | undefined,
@@ -56,11 +94,25 @@ export function createSealCheck(
 ): SealCheck {
   const seen = new Map<string, boolean>();
   let folder = cwd;
-  const isSealed = (value: string): boolean => {
-    let answer = seen.get(value);
+  const roots = fileRoots.flatMap((root) => [root, followPath(root) ?? root]);
+  const underRoot = (file: string) => roots.some((root) => file.startsWith(`${root}${path.sep}`));
+
+  type Kind = "folder" | "file" | "file or web route";
+  const leadsToSealed = (value: string, kind: Kind): boolean => {
+    const followed = followPath(value);
+    if (followed === null) return true;
+    const plain = path.resolve(value);
+    if (kind === "file or web route" && !underRoot(plain) && !underRoot(followed)) return false;
+    return [value, plain, followed].some((form) =>
+      isPrivatePath(kind === "folder" ? form : withoutEnvName(form), privacy)
+    );
+  };
+  const isSealed = (value: string, kind: Kind): boolean => {
+    const id = `${kind}:${value}`;
+    let answer = seen.get(id);
     if (answer === undefined) {
-      answer = isPrivatePath(value, privacy);
-      if (seen.size < 5_000) seen.set(value, answer);
+      answer = leadsToSealed(value, kind);
+      if (seen.size < 5_000) seen.set(id, answer);
     }
     return answer;
   };
@@ -70,14 +122,15 @@ export function createSealCheck(
     // Antigravity stores some arguments as a JSON string inside a string.
     if (value.length > 1 && value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
     if (!value || value.length > 4_096 || value.includes("\n")) return false;
-    if (value === "~" || value.startsWith("~/")) value = path.join(fileRoots[0]!, value.slice(1));
+    // Joined as text: `path.join` would drop a `..` that means something else after a link.
+    let kind: Kind = "file or web route";
+    if (value === "~" || value.startsWith("~/")) value = `${fileRoots[0]!}${value.slice(1)}`;
     else if (!path.isAbsolute(value)) {
-      if (!folder) return false;
-      value = path.join(folder, value);
+      // With no folder on record it could be anywhere, so its own names decide.
+      if (!folder) kind = "file";
+      value = `${folder ?? fileRoots[0]!}${path.sep}${value}`;
     }
-    if (FOLDER_KEYS.has(key)) return isSealed(value);
-    const onDisk = fileRoots.some((root) => value.startsWith(`${root}${path.sep}`));
-    return onDisk && !path.basename(value).startsWith(".env") && isSealed(value);
+    return isSealed(value, FOLDER_KEYS.has(key) ? "folder" : kind);
   };
 
   const window = (text: string): boolean => {
