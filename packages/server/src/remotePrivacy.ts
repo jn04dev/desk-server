@@ -34,6 +34,7 @@ import {
   scrubLinearError,
   scrubLinearName,
 } from "./adapters/linearRoadmapParser.js";
+import { resolveDecisionPane } from "./adapters/askJake.js";
 import { redactDecisionThreadsForRemote } from "./decisions/redaction.js";
 import { redactInboxForRemote } from "./inbox/redaction.js";
 import { hideCredentials, isLocalRecord, summarizePlainEnglish } from "./privacy.js";
@@ -60,6 +61,14 @@ export const REMOTE_ARTIFACT_UNAVAILABLE_ERROR = "Artifact content is unavailabl
 export function isSpacePrivateForRemote(space: Space | null | undefined): boolean {
   if (!space) return true;
   return space.local || space.panes.some((p) => p.local);
+}
+
+/** Private by its own mark, by the Space it names, or by the Space of the agent that gets its messages. */
+export function isDecisionPrivateForRemote(decision: DecisionCard, spaces: ReadonlyArray<Space>): boolean {
+  if (isLocalRecord(decision)) return true;
+  if (spaces.some((s) => s.spaceKey === decision.spaceKey && isSpacePrivateForRemote(s))) return true;
+  const target = resolveDecisionPane(decision, spaces, { evenBlocked: true });
+  return target !== null && isSpacePrivateForRemote(target.space);
 }
 
 function buildSafeRemoteSummary(space: Space, safeFeed: ReadonlyArray<FeedItem>, openDecisions: number): string {
@@ -601,7 +610,13 @@ export function redactSnapshotForRemote(
       ? { inbox: redactInboxForRemote(snap.inbox, shownWorkspaceIds, allowLocalSpaces) }
       : {}),
     ...(snap.decisionThreads !== undefined
-      ? { decisionThreads: redactDecisionThreadsForRemote(snap.decisionThreads, redactedDecisions, allowLocalSpaces) }
+      ? {
+          decisionThreads: redactDecisionThreadsForRemote(
+            snap.decisionThreads,
+            new Set(snap.decisions.filter((d) => !isDecisionPrivateForRemote(d, snap.spaces)).map((d) => d.id)),
+            allowLocalSpaces
+          ),
+        }
       : {}),
     ...(snap.security !== undefined
       ? {

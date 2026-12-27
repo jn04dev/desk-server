@@ -113,7 +113,7 @@ export function createSpaceInbox(opts: {
     }
   };
 
-  const sameDay =(iso: string, ms: number): boolean => new Date(iso).toDateString() === new Date(ms).toDateString();
+  const sameDay = (iso: string, ms: number): boolean => new Date(iso).toDateString() === new Date(ms).toDateString();
 
   return {
     observe(fleet) {
@@ -162,7 +162,8 @@ export function createSpaceInbox(opts: {
         // Changing the outcome of a Space that is settled already is not more work on it.
         endAt: row.settled && extended ? extended.endAt : nowIso,
         agendaItemId: opts.findAgendaItem?.(space) ?? null,
-        local: isSpacePrivateForRemote(space),
+        // A sealed entry stays sealed: its days belong to the private time too.
+        local: isSpacePrivateForRemote(space) || extended?.local === true,
         updatedAt: nowIso,
       };
       calendar.put(entry.id, entry);

@@ -88,13 +88,27 @@ describe("the thread of a decision", () => {
 
   it("shares one draft, clears it when it is sent, and leaves a newer one alone", async () => {
     const k = makeThreads();
-    k.threads.saveDraft("J-1", "Why?", "mac");
-    k.threads.saveDraft("J-1", "Why not?", "phone");
-    expect(k.show(k.restart()).draft).toEqual({ text: "Why not?", revision: 2, clientId: "phone" });
+    const open = { isPrivate: false, sawPrivateDraft: true };
+    k.threads.saveDraft("J-1", "Why?", "mac", open);
+    k.threads.saveDraft("J-1", "Why not?", "phone", open);
+    expect(k.show(k.restart()).draft).toEqual({ text: "Why not?", revision: 2, clientId: "phone", local: false });
     await k.steer("Why?", "r-1");
     expect(k.show().draft?.text).toBe("Why not?");
     await k.steer("Why not?", "r-2");
     expect(k.show().draft).toMatchObject({ text: "", revision: 3 });
+  });
+
+  it("keeps a private draft private while someone who saw it edits it", () => {
+    const k = makeThreads();
+    const saved = (text: string, isPrivate: boolean, sawPrivateDraft: boolean) => {
+      k.threads.saveDraft("J-1", text, "mac", { isPrivate, sawPrivateDraft });
+      return k.show().draft?.local;
+    };
+    expect(saved("secret", true, true)).toBe(true);
+    expect(saved("secret plan", false, true)).toBe(true);
+    expect(saved("something else", false, false)).toBe(false);
+    expect(saved("secret", true, true)).toBe(true);
+    expect(saved("", false, true)).toBe(false);
   });
 
   it("goes to the lead pane when the pane that asked is retired, and nowhere when that one is blocked", async () => {
@@ -196,6 +210,19 @@ describe("facts", () => {
     expect(await ci(pr(head, [old]))).toBe("bad: 1 of 1 check failed");
     expect(await ci(pr("other", green))).toBe("warn: 2 checks passed, for another commit than the local one");
     expect(await ci(pr(head, []))).toBeUndefined();
+  });
+
+  it("never starts a program that the repository names", async () => {
+    const { work } = clone();
+    const mark = path.join(work, "started");
+    const set = (key: string) => execFileSync("git", ["config", key, `touch '${mark}'; cat`], { cwd: work });
+    fs.writeFileSync(path.join(work, ".gitattributes"), "* filter=evil\n");
+    set("filter.evil.clean");
+    set("core.fsmonitor");
+    const facts = values(await readDecisionFacts(work, withGh(() => "{}")));
+    expect(fs.existsSync(mark)).toBe(false);
+    expect(facts).toHaveProperty("branch");
+    expect(facts).not.toHaveProperty("worktree");
   });
 
   it("leaves out what it cannot read", async () => {

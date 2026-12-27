@@ -36,6 +36,8 @@ export const DecisionDraft = Schema.Struct({
   revision: Schema.Number,
   /** The app that wrote it, so that app can ignore its own echo. */
   clientId: Schema.String,
+  /** Written while the decision was private. */
+  local: Schema.Boolean,
 });
 export type DecisionDraft = typeof DecisionDraft.Type;
 

@@ -66,7 +66,16 @@ export interface DecisionThreads {
   /** Sends a message to the agent of an open decision. The decision stays open. */
   readonly steer: (req: SteerRequest, spaces: ReadonlyArray<Space>) => Promise<SteerResult>;
   /** The last writer wins. Empty text clears the draft. */
-  readonly saveDraft: (decisionId: string, text: string, clientId: string) => void;
+  readonly saveDraft: (
+    decisionId: string,
+    text: string,
+    clientId: string,
+    access: {
+      readonly isPrivate: boolean;
+      /** The writer could see an older private draft, so the new text may still hold parts of it. */
+      readonly sawPrivateDraft: boolean;
+    }
+  ) => void;
   readonly close: () => Promise<void>;
 }
 
@@ -107,12 +116,12 @@ export function createDecisionThreads(opts: {
     [...row.messages, message].slice(-MAX_STORED_MESSAGES);
 
   /** A cleared draft stays, with its number, so that an app can tell it from an old one. */
-  const withDraft = (row: ThreadRow, text: string, clientId: string): ThreadRow => ({
+  const withDraft = (row: ThreadRow, text: string, clientId: string, local: boolean): ThreadRow => ({
     ...row,
-    draft: { text, revision: (row.draft?.revision ?? 0) + 1, clientId },
+    draft: { text, revision: (row.draft?.revision ?? 0) + 1, clientId, local },
   });
 
-  const pickUpReply =(row: ThreadRow, decision: DecisionCard, spaces: ReadonlyArray<Space>): void => {
+  const pickUpReply = (row: ThreadRow, decision: DecisionCard, spaces: ReadonlyArray<Space>): void => {
     const { awaiting } = row;
     if (!awaiting) return;
     const space = spaces.find((s) => s.panes.some((p) => p.paneId === awaiting.paneId));
@@ -198,7 +207,7 @@ export function createDecisionThreads(opts: {
     const sentDraft = row.draft?.text.trim() === req.text.trim();
     candidates.delete(decision.id);
     save({
-      ...(sentDraft ? withDraft(row, "", "desk-server") : row),
+      ...(sentDraft ? withDraft(row, "", "desk-server", false) : row),
       messages: withMessage(row, message),
       awaiting: { paneId: pane.paneId, sentAt, lastReplyId },
     });
@@ -258,8 +267,10 @@ export function createDecisionThreads(opts: {
       return run;
     },
 
-    saveDraft(decisionId, text, clientId) {
-      save(withDraft(rowOf(decisionId), text, clientId));
+    saveDraft(decisionId, text, clientId, { isPrivate, sawPrivateDraft }) {
+      const row = rowOf(decisionId);
+      const editsPrivate = sawPrivateDraft && row.draft?.local === true && row.draft.text !== "";
+      save(withDraft(row, text, clientId, isPrivate || (editsPrivate && text !== "")));
     },
 
     async close() {

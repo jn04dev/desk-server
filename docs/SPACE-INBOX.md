@@ -27,7 +27,7 @@ Settling asks for an outcome: `finished`, `paused` or `dropped`. It writes one e
 
 - `facts`: branch, working tree, diff, unpushed commits, pull request and CI. The server reads them itself from git and `gh`, every 2 minutes at most and only while a decision is open. A fact that cannot be read is left out. Private Spaces and folders are never read.
 - `messages`: what the person asked and what the agent answered. A message never answers the decision. The answer of the agent is taken from the Space when its pane is quiet.
-- `draft`: one unsent text per decision for all apps. The last writer wins and `revision` grows with every change, also when the draft is cleared.
+- `draft`: one unsent text per decision for all apps. The last writer wins and `revision` grows with every change, also when the draft is cleared. A draft or message written while the decision was private is marked `local` and stays hidden from a locked remote device, also when the decision is public later.
 
 ## API
 

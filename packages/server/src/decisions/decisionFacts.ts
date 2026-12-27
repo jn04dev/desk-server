@@ -14,7 +14,7 @@ export const runFactCommand: FactRunner = async (bin, args, cwd) => {
     timeout: bin === "gh" ? 10_000 : 5_000,
     maxBuffer: 4 * 1024 * 1024,
     // A clean environment: GIT_DIR and friends would point at another repository.
-    env: { PATH, HOME, LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1", NO_COLOR: "1" },
+    env: { PATH, HOME, LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1", GH_PROMPT_DISABLED: "1", NO_COLOR: "1" },
   });
   return stdout.trim();
 };
@@ -96,6 +96,20 @@ async function pullRequestFacts(run: FactRunner, cwd: string, head: string): Pro
 }
 
 /**
+ * A repository can name a program that filters its files, and `git status` would start it. Filters from the
+ * person's own settings (Git LFS for example) are fine.
+ */
+async function hasOwnFilters(run: FactRunner, cwd: string): Promise<boolean> {
+  try {
+    const list = await run("git", ["config", "--show-scope", "--name-only", "--get-regexp", "^filter\\."], cwd);
+    return list.split("\n").some((line) => !/^(system|global)\s/.test(line));
+  } catch (err) {
+    // Git ends with 1 when there is none.
+    return (err as { code?: unknown }).code !== 1;
+  }
+}
+
+/**
  * What git and GitHub say about the folder an agent works in. Every fact stands on its own: one that
  * cannot be read is left out, never guessed. Nothing here writes, fetches or asks for a password.
  */
@@ -106,7 +120,8 @@ export async function readDecisionFacts(cwd: string, run: FactRunner = runFactCo
   if (!head) return [];
   const [branch, status, base, remotes] = await Promise.all([
     git("symbolic-ref", "--quiet", "--short", "HEAD"),
-    git("status", "--porcelain"),
+    // Without a look into submodules, which have settings of their own.
+    hasOwnFilters(run, cwd).then((has) => (has ? null : git("status", "--porcelain", "--ignore-submodules=dirty"))),
     git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"),
     git("remote"),
   ]);

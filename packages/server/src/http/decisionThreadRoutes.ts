@@ -11,8 +11,8 @@ import {
 } from "@desk-v2/schema";
 import type { DecisionThreads } from "../decisions/decisionThreads.js";
 import { redactDecisionThreadsForRemote } from "../decisions/redaction.js";
-import { isLocalRecord, refuseControlChars } from "../privacy.js";
-import { isSpacePrivateForRemote } from "../remotePrivacy.js";
+import { refuseControlChars } from "../privacy.js";
+import { isDecisionPrivateForRemote } from "../remotePrivacy.js";
 import { readJsonBounded } from "./agendaRoutes.js";
 import { readCaller, type CallerAccess, type CallerContext } from "./callerAccess.js";
 
@@ -42,13 +42,11 @@ export function registerDecisionThreadRoutes(
     const { decisions, spaces } = getSnapshot();
     const decision = decisions.find((d) => d.id === id && d.status === "open");
     if (!decision) return null;
-    const isPrivate =
-      isLocalRecord(decision) || spaces.some((s) => s.spaceKey === decision.spaceKey && isSpacePrivateForRemote(s));
-    return isPrivate && !caller.isUnlocked() ? null : decision;
+    return !caller.isUnlocked() && isDecisionPrivateForRemote(decision, spaces) ? null : decision;
   };
 
   const answer = (c: Context, decision: DecisionCard, caller: CallerAccess, uncertain = false) => {
-    const thread = redactDecisionThreadsForRemote(threads.getThreads([decision]), [decision], caller.isUnlocked())?.[0];
+    const thread = redactDecisionThreadsForRemote(threads.getThreads([decision]), new Set([decision.id]), caller.isUnlocked())?.[0];
     const res: DecisionThreadResponse = { ok: true, ...(thread ? { thread } : {}), ...(uncertain ? { uncertain } : {}) };
     c.header("Cache-Control", "private, no-store");
     return c.json(res);
@@ -107,7 +105,10 @@ export function registerDecisionThreadRoutes(
       return text.length > DECISION_MAX_DRAFT_CHARS ? `A draft holds at most ${DECISION_MAX_DRAFT_CHARS} characters.` : null;
     },
     async (c, { text, clientId }, decision, caller) => {
-      threads.saveDraft(decision.id, text, clientId);
+      threads.saveDraft(decision.id, text, clientId, {
+        isPrivate: isDecisionPrivateForRemote(decision, getSnapshot().spaces),
+        sawPrivateDraft: caller.isUnlocked(),
+      });
       publish();
       return answer(c, decision, caller);
     }

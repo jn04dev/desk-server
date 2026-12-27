@@ -183,6 +183,16 @@ describe("the calendar", () => {
     expect(k.restart().getCalendarEntry(entry.id)?.local).toBe(true);
   });
 
+  it("keeps a sealed entry sealed when the Space is public again on the same day", () => {
+    const k = makeInbox();
+    k.inbox.settle(space({ local: true }), "paused", fleet([space({ local: true })]));
+    k.tick(HOUR);
+    k.inbox.wake("w1");
+    const { entry } = k.inbox.settle(space(), "finished", fleet([space()]));
+    expect(k.inbox.listCalendar(everything).entries).toHaveLength(1);
+    expect(entry.local).toBe(true);
+  });
+
   it("changes nothing when the entry cannot be saved", () => {
     const k = makeInbox();
     k.inbox.observe(fleet([space()]));

@@ -139,6 +139,28 @@ describe("decision thread routes", () => {
     expect(desk.calls()).not.toContain("About decision");
   });
 
+  it("treats a decision as private when the agent that asked works in a private Space", async () => {
+    const desk = await start();
+    desk.decisions[0] = decision("J-1", { space: "OTHER", spaceKey: "another-space", paneId: "w1A:p1" });
+    desk.writeFleet({ cwd: desk.sealed, status: "idle" });
+    await desk.refresh();
+    await desk.post("local", "/api/decisions/J-1/draft", { text: "secret", clientId: "mac" });
+    expect((await desk.shown("remote")).decisionThreads).toEqual([]);
+    expect((await desk.post("remote", "/api/decisions/J-1/steer", { text: "x", requestId: "r-4" })).status).toBe(404);
+    expect(desk.calls()).not.toContain("About decision");
+  });
+
+  it("does not show a draft from the private time of a Space that is public again", async () => {
+    const desk = await start();
+    desk.writeFleet({ cwd: desk.sealed, status: "idle" });
+    await desk.refresh();
+    await desk.post("local", "/api/decisions/J-1/draft", { text: "secret", clientId: "mac" });
+    desk.writeFleet({ status: "idle" });
+    await desk.refresh();
+    expect((await desk.shown("local")).decisionThreads).toMatchObject([{ draft: { text: "secret", local: true } }]);
+    expect((await desk.shown("remote")).decisionThreads).toMatchObject([{ decisionId: "J-1", draft: null }]);
+  });
+
   it("hides the thread of a private decision from a locked phone", async () => {
     const desk = await start();
     await desk.post("local", "/api/decisions/J-1/draft", { text: "secret", clientId: "mac" });
