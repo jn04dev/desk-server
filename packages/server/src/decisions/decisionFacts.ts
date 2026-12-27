@@ -138,7 +138,8 @@ export async function readDecisionFacts(cwd: string, run: FactRunner = runFactCo
     );
   }
   if (base) {
-    const stat = await git("diff", "--shortstat", "--no-ext-diff", "--no-textconv", `${base}...HEAD`);
+    // The repository chooses the name of its base branch, which can look like an option that writes a file.
+    const stat = await git("diff", "--shortstat", "--no-ext-diff", "--no-textconv", "--end-of-options", `${base}...HEAD`);
     if (stat !== null) {
       const name = base.replace(/^origin\//, "");
       const value = stat ? `${shortStat(stat)} against ${name}` : `No changes against ${name}`;

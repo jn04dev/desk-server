@@ -244,6 +244,16 @@ describe("facts", () => {
     expect(await read()).not.toHaveProperty("worktree");
   });
 
+  it("never takes a branch name of the repository for an option of git", async () => {
+    const { work } = clone();
+    const before = fs.readdirSync(work);
+    fs.writeFileSync(path.join(work, ".git/refs/remotes/origin/HEAD"), "ref: refs/heads/--output=written\n");
+    const facts = values(await readDecisionFacts(work, withGh(() => "{}")));
+    expect(facts).toHaveProperty("branch");
+    expect(facts).not.toHaveProperty("diff");
+    expect(fs.readdirSync(work)).toEqual(before);
+  });
+
   it("leaves out what it cannot read", async () => {
     const { dir, work } = clone();
     const failing = (stderr: string) =>
