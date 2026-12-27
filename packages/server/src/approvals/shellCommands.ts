@@ -197,7 +197,7 @@ export function splitArgs(args: ReadonlyArray<string>): {
 
 export const SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish"]);
 /** Programs that run the text they are given. */
-export const RUNS_TEXT_RE = new RegExp(String.raw`(?<!\.)\b(?:eval|ssh|xargs|submodule\b[^\n]*\sforeach|rebase\b[^\n]*\s(?:--ex\w*|-[a-z]*x\S*)|${[...SHELLS].join("|")})\b`, "i");
+export const RUNS_TEXT_RE = new RegExp(String.raw`(?<!\.)\b(?:eval|ssh|xargs|su|flock|watch|tmux|screen|(?:npx|pnpx|bunx|npm|script)\b[^\n]*\s(?:-c|--ca\w*|--command)|submodule\b[^\n]*\sforeach|rebase\b[^\n]*\s(?:--ex\w*|-[a-z]*x\S*)|${[...SHELLS].join("|")})\b`, "i");
 
 const MESSAGE_OPTIONS: Readonly<Record<string, RegExp>> = {
   git: /^(?:-a?m|--message)$/,

@@ -13,6 +13,8 @@ interface Options {
   readonly withValue: RegExp;
   /** With one of these it needs no script file, and it does not read the pipe. */
   readonly enough?: RegExp;
+  /** Alone, it only shows the version. */
+  readonly version?: string;
   /** The first word is what to do, as in `bun run build`. */
   readonly tasks?: true;
 }
@@ -23,6 +25,7 @@ const NODE: Options = {
     /^--(?:watch|check|no-warnings|no-deprecation|enable-source-maps|trace-(?:warnings|uncaught|deprecation)|experimental-(?:strip-types|transform-types|vm-modules)|max-old-space-size=\d+|env-file=.+|test-[\w-]+(?:=.+)?|inspect(?:-brk)?(?:=.+)?)$/,
   withValue: /^(?:-[rC]|--(?:require|import|conditions|env-file))$/,
   enough: /^--(?:test|run)$/,
+  version: "-v",
 };
 const TASKS: Options = { alone: /^--(?:bun|hot|watch|silent)$/, withValue: NONE_RE, tasks: true };
 const SHELL: Options = {
@@ -37,6 +40,7 @@ const LANGUAGES: Readonly<Record<string, Options>> = {
     withValue: /^-[WX]$/,
     // `-m pytest`, but not a module that runs code itself.
     enough: /^-[bBdEIOPqsSuvx]*m/,
+    version: "-V",
   },
   node: NODE,
   tsx: NODE,
@@ -63,7 +67,7 @@ const ALWAYS = new Set([
 
 /** Programs that start another one. */
 const WRAPPERS = new Set([
-  "env", "sudo", "doas", "nice", "nohup", "time", "command", "timeout", "gtimeout", "setsid", "stdbuf", "arch", "chroot", "npx", "pnpx", "bunx", "uv", "uvx", "poetry", "pipx", "docker",
+  "env", "ssh", "sudo", "doas", "nice", "nohup", "time", "command", "timeout", "gtimeout", "setsid", "stdbuf", "arch", "chroot", "npx", "pnpx", "bunx", "uv", "uvx", "poetry", "pipx", "docker",
   "podman", "kubectl", "exec", "dlx", "script", "watch", "caffeinate", "flock", "su", "runuser", "unshare", "nsenter", "ionice", "taskset",
 ]);
 const languageOf = (name: string): string => name.replace(/[\d.]+$/, "");
@@ -72,7 +76,7 @@ const isInterpreter = (name: string): boolean =>
   (ALWAYS.has(languageOf(name)) && !SHORT_NAMES.has(name)) || SHELLS.has(name) || Object.hasOwn(LANGUAGES, languageOf(name));
 
 function takesCode(args: ReadonlyArray<string>, options: Options): boolean {
-  if (args.length === 1 && ONLY_INFORMS_RE.test(args[0]!)) return false;
+  if (args.length === 1 && (ONLY_INFORMS_RE.test(args[0]!) || args[0] === options.version)) return false;
   let enough = false;
   for (let i = 0; i < args.length; i++) {
     const word = args[i]!;

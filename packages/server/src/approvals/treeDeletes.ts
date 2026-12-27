@@ -26,7 +26,7 @@ const INPUT_READERS =new Set(["xargs", "parallel"]);
 const DELETERS = new Set(["rm", "find", "trash"]);
 /** Shell text without quotes, so that `r"m"` reads as `rm`. */
 const bareOf = (text: string): string => text.replace(/["'\\]/g, "");
-const mentionsDelete = (text: string): boolean => /\b(?:rm|find|trash)(?:[\s<>;|&)]|$)/.test(bareOf(text));
+const mentionsDelete = (text: string): boolean => /\b(?:rm|find|trash)(?:[\s<>;|&)]|$)/i.test(bareOf(text));
 const MAX_FOLDERS = 16;
 const MAX_NESTED = 4;
 /** More deletes than this in one command is nothing a person can review. */
@@ -123,7 +123,7 @@ function targetReason(word: string, folders: Folders, ctx: TreeDeleteContext): s
 /** Whether these words, read as one command, delete folders with everything in them. */
 function deletesTrees(name: string, args: ReadonlyArray<string>): boolean {
   if (name === "rm") return args.some((a) => /^-[a-z]*r/i.test(a) || /^--r[a-z]*$/.test(a));
-  if (name === "find") return args.some((a) => a === "-delete" || /(?:^|[\s/;|&])(?:rm|trash)(?:\s|$)/.test(a));
+  if (name === "find") return args.some((a) => a === "-delete" || /(?:^|[\s/;|&])(?:rm|trash)(?:\s|$)/i.test(a));
   return name === "trash" && args.length > 0;
 }
 
@@ -290,11 +290,11 @@ function scriptReason(command: string, how: Reading, ctx: TreeDeleteContext): st
 /** Returns why a command that deletes whole folders is refused, or null. */
 export function treeDeleteReason(command: string, folders: Folders, ctx: TreeDeleteContext): string | null {
   const bare = bareOf(command);
-  const link= bare.search(/\bln\b/);
+  const link = bare.search(/\bln\b/i);
   // In a loop, a function or a script inside the command the text does not show what runs first.
   const parsed = parseShell(command, ctx.home);
-  const holdsScript = (word: string): boolean => /\s/.test(word) && /\b(?:rm|find|trash|ln)\b/.test(bareOf(word));
-  const inOrder = parsed.ok && !/\b(?:[a-z]*sh|eval)\b/.test(bare) && !parsed.commands.some((c) => c.words.some(holdsScript));
-  const afterLink = link >= 0 && (!inOrder || /\b(?:rm|find|trash)\b/.test(bare.slice(link)));
+  const holdsScript = (word: string): boolean => /\s/.test(word) && /\b(?:rm|find|trash|ln)\b/i.test(bareOf(word));
+  const inOrder = parsed.ok && !/\b(?:[a-z]*sh|eval)\b/i.test(bare) && !parsed.commands.some((c) => c.words.some(holdsScript));
+  const afterLink = link >= 0 && (!inOrder || /\b(?:rm|find|trash)\b/i.test(bare.slice(link)));
   return scriptReason(command, { folders, fromInput: false, afterLink, nested: 0 }, { linksOf: createLinkReader(), ...ctx });
 }

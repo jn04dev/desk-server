@@ -48,9 +48,6 @@ const GENERATED_RE = /[$`]/;
 const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/api\.supabase\.com/i, "It talks to the live database service directly."],
   [/\bdb-password\b/i, SEALED_READ],
-  [/\bsecurity\s+(?:-\S+\s+)*(?:(?:find|add|delete|set|dump|unlock|show)-[a-z-]+|export\b)/i, SEALED_READ],
-  // Takes its commands from what is piped into it.
-  [/\bsecurity\s+(?:-\S+\s+)*-[a-z]*i/i, SEALED_READ],
   // `git -c remote.origin.push=+main push` needs no force option.
   [/\bremote\.[^\s=]*\.?(?:push|mirror)\b/i, FORCE_PUSH],
   // The queue must not be able to approve itself.
@@ -74,6 +71,8 @@ function brokenRule(text: string): string | null {
     if (inOrder(part, /\bsupabase\b/i, /\bdb\b/i, /\bpush\b/i)) return "It changes the live database.";
     const live = /--(?:linked|db-url)\b/i.test(part);
     if (live && inOrder(part, /\bsupabase\b/i, /\bdb\b/i, /\breset\b/i)) return "It resets the live database.";
+    // The Keychain. With `-i` it takes its commands from what is piped into it.
+    if (inOrder(part, /(?:^|[\s/])security(?=\s)/i, /\s(?:(?:find|add|delete|set|dump|unlock|show)-[a-z]|export\b|-[a-z]*i\b)/i)) return SEALED_READ;
     if (inOrder(part, /\bgit\b/i, /\s(?:-c|--config-env|config)\b/i, /(?:^|[\s=])alias\./i)) return GIT_ALIAS;
   }
   return null;

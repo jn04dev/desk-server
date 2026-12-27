@@ -65,6 +65,8 @@ export async function runDeskDeferApproval(argv: ReadonlyArray<string>, io: Desk
     const res = await io
       .fetch(`${base}/api/approvals/defer`, {
         method: "POST",
+        // The command goes to this Mac only, whatever the answer says.
+        redirect: "error",
         headers: { Origin: base, Accept: "application/json", "Content-Type": "application/json" },
         body: JSON.stringify({
           command,

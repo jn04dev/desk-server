@@ -212,6 +212,7 @@ describe("what git settings and names can hide", () => {
   it("approves no push in bulk when a setting can send the branch somewhere else", async () => {
     for (const setting of [["remote.origin.push", "refs/heads/topic:refs/heads/main"], ["push.default", "upstream"], ["push.followTags", "true"], ["submodule.recurse", "true"], ["remote.origin.mirror", "true"]]) {
       const q = makeQueue(cleanup);
+      for (const name of ["topic", "other"]) git(q.repo, "branch", name);
       expect((await q.queue("git push origin topic")).bulkEligible).toBe(true);
       git(q.repo, "config", setting[0]!, setting[1]!);
       expect((await q.queue("git push origin other")).bulkEligible).toBe(false);
@@ -220,7 +221,9 @@ describe("what git settings and names can hide", () => {
 
   it("approves no push of a tag in bulk", async () => {
     const q = makeQueue(cleanup);
-    for (const ref of ["refs/tags/beta", "tags/beta", "topic:refs/tags/beta", "tag beta"]) {
+    for (const name of ["topic", "both"]) git(q.repo, "branch", name);
+    for (const name of ["beta", "both"]) git(q.repo, "tag", name);
+    for (const ref of ["beta", "both", "topic:beta", "gone", "refs/tags/beta", "tags/beta", "topic:refs/tags/beta", "tag beta"]) {
       expect((await q.queue(`git push origin ${ref}`)).bulkEligible).toBe(false);
     }
     expect((await q.queue("git push origin refs/heads/topic")).bulkEligible).toBe(true);

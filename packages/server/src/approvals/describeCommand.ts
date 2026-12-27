@@ -42,8 +42,11 @@ function describeOne(words: ReadonlyArray<string>): { readonly title: string; re
         ...(args.some((a) => a === "--all" || a === "--branches") ? ["every local branch"] : []),
         ...(args.includes("--tags") ? ["every tag"] : []),
       ];
-      const what = refs.length + all.length > 0 ? listOf([...refs, ...all]) : "the current branch";
-      const deletes = args.includes("--delete") || args.includes("-d");
+      // `git push origin :topic` deletes `topic`.
+      const empty = refs.length > 0 && refs.every((r) => r.startsWith(":"));
+      const deletes = empty || args.includes("--delete") || args.includes("-d");
+      const shown = empty ? refs.map((r) => r.slice(1)) : refs;
+      const what = refs.length + all.length > 0 ? listOf([...shown, ...all]) : "the current branch";
       return { ...whole, action: `${deletes ? "Deletes" : "Pushes"} ${what} ${deletes ? "on" : "to"} ${rest[0] ?? "the default remote"}` };
     }
     return { ...whole, action: `Runs git ${sub ?? ""}`.trimEnd() };

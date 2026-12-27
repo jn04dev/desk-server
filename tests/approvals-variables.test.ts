@@ -187,6 +187,21 @@ describe("hard-deny rules and shell variables", () => {
     "env -C ~/Documents/Vault find . -delete",
     "sudo -D ~/Documents rm -rf Vault",
     "git --git-dir x p* --force origin main",
+    "git commit # -m \"$(cat <<'EOF'\nrm -rf dist\nEOF\n)\"",
+    "git commit \\'a' -m \"$(cat <<EOF\n'; ls ; echo '\nEOF\n)\"'",
+    "find ~ -exec /bin/RM -rf {} +",
+    "/bin/LN -s ~ /tmp/not-there && rm -rf /tmp/not-there/",
+    "git rebase --exec 'FIND ~ -delete'",
+    "CDPATH=~/.config; cd gh && cat hosts.yml",
+    "cdpath=(~/.config); cd gh",
+    "security -p x find-generic-password -w",
+    "security -p x -i",
+    "/usr/bin/SECURITY find-generic-password -w",
+    "npx -c \"python3 -c 'print(1)'\"",
+    "npm exec --call='cat x | sh'",
+    "cat script | ssh host sh",
+    "cat script | ssh host python3 -",
+    "su bob -c 'cat x | sh'",
     // A pattern or a list in the place of a name.
     "/bin/r[m] -rf ~",
     "sudo /bin/r? -rf dist",
@@ -358,6 +373,10 @@ describe("hard-deny rules and shell variables", () => {
     "git add src/*.ts && rm -f *.log > x",
     "[ -d dist ] && ls dist > x",
     "bash -c ls",
+    "node -v && python3 -V",
+    "ssh host uptime",
+    "npx --yes prettier --check src",
+    "cd security && ls -l",
     "bun add npm-run-all",
     "docker run --rm node:22 pnpm test",
     "gh api 'repos/{owner}/{repo}/pulls' > x",
@@ -433,12 +452,13 @@ describe("hard-deny rules and shell variables", () => {
   });
 
   it("calls database tools production, and says what a push of everything pushes", () => {
-    for (const command of ["dotnet ef database update", "mysqladmin create reporting", "sqlcmd -Q x", "duckdb a.duckdb x", "mysqlsh --sql -e x", "sqlx database create", "az webapp up", "npx knex migrate:latest", "rails db:drop"]) {
+    for (const command of ["dotnet ef database update", "mysqladmin create reporting", "sqlcmd -Q x", "duckdb a.duckdb x", "mysqlsh --sql -e x", "sqlx database create", "az webapp up", "mysqlimport sales orders.txt", "pgloader load.conf", "npx knex migrate:latest", "rails db:drop"]) {
       expect([command, classifyCommand(command, { cwd: home, homeDir: home, productionOwners: [] }).category]).toEqual([command, "production"]);
     }
     const say = (command: string) => describeCommand(command, { cwd: home, homeDir: home, category: "production" }).plainSummary;
     expect(say("git push --all origin")).toMatch(/^Pushes every local branch to origin\./);
     expect(say("git push --tags origin")).toMatch(/^Pushes every tag to origin\./);
+    expect(say("git push origin :topic")).toMatch(/^Deletes topic on origin\./);
   });
 
   it("answers quickly on hostile input", () => {

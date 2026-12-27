@@ -58,6 +58,15 @@ export function gitPrint(state: GitState): string {
   return state.kind === "repo" ? `repo:${state.sha ?? "unborn"}:${state.branch ?? "no branch"}` : state.kind;
 }
 
+/** The branches of this repository. A name that is not among them can be a tag. */
+export async function readBranches(cwd: string): Promise<ReadonlySet<string>> {
+  const out = await git(cwd, ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags"]).catch(() => "");
+  const names = (kind: string) => out.split("\n").filter((l) => l.startsWith(kind)).map((l) => l.slice(kind.length));
+  const tags = new Set(names("refs/tags/"));
+  // With a tag of the same name, only git knows which of the two it pushes.
+  return new Set(names("refs/heads/").filter((name) => !tags.has(name)));
+}
+
 /**
  * Push address per remote. A remote that pushes to several places is left out, and so is every remote when a
  * setting can send a branch to one with another name, or more than the branch: then `git push origin topic` can

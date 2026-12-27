@@ -14,7 +14,7 @@ import { isFinished, QUEUE_FULL, type ApprovalStore, type StoredApproval } from 
 import { classifyCommand, type CommandClass } from "./classifyCommand.js";
 import type { CommandRunner, RunResult } from "./commandRunner.js";
 import { describeCommand } from "./describeCommand.js";
-import { gitPrint, readGitState, readPushRemotes } from "./gitState.js";
+import { gitPrint, readBranches, readGitState, readPushRemotes } from "./gitState.js";
 import type { CommandGuard, GuardVerdict } from "./guardScript.js";
 import { hardDenyReason } from "./hardDeny.js";
 import type { PaneNotices } from "./paneNotices.js";
@@ -184,7 +184,7 @@ export function createApprovalService(opts: {
       homeDir,
       scratchDir: opts.scratchDir,
       productionOwners: opts.productionOwners,
-      pushRemotes: /\bpush\b/.test(command) ? await readPushRemotes(cwd) : undefined,
+      ...(/\bpush\b/.test(command) ? { pushRemotes: await readPushRemotes(cwd), branches: await readBranches(cwd) } : {}),
     });
 
   const isPrivatePath = (command: string, cwd: string): boolean =>

@@ -32,7 +32,7 @@ function withoutLongMessages(command: string): string {
     last = at + all.length;
     // In `x "a; git commit -m "$(...)""` it stands in quotes, and its words go to `x`. After a `#`, the lines
     // of the message are commands.
-    const hidden = !endsInTheOpen(before);
+    const hidden = !endsInTheOpen(before) || !endsInTheOpen(before + start);
     const endsEarlier = body.split("\n").some((line) => line.trim() === end);
     const kept = hidden || endsEarlier || (quote === "" && /[$`]/.test(body));
     before += kept ? all : `${start}text`;
@@ -86,7 +86,7 @@ export function commandsIn({ text, words }: RunText): ReadonlyArray<ReadonlyArra
     const script = shell < 0 ? -1 : command.findIndex((w, i) => i > shell && /^-[a-z]*c[a-z]*$/.test(w));
     for (const [i, word] of command.entries()) {
       // `git rebase --exec='...'`
-      const own = word.replace(/^(?:--ex\w*=|-[a-z]*x(?=[^a-z]))/, "");
+      const own = word.replace(/^(?:--(?:ex\w*|call|command)=|-[a-z]*x(?=[^a-z]))/, "");
       // `bash -c sh`: a script can be a single word.
       if (/\s/.test(word) || own !== word || (script >= 0 && i > script && command.length > 1)) commands.push(...read(own));
     }
@@ -128,7 +128,7 @@ const CHANGES_SHELL = new Set([
   "alias", "hash", "setopt", "unsetopt", "shopt", "emulate", "enable", "disable", "autoload", "zmodload", "functions",
 ]);
 /** The same through a variable of the shell itself: `commands[ls]=/bin/rm`, `IFS=x`. */
-const SHELL_TABLE_RE = /\b(?:commands|functions|[gs]?aliases|options|builtins|nameddirs)(?:\[|\+?=)|\bIFS\+?=/;
+const SHELL_TABLE_RE = /\b(?:commands|functions|[gs]?aliases|options|builtins|nameddirs)(?:\[|\+?=)|\bIFS\+?=|\bCDPATH(?:\[|\+?=)/i;
 /** Settings that make a program run more than its own words say. */
 const PROGRAM_SETTING_RE =
   /\b(?:(?:BASH|DYLD|LD)_\w+|PERL5?(?:OPT|LIB|DB)|RUBY(?:OPT|LIB)|PYTHON(?!UNBUFFERED|DONTWRITEBYTECODE|PATH)\w+|NODE_(?!ENV\b)\w+|GIT_(?!TERMINAL_PROMPT\b|AUTHOR_|COMMITTER_)\w+|ZDOTDIR|EDITOR|VISUAL|PAGER)\+?=/;

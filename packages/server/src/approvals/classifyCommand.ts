@@ -17,6 +17,8 @@ export interface ClassifyContext {
   readonly scratchDir?: string;
   /** Push address of each git remote in `cwd`. Without it, no push is bulk eligible. */
   readonly pushRemotes?: ReadonlyMap<string, string>;
+  /** The branches of the repository. When given, only a push of these is bulk eligible. */
+  readonly branches?: ReadonlySet<string>;
   /** GitHub owners whose repositories deploy to production. */
   readonly productionOwners: ReadonlyArray<string>;
 }
@@ -47,7 +49,7 @@ const alone = (category: DeferredApprovalCategory): CommandClass => ({ category,
 const PRODUCTION_WORD_RE = /(?:^|[^a-z])(?:prod|production|deploy(?:ment|s)?|promote|publish|release|live)(?:$|[^a-z])/i;
 /** Tools that act on live services. Matched on the raw text, so an unreadable command is still labelled. */
 const PRODUCTION_TEXT_RE =
-  /\bgit\b[^;|&\n]*\bpush\b|\bgh\b[^;|&\n]*\b(?:pr\s+merge|release|workflow|api)\b|\b(?:vercel|netlify|wrangler|flyctl|fly|heroku|firebase|gcloud|aws|terraform|pulumi|kubectl|helm|supabase|psql|pg_restore|mysql|mariadb|sqlite3|mongosh|redis-cli|railway|alembic|flyway|liquibase|dbmate|pg_\w+|createdb|dropdb|vacuumdb|reindexdb|clusterdb|drizzle-kit|mysqldump|mongodump|mongorestore)\b|\b(?:mysqladmin|mysqlsh|sqlcmd|sqlplus|duckdb|cqlsh|clickhouse(?:-client)?|snowsql|cockroach|pgcli|mycli|litecli|usql|turso|neonctl|mongo|knex|typeorm|sequelize)\b|\bdotnet[\s-]+ef\b|\b(?:sqlx|diesel|sea-orm-cli|az|doctl|cdk|serverless|sls|ansible(?:-playbook)?|kamal|gsutil|rclone)\b|\b(?:rails|rake)\s+db:|\bprisma\s+db\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bdocker\s+push\b|\bmigrat(?:e|ion)\b/i;
+  /\bgit\b[^;|&\n]*\bpush\b|\bgh\b[^;|&\n]*\b(?:pr\s+merge|release|workflow|api)\b|\b(?:vercel|netlify|wrangler|flyctl|fly|heroku|firebase|gcloud|aws|terraform|pulumi|kubectl|helm|supabase|psql|pg_restore|mysql|mariadb|sqlite3|mongosh|redis-cli|railway|alembic|flyway|liquibase|dbmate|pg_\w+|createdb|dropdb|vacuumdb|reindexdb|clusterdb|drizzle-kit|mysqldump|mysqlimport|pgloader|mongodump|mongorestore)\b|\b(?:mysqladmin|mysqlsh|sqlcmd|sqlplus|duckdb|cqlsh|clickhouse(?:-client)?|snowsql|cockroach|pgcli|mycli|litecli|usql|turso|neonctl|mongo|knex|typeorm|sequelize)\b|\bdotnet[\s-]+ef\b|\b(?:sqlx|diesel|sea-orm-cli|az|doctl|cdk|serverless|sls|ansible(?:-playbook)?|kamal|gsutil|rclone)\b|\b(?:rails|rake)\s+db:|\bprisma\s+db\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bdocker\s+push\b|\bmigrat(?:e|ion)\b/i;
 const LIVE_REFS = new Set(["main", "master", "production", "prod", "live", "release", "releases", "deploy", "head", "gh-pages", "trunk"]);
 const REF_RE = /^\w[\w./-]*(?::\w[\w./-]*)?$/;
 const REMOTE_NAME_RE = /^\w[\w.-]*$/;
@@ -181,6 +183,8 @@ function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: P
     const url = remote && place.inWorkFolder ? ctx.pushRemotes?.get(remote) : undefined;
     if (!known || !url || refs.length === 0) return PRODUCTION;
     if (refs.some((r) => !REF_RE.test(r) || isLiveRef(r) || namesNoBranch(r))) return PRODUCTION;
+    const isBranch = (name: string) => ctx.branches?.has(name.replace(/^refs\/heads\//, "")) ?? true;
+    if (!refs.every((r) => r.split(":").every(isBranch))) return PRODUCTION;
     const owned = ctx.productionOwners.some((o) => url.toLowerCase().split(/[/:@]/).includes(o.toLowerCase()));
     return owned ? PRODUCTION : safe("git");
   }
