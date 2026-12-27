@@ -1,12 +1,12 @@
-import crypto from "node:crypto";
 import { Effect } from "effect";
-import type { DeskSnapshot, Pane, Space, VoiceServerEvent } from "@desk-v2/schema";
+import type { DeskSnapshot, Pane, Space, VoicePendingConfirm, VoiceServerEvent } from "@desk-v2/schema";
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
 import { isCoordinatorPane, isRetiredPane } from "../adapters/herdrPanes.js";
-import { hasRemoteShellEscape, refuseControlChars } from "../privacy.js";
+import { hasRemoteShellEscape, refuseControlChars, sanitizeForDisplay } from "../privacy.js";
 import { isSpacePrivateForRemote } from "../remotePrivacy.js";
 import type { PortKind } from "../security/guard.js";
 import { recentPublicMessages, sharableText } from "./voiceContext.js";
+import type { DispatchProposal } from "./voiceDiagnostics.js";
 import { appendVoiceFeedRow } from "./voiceFeedLog.js";
 
 const AGENTS: ReadonlySet<string> = new Set(["agy", "claude", "codex"]);
@@ -18,13 +18,20 @@ const STATUS_MESSAGES = { count: 4, bytesEach: 400, bytesTotal: 1_600 };
 const TERMINAL_LINES = 40;
 const TERMINAL_TAIL_LINES = 8;
 const TERMINAL_TAIL_BYTES = 800;
+/**
+ * Characters a card shows as nothing, so the owner could not read what they carry. The two joiners and the
+ * emoji selector stay only where emoji and some scripts need them: after a visible non-ASCII character (not a
+ * space of any kind), a joiner also before a visible one, and never in a run.
+ */
+const INVISIBLE_RE =
+  /(?![\u200C\u200D\uFE0F])[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cn}\u2800]|(?<![^\x00-\x7F\s])[\u200C\u200D\uFE0F]|[\u200C\u200D](?=[\s\u200C\u200D\uFE0F]|$)|\uFE0F{2}/u;
 
 type Refusal = { readonly ok: false; readonly error: string };
 type ToolResult = Record<string, unknown>;
 
 export interface VoiceWorkTools {
-  /** Hands a task to the agent of a public Space and returns as soon as the agent has it. */
-  readonly dispatchWork: (args: Record<string, unknown>, callId: string, activeSpaceKey: string | null) => Promise<ToolResult>;
+  /** Puts a task for a public Space's agent on a card. Nothing is sent until the owner approves the card. */
+  readonly dispatchWork: (args: Record<string, unknown>, activeSpaceKey: string | null) => Promise<ToolResult>;
   /** What the agent of a public Space is doing now. */
   readonly checkSpaceStatus: (args: Record<string, unknown>, activeSpaceKey: string | null) => Promise<ToolResult>;
   /** True once for a pane this call dispatched work to. */
@@ -35,17 +42,27 @@ function str(raw: unknown): string {
   return typeof raw === "string" ? raw.trim() : "";
 }
 
+/** The task as the card shows it and the agent gets it: no hidden direction marks, no padding that hides its end. */
+function cardText(task: string): string {
+  return sanitizeForDisplay(task)
+    .replace(/\r\n|[\r\u2028\u2029]/g, "\n")
+    .replace(/[^\S\n]{3,}/g, "  ")
+    .replace(/\n(?:[^\S\n]*\n){2,}/g, "\n\n")
+    .trim();
+}
+
 /**
  * The two tools that let a cloud voice give agents work and see how it goes. Both see public Spaces only, on
  * either port and with any engine: a private Space is answered as if it did not exist.
  */
 export function createVoiceWorkTools(opts: {
-  readonly sessionId: string;
   readonly portKind: PortKind;
   readonly getSnapshot: () => DeskSnapshot;
   readonly herdr: HerdrAdapterApi;
   readonly clock: () => number;
   readonly emit: (ev: VoiceServerEvent) => void;
+  /** Files a task as a card waiting for the owner. Only their approval calls its `run`. */
+  readonly stage: (proposal: DispatchProposal) => VoicePendingConfirm;
   readonly feedStateDir?: string;
   readonly protectedLabel?: string;
 }): VoiceWorkTools {
@@ -89,21 +106,62 @@ export function createVoiceWorkTools(opts: {
     return { ok: false, error };
   };
 
+  /** The Space's lead pane if it can take a task now, else why not. */
+  const readyPane = (space: Space): Pane | string => {
+    const pane = leadPane(space);
+    if (!pane) return `${space.label} has no live agent.`;
+    if (pane.status === "blocked" || pane.status === "waiting") {
+      return `${space.label} is waiting for an approval. Answer that first.`;
+    }
+    return pane;
+  };
+
+  /** Runs an approved card. Minutes may have passed since it was staged, so everything is checked again. */
+  const send = async (spaceKey: string, paneId: string, task: string, requestId: string) => {
+    const space = publicSpaces().find((s) => s.spaceKey === spaceKey);
+    if (!space) return { delivered: false, error: "That Space is not available any more." };
+    const label = space.label;
+    const pane = readyPane(space);
+    if (typeof pane === "string") return { delivered: false, label, error: pane };
+    if (pane.paneId !== paneId) return { delivered: false, label, error: `${label} has a different agent now. Ask again.` };
+    const sent = await Effect.runPromise(
+      opts.herdr.sendPrompt(paneId, task, requestId, { portKind: opts.portKind, spaceKey, isPrivate: false })
+    );
+    if (!sent.delivered) {
+      return {
+        delivered: false,
+        label,
+        uncertain: sent.uncertain,
+        error: sent.uncertain
+          ? "The agent did not confirm the task. It may have it: check the status before you send it again."
+          : sent.error ?? "The agent did not take the task.",
+      };
+    }
+    dispatched.add(paneId);
+    // Looked up again: the Space may have turned private while the prompt was on its way.
+    appendVoiceFeedRow(opts.feedStateDir, publicSpaces().find((s) => s.spaceKey === spaceKey), {
+      role: "activity",
+      text: `Dispatched by voice: ${task}`,
+      atMs: opts.clock(),
+    });
+    return { delivered: true, label };
+  };
+
   return {
-    async dispatchWork(args, callId, activeSpaceKey) {
-      const task = str(args.task);
-      if (!task) return refuseDispatch("There is no task to dispatch.");
-      if (task.length > MAX_TASK_CHARS) return refuseDispatch(`The task is longer than ${MAX_TASK_CHARS} characters.`);
-      const bad = refuseControlChars(task);
+    async dispatchWork(args, activeSpaceKey) {
+      const raw = str(args.task);
+      if (raw.length > MAX_TASK_CHARS) return refuseDispatch(`The task is longer than ${MAX_TASK_CHARS} characters.`);
+      const bad = refuseControlChars(raw);
       if (bad) return refuseDispatch(`The task was refused: it contains ${bad}.`);
+      const task = cardText(raw);
+      if (!task) return refuseDispatch("There is no task to dispatch.");
+      if (INVISIBLE_RE.test(task)) return refuseDispatch("The task was refused: it contains invisible characters.");
+      // Checked on the final text: removing a hidden mark can bring a '!' to the start of a line.
       if (hasRemoteShellEscape(task)) return refuseDispatch("A task cannot start a line with '!'.");
       const space = findSpace(args.space, activeSpaceKey);
       if ("ok" in space) return refuseDispatch(space.error);
-      const pane = leadPane(space);
-      if (!pane) return refuseDispatch(`${space.label} has no live agent.`, space.label);
-      if (pane.status === "blocked" || pane.status === "waiting") {
-        return refuseDispatch(`${space.label} is waiting for an approval. Answer that first.`, space.label);
-      }
+      const pane = readyPane(space);
+      if (typeof pane === "string") return refuseDispatch(pane, space.label);
       const now = opts.clock();
       recentDispatches = recentDispatches.filter((at) => now - at < DISPATCH_WINDOW_MS);
       if (recentDispatches.length >= MAX_DISPATCHES_PER_WINDOW) {
@@ -111,39 +169,23 @@ export function createVoiceWorkTools(opts: {
       }
       recentDispatches.push(now);
 
-      const requestId = `vdsp-${opts.sessionId}-${callId || crypto.randomBytes(6).toString("hex")}`;
-      const sent = await Effect.runPromise(
-        opts.herdr.sendPrompt(pane.paneId, task, requestId, {
-          portKind: opts.portKind,
-          spaceKey: space.spaceKey,
-          isPrivate: false,
-        })
-      );
-      if (!sent.delivered) {
-        return refuseDispatch(
-          sent.uncertain
-            ? "The agent did not confirm the task. It may have it: check the status before you send it again."
-            : sent.error ?? "The agent did not take the task.",
-          space.label
-        );
-      }
-      dispatched.add(pane.paneId);
-      // Looked up again: the Space may have turned private while the prompt was on its way.
-      appendVoiceFeedRow(opts.feedStateDir, publicSpaces().find((s) => s.spaceKey === space.spaceKey), {
-        role: "activity",
-        text: `Dispatched by voice: ${task}`,
-        atMs: now,
+      const { spaceKey } = space;
+      const { paneId } = pane;
+      const confirm = opts.stage({
+        space: space.label,
+        paneId,
+        text: task,
+        run: (requestId) => send(spaceKey, paneId, task, requestId),
       });
-      opts.emit({ type: "action_result", action: "dispatch_work", delivered: true, label: space.label });
+      opts.emit({ type: "confirm_send", confirm });
       return {
         ok: true,
-        dispatched: true,
+        dispatched: false,
+        requiresConfirmation: true,
+        confirmId: confirm.confirmId,
         space: space.label,
         agent: pane.agent,
-        note:
-          pane.status === "working"
-            ? "The agent is busy and takes this up as soon as it can."
-            : "The agent has started. Desk reports when it is done.",
+        note: "Nothing has started. The owner has to tap Approve on the card on screen; a spoken yes does not count.",
       };
     },
 

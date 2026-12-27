@@ -80,7 +80,7 @@ export async function runVoiceToolCall(
     emit({ type: "confirm_decision", confirm: staged.confirm });
     return { ok: true, requiresConfirmation: true, confirmId: staged.confirm.confirmId };
   }
-  if (ev.name === "dispatch_work") return ctx.work.dispatchWork(ev.args, ev.callId, targetSpaceKey);
+  if (ev.name === "dispatch_work") return ctx.work.dispatchWork(ev.args, targetSpaceKey);
   if (ev.name === "check_space_status") return ctx.work.checkSpaceStatus(ev.args, targetSpaceKey);
   if (ev.name === "list_spaces") return { ok: true, spaces: ctx.listTargets(excludeLocal) };
   if (ev.name === "read_queue") {

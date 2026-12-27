@@ -29,7 +29,8 @@ export interface VoiceSpaceLink {
  */
 export function createVoiceSpaceLink(opts: {
   readonly deps: VoiceSpaceDeps;
-  readonly sessionId: string;
+  /** Files a dispatched task as a card waiting for this call's owner. */
+  readonly stage: Parameters<typeof createVoiceWorkTools>[0]["stage"];
   readonly portKind: PortKind;
   readonly getSnapshot: () => DeskSnapshot;
   readonly herdr: HerdrAdapterApi;
@@ -43,7 +44,7 @@ export function createVoiceSpaceLink(opts: {
   const { deps, getSnapshot, clock } = opts;
   const findSpace = (key: string | null) => (key ? getSnapshot().spaces.find((s) => s.spaceKey === key) : undefined);
   const work = createVoiceWorkTools({
-    sessionId: opts.sessionId,
+    stage: opts.stage,
     portKind: opts.portKind,
     getSnapshot,
     herdr: opts.herdr,
