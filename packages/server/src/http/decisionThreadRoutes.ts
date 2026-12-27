@@ -107,7 +107,7 @@ export function registerDecisionThreadRoutes(
     async (c, { text, clientId }, decision, caller) => {
       threads.saveDraft(decision.id, text, clientId, {
         isPrivate: isDecisionPrivateForRemote(decision, getSnapshot().spaces),
-        sawPrivateDraft: caller.isUnlocked(),
+        seesPrivateDrafts: caller.isUnlocked(),
       });
       publish();
       return answer(c, decision, caller);

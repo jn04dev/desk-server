@@ -88,7 +88,7 @@ describe("the thread of a decision", () => {
 
   it("shares one draft, clears it when it is sent, and leaves a newer one alone", async () => {
     const k = makeThreads();
-    const open = { isPrivate: false, sawPrivateDraft: true };
+    const open = { isPrivate: false, seesPrivateDrafts: true };
     k.threads.saveDraft("J-1", "Why?", "mac", open);
     k.threads.saveDraft("J-1", "Why not?", "phone", open);
     expect(k.show(k.restart()).draft).toEqual({ text: "Why not?", revision: 2, clientId: "phone", local: false });
@@ -100,15 +100,17 @@ describe("the thread of a decision", () => {
 
   it("keeps a private draft private while someone who saw it edits it", () => {
     const k = makeThreads();
-    const saved = (text: string, isPrivate: boolean, sawPrivateDraft: boolean) => {
-      k.threads.saveDraft("J-1", text, "mac", { isPrivate, sawPrivateDraft });
+    const saved = (text: string, isPrivate: boolean, seesPrivateDrafts: boolean) => {
+      k.threads.saveDraft("J-1", text, "mac", { isPrivate, seesPrivateDrafts });
       return k.show().draft?.local;
     };
     expect(saved("secret", true, true)).toBe(true);
     expect(saved("secret plan", false, true)).toBe(true);
+    // Another app may still hold the private text after a clear, or after a locked device wrote.
+    expect(saved("", false, true)).toBe(true);
+    expect(saved("secret plan", false, true)).toBe(true);
     expect(saved("something else", false, false)).toBe(false);
-    expect(saved("secret", true, true)).toBe(true);
-    expect(saved("", false, true)).toBe(false);
+    expect(saved("secret plan", false, true)).toBe(true);
   });
 
   it("goes to the lead pane when the pane that asked is retired, and nowhere when that one is blocked", async () => {
@@ -219,10 +221,15 @@ describe("facts", () => {
     fs.writeFileSync(path.join(work, ".gitattributes"), "* filter=evil\n");
     set("filter.evil.clean");
     set("core.fsmonitor");
-    const facts = values(await readDecisionFacts(work, withGh(() => "{}")));
+    const read = async () => values(await readDecisionFacts(work, withGh(() => "{}")));
+    expect(await read()).toHaveProperty("branch");
+    expect(await read()).not.toHaveProperty("worktree");
     expect(fs.existsSync(mark)).toBe(false);
-    expect(facts).toHaveProperty("branch");
-    expect(facts).not.toHaveProperty("worktree");
+    // Git LFS from the person's own settings would start an extension that the repository names.
+    execFileSync("git", ["config", "--unset", "filter.evil.clean"], { cwd: work });
+    expect(await read()).toHaveProperty("worktree");
+    set("lfs.extension.evil.clean");
+    expect(await read()).not.toHaveProperty("worktree");
   });
 
   it("leaves out what it cannot read", async () => {

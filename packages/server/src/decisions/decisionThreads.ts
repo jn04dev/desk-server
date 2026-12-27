@@ -37,6 +37,8 @@ const ThreadRow = Schema.Struct({
     })
   ),
   draft: Schema.NullOr(DecisionDraft),
+  /** An app may still hold that text, so from then on only a locked device writes a public draft here. */
+  hadPrivateDraft: Schema.Boolean,
   closedSince: Schema.NullOr(Schema.Number),
 });
 type ThreadRow = typeof ThreadRow.Type;
@@ -72,8 +74,8 @@ export interface DecisionThreads {
     clientId: string,
     access: {
       readonly isPrivate: boolean;
-      /** The writer could see an older private draft, so the new text may still hold parts of it. */
-      readonly sawPrivateDraft: boolean;
+      /** The writer may see private drafts, so the new text may hold parts of an older one. */
+      readonly seesPrivateDrafts: boolean;
     }
   ) => void;
   readonly close: () => Promise<void>;
@@ -110,7 +112,7 @@ export function createDecisionThreads(opts: {
   let closed = false;
 
   const rowOf = (decisionId: string): ThreadRow =>
-    rows.get(decisionId) ?? { decisionId, messages: [], awaiting: null, draft: null, closedSince: null };
+    rows.get(decisionId) ?? { decisionId, messages: [], awaiting: null, draft: null, hadPrivateDraft: false, closedSince: null };
   const save = (row: ThreadRow) => rows.put(row.decisionId, row);
   const withMessage = (row: ThreadRow, message: DecisionMessage) =>
     [...row.messages, message].slice(-MAX_STORED_MESSAGES);
@@ -267,10 +269,10 @@ export function createDecisionThreads(opts: {
       return run;
     },
 
-    saveDraft(decisionId, text, clientId, { isPrivate, sawPrivateDraft }) {
+    saveDraft(decisionId, text, clientId, { isPrivate, seesPrivateDrafts }) {
       const row = rowOf(decisionId);
-      const editsPrivate = sawPrivateDraft && row.draft?.local === true && row.draft.text !== "";
-      save(withDraft(row, text, clientId, isPrivate || (editsPrivate && text !== "")));
+      const local = isPrivate || (seesPrivateDrafts && row.hadPrivateDraft);
+      save({ ...withDraft(row, text, clientId, local), hadPrivateDraft: row.hadPrivateDraft || local });
     },
 
     async close() {

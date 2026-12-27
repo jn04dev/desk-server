@@ -96,12 +96,12 @@ async function pullRequestFacts(run: FactRunner, cwd: string, head: string): Pro
 }
 
 /**
- * A repository can name a program that filters its files, and `git status` would start it. Filters from the
- * person's own settings (Git LFS for example) are fine.
+ * A repository can name a program that filters its files, or one that Git LFS starts, and `git status` would
+ * start it. Filters from the person's own settings (Git LFS itself for example) are fine.
  */
 async function hasOwnFilters(run: FactRunner, cwd: string): Promise<boolean> {
   try {
-    const list = await run("git", ["config", "--show-scope", "--name-only", "--get-regexp", "^filter\\."], cwd);
+    const list = await run("git", ["config", "--show-scope", "--name-only", "--get-regexp", "^(filter|lfs\\.extension)\\."], cwd);
     return list.split("\n").some((line) => !/^(system|global)\s/.test(line));
   } catch (err) {
     // Git ends with 1 when there is none.
