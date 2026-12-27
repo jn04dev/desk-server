@@ -1,6 +1,8 @@
 import { Schema } from "effect";
 import { AgendaSummary } from "./agenda.js";
 import { ApprovalsSummary } from "./approvals.js";
+import { DecisionThread } from "./decisionThreads.js";
+import { SpaceInboxSummary } from "./inbox.js";
 
 export const AgentKind = Schema.Literal("agy", "claude", "codex", "shell", "unknown");
 export type AgentKind = typeof AgentKind.Type;
@@ -594,6 +596,8 @@ export const DeskSnapshot = Schema.Struct({
   reviewQueue: Schema.optional(Schema.NullOr(ReviewQueueSummary)),
   agenda: Schema.optional(Schema.NullOr(AgendaSummary)),
   approvals: Schema.optional(Schema.NullOr(ApprovalsSummary)),
+  inbox: Schema.optional(Schema.NullOr(SpaceInboxSummary)),
+  decisionThreads: Schema.optional(Schema.NullOr(Schema.Array(DecisionThread))),
   security: Schema.optional(SnapshotSecurityState),
 });
 export type DeskSnapshot = typeof DeskSnapshot.Type;

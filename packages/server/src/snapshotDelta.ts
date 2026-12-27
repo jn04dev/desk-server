@@ -505,6 +505,14 @@ export function computeSnapshotDelta(
     delta.approvals = next.approvals ?? null;
     hasChanges = true;
   }
+  if (!jsonValueEqual(prev.inbox ?? null, next.inbox ?? null)) {
+    delta.inbox = next.inbox ?? null;
+    hasChanges = true;
+  }
+  if (!jsonValueEqual(prev.decisionThreads ?? null, next.decisionThreads ?? null)) {
+    delta.decisionThreads = next.decisionThreads ?? null;
+    hasChanges = true;
+  }
   if (!jsonValueEqual(prev.security ?? null, next.security ?? null)) {
     hasChanges = true;
     if (next.security === undefined) {
@@ -748,6 +756,16 @@ export function applySnapshotDelta(base: DeskSnapshot, delta: WsSnapshotDeltaMes
       ? { approvals: delta.approvals }
       : base.approvals !== undefined
       ? { approvals: base.approvals }
+      : {}),
+    ...(delta.inbox !== undefined
+      ? { inbox: delta.inbox }
+      : base.inbox !== undefined
+      ? { inbox: base.inbox }
+      : {}),
+    ...(delta.decisionThreads !== undefined
+      ? { decisionThreads: delta.decisionThreads }
+      : base.decisionThreads !== undefined
+      ? { decisionThreads: base.decisionThreads }
       : {}),
     ...(delta.security !== undefined
       ? { security: delta.security }

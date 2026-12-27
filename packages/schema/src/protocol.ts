@@ -2,6 +2,8 @@ import { Schema } from "effect";
 import { AgendaSummary } from "./agenda.js";
 import { ApprovalsSummary } from "./approvals.js";
 import { AgentCompletionEvent } from "./completionEvents.js";
+import { DecisionThread } from "./decisionThreads.js";
+import { SpaceInboxSummary } from "./inbox.js";
 import {
   ArtifactKind,
   ArtifactPreview,
@@ -636,6 +638,8 @@ export const SnapshotDeltaFields = {
   reviewQueue: Schema.optional(Schema.NullOr(ReviewQueueSummary)),
   agenda: Schema.optional(Schema.NullOr(AgendaSummary)),
   approvals: Schema.optional(Schema.NullOr(ApprovalsSummary)),
+  inbox: Schema.optional(Schema.NullOr(SpaceInboxSummary)),
+  decisionThreads: Schema.optional(Schema.NullOr(Schema.Array(DecisionThread))),
   security: Schema.optional(SnapshotSecurityState),
 };
 

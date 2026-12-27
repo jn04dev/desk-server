@@ -11,6 +11,7 @@ import {
   createFleetRefresh,
   createPromptQueueService,
   createReviewQueueService,
+  createSpaceInbox,
   createSpaceStateTracker,
   createSqliteEventStore,
   loadConfig,
@@ -20,6 +21,7 @@ import {
   makeSecurityGuard,
   makeVoiceService,
   spaceKey,
+  startDecisionThreads,
   type DeskServerHandle,
   type VoiceConfig,
 } from "@desk-v2/server";
@@ -120,6 +122,9 @@ esac
   const fleetRefresh = createFleetRefresh();
   const spaceState = createSpaceStateTracker({ store, stateDir: dir });
   const promptQueue = createPromptQueueService({ store, herdr, onDrained: () => void local.refreshSnapshot() });
+  const inbox = createSpaceInbox({ db: store.db ?? null });
+  // Demo: these folders are no repositories, and no test may start `gh`.
+  const decisionThreads = startDecisionThreads({ cfg, herdr, store, demo: true, onChanged: () => local.publishQueues() });
   let local!: DeskServerHandle;
   let remote!: DeskServerHandle;
   const voice = makeVoiceService({
@@ -130,7 +135,7 @@ esac
     herdr,
     askJake,
   });
-  const deps = { cfg, guard, store, herdr, askJake, rollover, voice, agenda, reviewQueue, fleetRefresh, spaceState, promptQueue };
+  const deps = { cfg, guard, store, herdr, askJake, rollover, voice, agenda, reviewQueue, inbox, decisionThreads, fleetRefresh, spaceState, promptQueue };
   local = createDeskServer(
     { ...deps, onSnapshot: (s) => remote.pushExternalSnapshot(s) },
     { portKind: "local", pollMs: 0, wsHeartbeatMs: 0 }
@@ -181,6 +186,12 @@ esac
     /** Lets the waits on an agent that got a prompt end. */
     agentReacts: () => fs.writeFileSync(file("reacted"), ""),
     setScreen: (text: string) => fs.writeFileSync(file("screen.txt"), text),
+    request: (port: "local" | "remote", method: string, route: string, body?: object) =>
+      fetch(`${baseUrl[port]}${route}`, {
+        method,
+        headers: { "Content-Type": "application/json", ...headers(port) },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      }),
     post: (port: "local" | "remote", route: string, body: object) =>
       fetch(`${baseUrl[port]}${route}`, {
         method: "POST",

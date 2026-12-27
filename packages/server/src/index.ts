@@ -27,6 +27,8 @@ import { makeTokenLedger30dAdapter } from "./adapters/tokenLedger30d.js";
 import { startVaultBackupTimer } from "./adapters/vaultBackup.js";
 import { startApprovals } from "./approvals/startApprovals.js";
 import { createAthenaIndexService } from "./athena/service.js";
+import { startDecisionThreads } from "./decisions/startDecisionThreads.js";
+import { createSpaceInbox } from "./inbox/spaceInbox.js";
 import { createDeskServer, type DeskServerHandle } from "./app.js";
 import { createCompletionWatcher } from "./events/completionWatcher.js";
 import { createFleetRefresh } from "./fleetRefresh.js";
@@ -101,6 +103,8 @@ export * from "./adapters/telemetry.js";
 export * from "./adapters/vaultBackup.js";
 export * from "./adapters/checklist.js";
 export * from "./approvals/index.js";
+export * from "./decisions/index.js";
+export * from "./inbox/index.js";
 export * from "./athena/queryPlanner.js";
 export * from "./athena/service.js";
 export * from "./http/adminPage.js";
@@ -273,6 +277,18 @@ export async function startDeskV2(
     demo: useDemo,
     onChanged: () => handleRef?.publishQueues(),
   });
+  const inbox = createSpaceInbox({
+    db: store.db ?? null,
+    findAgendaItem: ({ workspaceId }) =>
+      agenda.getSummary({ spaces: [] }).items.find((i) => i.kind === "objective" && i.spaceId === workspaceId)?.id ?? null,
+  });
+  const decisionThreads = startDecisionThreads({
+    cfg,
+    herdr,
+    store,
+    demo: useDemo,
+    onChanged: () => handleRef?.publishQueues(),
+  });
   const reviewQueue = createReviewQueueService({
     agenda,
     autoScanScratchArtifacts: cfg.features?.autoScanScratchArtifacts === true,
@@ -438,6 +454,8 @@ export async function startDeskV2(
       agenda,
       approvals,
       autoDeferral,
+      inbox,
+      decisionThreads,
       athenaIndex,
       linearRoadmap,
       linearWrite,
@@ -530,6 +548,8 @@ export async function startDeskV2(
         masterFileIndex,
         agenda,
         approvals,
+        inbox,
+        decisionThreads,
         linearRoadmap,
         linearWrite,
         serverStartedAtMs,
@@ -580,6 +600,7 @@ export async function startDeskV2(
     herdrEvents?.stop();
     vaultBackupTimer.stop();
     await approvalsRuntime.close();
+    await decisionThreads.close();
     if (remoteHandle) {
       await remoteHandle.close();
     }

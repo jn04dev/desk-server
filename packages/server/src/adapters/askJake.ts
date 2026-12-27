@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { Effect } from "effect";
-import type { DecideResponse, DecisionCard, Space } from "@desk-v2/schema";
+import type { DecideResponse, DecisionCard, Pane, Space } from "@desk-v2/schema";
 import { isLocalRecord, refuseControlChars, sanitizeForDisplay, spaceKey } from "../privacy.js";
 import type { EventStoreApi } from "../store/sqlite.js";
 import type { HerdrAdapterApi } from "./herdr.js";
@@ -150,6 +150,28 @@ export function parseQueueJson(raw: unknown): ReadonlyArray<DecisionCard> {
   return out.filter((_item, idx) => keepIndices.has(idx));
 }
 
+/**
+ * The pane that hears about a decision: the one that asked, or the lead pane of its Space once that one is
+ * retired or gone. Null for a pane that waits for a permission, as Desk never types into one of those.
+ * `evenBlocked` is for a caller that only looks at the pane.
+ */
+export function resolveDecisionPane(
+  decision: DecisionCard,
+  spaces: ReadonlyArray<Space>,
+  { evenBlocked = false }: { readonly evenBlocked?: boolean } = {}
+): { readonly space: Space; readonly pane: Pane } | null {
+  const usable = (space: Space, pane: Pane) => (evenBlocked || pane.status !== "blocked" ? { space, pane } : null);
+  for (const space of decision.paneId ? spaces : []) {
+    const asked = space.panes.find((p) => p.paneId === decision.paneId);
+    if (!asked) continue;
+    if (asked.role === "retired") break;
+    return usable(space, asked);
+  }
+  const owner = spaces.find((s) => s.spaceKey === decision.spaceKey);
+  const lead = owner?.panes.find((p) => p.paneId === owner.primaryPaneId);
+  return owner && lead && lead.role !== "retired" ? usable(owner, lead) : null;
+}
+
 export function makeAskJakeAdapter(opts: {
   deskV1StateDir: string;
   store: EventStoreApi;
@@ -161,26 +183,6 @@ export function makeAskJakeAdapter(opts: {
   const queuePath = path.join(opts.deskV1StateDir, "queue.json");
   const bin = opts.askJakeBin ?? "ask-jake";
   const mockAnswers = new Map<string, { answer: string; answeredAt: string }>();
-
-  const resolveRelayPaneId = (decision: DecisionCard): string | null => {
-    const spaces = opts.getSpaces?.() ?? [];
-    if (decision.paneId) {
-      if (spaces.length === 0) return null;
-      for (const s of spaces) {
-        const match = s.panes.find((p) => p.paneId === decision.paneId);
-        if (match) {
-          if (match.role === "retired") break; // Fall through to owning Space's replacement lead pane
-          if (match.status === "blocked") return null; // Never auto-type into a permission-blocked pane
-          return match.paneId;
-        }
-      }
-    }
-    const ownerSpace = spaces.find((s) => s.spaceKey === decision.spaceKey);
-    if (!ownerSpace?.primaryPaneId) return null;
-    const primary = ownerSpace.panes.find((p) => p.paneId === ownerSpace.primaryPaneId);
-    if (!primary || primary.role === "retired" || primary.status === "blocked") return null;
-    return primary.paneId;
-  };
 
   return {
     readDecisions() {
@@ -272,7 +274,7 @@ export function makeAskJakeAdapter(opts: {
         if (out.recorded) {
           let finalOut: DecideResponse = out;
           if (opts.herdr) {
-            const targetPaneId = resolveRelayPaneId(current);
+            const targetPaneId = resolveDecisionPane(current, opts.getSpaces?.() ?? [])?.pane.paneId;
             if (targetPaneId) {
               const flatWords = sanitizeForDisplay(words).replace(/[\r\n]+/g, " ").trim();
               const relayText = `Decision ${decisionId} answered: ${flatWords}`;

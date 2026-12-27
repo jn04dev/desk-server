@@ -34,6 +34,8 @@ import {
   scrubLinearError,
   scrubLinearName,
 } from "./adapters/linearRoadmapParser.js";
+import { redactDecisionThreadsForRemote } from "./decisions/redaction.js";
+import { redactInboxForRemote } from "./inbox/redaction.js";
 import { hideCredentials, isLocalRecord, summarizePlainEnglish } from "./privacy.js";
 
 export const REMOTE_REDACTED_PRIVATE_SPACE_LABEL = "Private Space";
@@ -473,6 +475,9 @@ export function redactSnapshotForRemote(
     }
   }
 
+  // Not `publicWorkspaceIds`: Spaces held after a failed read stay on screen, and so does their place in the inbox.
+  const shownWorkspaceIds = new Set(snap.spaces.map((s) => s.workspaceId).filter((id) => !privateWorkspaceIds.has(id)));
+
   const redactedDecisions: DecisionCard[] = allowLocalSpaces
     ? [...snap.decisions]
     : snap.decisions.map((d) =>
@@ -591,6 +596,12 @@ export function redactSnapshotForRemote(
       : {}),
     ...(snap.approvals !== undefined
       ? { approvals: redactApprovalsForRemote(snap.approvals, publicWorkspaceIds(snap), allowLocalSpaces) }
+      : {}),
+    ...(snap.inbox !== undefined
+      ? { inbox: redactInboxForRemote(snap.inbox, shownWorkspaceIds, allowLocalSpaces) }
+      : {}),
+    ...(snap.decisionThreads !== undefined
+      ? { decisionThreads: redactDecisionThreadsForRemote(snap.decisionThreads, redactedDecisions, allowLocalSpaces) }
       : {}),
     ...(snap.security !== undefined
       ? {
