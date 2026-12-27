@@ -73,6 +73,8 @@ function formatSentWrapper(userName: string, text: string): string {
 
 export interface HerdrRuntimeState {
   livePaneIds: Set<string>;
+  /** Live panes with no agent. Never writable; only picks the refusal message. */
+  shellPaneIds: Set<string>;
   blockedPermissionPaneIds: Set<string>;
   paneStateSeqs: Map<string, string>;
   /** When Herdr last confirmed `livePaneIds`; 0 after a failed read. Writes depend on this one. */
@@ -125,6 +127,11 @@ export function makeHerdrTerminalActions(ctx: {
     verifyLiveAgentPane,
     fixture,
   } = ctx;
+  /** Why a pane that may not be written to was refused; only a fresh snapshot can say it has no agent. */
+  const refusedPaneError = (paneId: string, expected: "pane" | "agent pane") =>
+    Date.now() - state.lastLiveSnapshotAt <= MAX_SNAPSHOT_AGE_MS && state.shellPaneIds.has(paneId)
+      ? `No agent is running in pane ${paneId}. Start one in Herdr first.`
+      : `pane ${paneId} is not an active ${expected} in the latest snapshot`;
   const permissionResponder = makePermissionResponder({
     herdrBin,
     store,
@@ -225,7 +232,7 @@ export function makeHerdrTerminalActions(ctx: {
             delivered: false,
             paneId,
             refused: true,
-            error: `pane ${paneId} is not an active agent pane in the latest snapshot`,
+            error: refusedPaneError(paneId, "agent pane"),
           };
         }
 
@@ -529,7 +536,7 @@ export function makeHerdrTerminalActions(ctx: {
             ok: false,
             paneId,
             refused: true,
-            error: `pane ${paneId} is not an active pane in the latest snapshot`,
+            error: refusedPaneError(paneId, "pane"),
           };
         }
 
