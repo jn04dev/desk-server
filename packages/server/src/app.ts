@@ -58,6 +58,8 @@ import type { DecisionThreads } from "./decisions/decisionThreads.js";
 import { registerDecisionThreadRoutes } from "./http/decisionThreadRoutes.js";
 import { registerInboxRoutes } from "./http/inboxRoutes.js";
 import type { SpaceInbox } from "./inbox/spaceInbox.js";
+import type { SpaceGroups } from "./groups/spaceGroups.js";
+import { registerSpaceGroupRoutes } from "./http/spaceGroupRoutes.js";
 import { registerRolloverRoutes } from "./http/rolloverRoutes.js";
 import { registerSecuritySettingsRoutes } from "./http/securitySettingsRoutes.js";
 import { makeSendRefresh } from "./http/sendRefresh.js";
@@ -126,6 +128,7 @@ export interface DeskServerDeps {
   readonly autoDeferral?: AutoDeferral;
   /** Both listeners get the same one of each. */
   readonly inbox?: SpaceInbox;
+  readonly spaceGroups?: SpaceGroups;
   readonly decisionThreads?: DecisionThreads;
   readonly athenaIndex?: AthenaIndexServiceApi;
   readonly liveVoiceTailer?: LiveVoicePaneTailerApi;
@@ -142,7 +145,7 @@ export interface DeskServerHandle {
   readonly app: Hono;
   readonly refreshSnapshot: () => Promise<DeskSnapshot>;
   readonly refreshFeedForSpaces?: (spaceKeys: ReadonlyArray<string>) => boolean;
-  /** Sends the stored queues (agenda, review queue, approvals, inbox, decision threads) again on the current Spaces, without reading Herdr. */
+  /** Sends the stored queues (agenda, review queue, approvals, inbox, groups, decision threads) again on the current Spaces, without reading Herdr. */
   readonly publishQueues: () => void;
   readonly pushExternalSnapshot: (snap: DeskSnapshot) => void;
   readonly sweepRevokedSessions: (revokedDeviceId?: string) => void;
@@ -516,6 +519,18 @@ export function createDeskServer(
     registerInboxRoutes(app, {
       portKind,
       inbox: deps.inbox,
+      getSnapshot: liveSnapshot,
+      localUnlock,
+      isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
+        deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
+      publish: publishQueues,
+    });
+  }
+
+  if (deps.spaceGroups) {
+    registerSpaceGroupRoutes(app, {
+      portKind,
+      groups: deps.spaceGroups,
       getSnapshot: liveSnapshot,
       localUnlock,
       isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>

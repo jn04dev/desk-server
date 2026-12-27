@@ -35,7 +35,7 @@ export interface SnapshotBuilder {
    */
   readonly projectQueues: (snap: DeskSnapshot) => Pick<
     DeskSnapshot,
-    "reviewQueue" | "agenda" | "approvals" | "inbox" | "decisionThreads"
+    "reviewQueue" | "agenda" | "approvals" | "inbox" | "spaceGroups" | "decisionThreads"
   >;
 }
 
@@ -77,6 +77,7 @@ export function createSnapshotBuilder(
       ...(deps.agenda ? { agenda: deps.agenda.getSummary({ spaces }, { compact: true }) } : {}),
       ...(deps.approvals ? { approvals: deps.approvals.getSummary() } : {}),
       ...(deps.inbox ? { inbox: deps.inbox.getSummary() } : {}),
+      ...(deps.spaceGroups ? { spaceGroups: deps.spaceGroups.getSummary() } : {}),
       ...(deps.decisionThreads ? { decisionThreads: deps.decisionThreads.getThreads(decisions) } : {}),
     };
   };
@@ -165,6 +166,7 @@ export function createSnapshotBuilder(
     };
     if (herdr.online) {
       deps.inbox?.observe(next);
+      deps.spaceGroups?.observe(next.spaces);
       deps.decisionThreads?.observe(next);
     }
     return { ...next, ...projectQueues(next) };

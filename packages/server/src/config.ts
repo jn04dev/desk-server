@@ -14,6 +14,7 @@ import {
   type SecuritySettingsController,
 } from "./configPersistence.js";
 import { resolveApprovalsConfig, type ApprovalsConfig } from "./approvals/approvalsConfig.js";
+import { resolveSpaceGroupsConfig, type SpaceGroupsConfig } from "./groups/spaceGroupsConfig.js";
 import { parseGeminiVoiceConfig, type GeminiVoiceConfig } from "./geminiVoiceConfig.js";
 import { debugCatch, refuseControlChars } from "./privacy.js";
 
@@ -121,6 +122,7 @@ export interface DeskConfig {
   readonly paths?: PathsConfig;
   readonly linear?: LinearConfig;
   readonly approvals?: ApprovalsConfig;
+  readonly spaceGroups?: SpaceGroupsConfig;
   readonly fixturePath: string | null;
 }
 
@@ -756,6 +758,7 @@ export function loadConfig(overrides: Partial<DeskConfig> = {}): Effect.Effect<D
       paths: pathsCfg,
       linear,
       approvals: yield* resolveApprovalsConfig(rawJson, home, overrides.approvals),
+      spaceGroups: yield* resolveSpaceGroupsConfig(rawJson, overrides.spaceGroups),
       fixturePath: overrides.fixturePath ?? process.env.DESK_V2_FIXTURE ?? null,
     };
   });

@@ -29,6 +29,7 @@ import {
   VoicePendingConfirm,
   VoiceStatus,
 } from "./models.js";
+import { SpaceGroupsSummary } from "./spaceGroups.js";
 
 export const VOICE_SUBPROTOCOL = "desk-voice-v1" as const;
 export const VOICE_DTX_CAPABILITY = "voice-dtx-v1" as const;
@@ -639,6 +640,7 @@ export const SnapshotDeltaFields = {
   agenda: Schema.optional(Schema.NullOr(AgendaSummary)),
   approvals: Schema.optional(Schema.NullOr(ApprovalsSummary)),
   inbox: Schema.optional(Schema.NullOr(SpaceInboxSummary)),
+  spaceGroups: Schema.optional(Schema.NullOr(SpaceGroupsSummary)),
   decisionThreads: Schema.optional(Schema.NullOr(Schema.Array(DecisionThread))),
   security: Schema.optional(SnapshotSecurityState),
 };

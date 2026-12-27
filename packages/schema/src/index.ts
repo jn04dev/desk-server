@@ -5,6 +5,7 @@ export * from "./agenda.js";
 export * from "./approvals.js";
 export * from "./inbox.js";
 export * from "./decisionThreads.js";
+export * from "./spaceGroups.js";
 export * from "./voiceErrors.js";
 export * from "./geminiVoices.js";
 export * from "./completionEvents.js";
