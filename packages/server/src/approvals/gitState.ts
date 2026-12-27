@@ -67,7 +67,7 @@ export async function readPushRemotes(cwd: string): Promise<ReadonlyMap<string, 
   const remotes = new Map<string, string>();
   const unclear = new Set<string>();
   // Ends with code 1 when there is no such setting.
-  const maps = await git(cwd, ["config", "--get-regexp", String.raw`^(remote\..*\.(push|mirror)|push\.(default|followtags|recursesubmodules))$`]).catch(
+  const maps = await git(cwd, ["config", "--get-regexp", String.raw`^(remote\..*\.(push|mirror)|push\.(default|followtags|recursesubmodules)|submodule\.recurse)$`]).catch(
     (err: { code?: unknown }) => (err.code === 1 ? "" : "unknown")
   );
   if (maps.split("\n").some((line) => line && !/^push\.default (?:simple|current|nothing|matching)$/i.test(line))) return remotes;

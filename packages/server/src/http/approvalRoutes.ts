@@ -120,7 +120,8 @@ export function registerApprovalRoutes(
     const { caller, maySee } = callerOf(c);
     const item = approvals.get(c.req.param("id"));
     if (!item || !maySee(item)) return missing(c);
-    return act(c, () => approvals.approve(item.id, decoded.right.allowStale === true, caller));
+    const { allowStale, reviewedAt } = decoded.right;
+    return act(c, () => approvals.approve(item.id, allowStale === true, caller, reviewedAt));
   });
 
   app.post("/api/approvals/:id/dismiss", (c) => {

@@ -23,7 +23,7 @@ Only prompts with a confirm tag are deferred, so prompts of agy and prompts that
 In this order, for every command: caller still allowed, built-in hard-deny rules, guard script, folder still there, (Bulk Approve only) classification read again, git commit and branch unchanged, caller still allowed. Then the item is saved as `running`, and only then the command starts.
 
 - **Once.** A second tap, or a tap on another device, gets `409`. After a restart a running item becomes `failed` ("result is unknown"); it is never started again.
-- **Drift.** A new commit or another branch since the command was queued makes the item `stale`. `allowStale: true` runs it after a review, on its own, and only while the folder is still in the state that was reviewed. It never helps when Desk cannot read the git state.
+- **Drift.** A new commit or another branch since the command was queued makes the item `stale`. `allowStale: true` runs it after a review, on its own, and only while the folder is still in the state that was reviewed. `reviewedAt` says which state that was: the `updatedAt` of the item that the person looked at. It never helps when Desk cannot read the git state.
 - **Exactly as asked.** The stored command runs unchanged through `zsh -c`, in its folder, with a small environment and no input. The shell reads no startup files such as `.zprofile`, so programs are found through the `PATH` that the server was started with. Commands in one folder run one after the other. When a command ends, whatever it left in the background is stopped, so do not queue something that must keep running, such as a dev server.
 - **Not runnable.** A command that held a secret, or was too long for its hint (2048 characters), is shown but cannot run from Desk (`replayable: false`).
 
@@ -45,7 +45,7 @@ On both listeners, behind the usual `/api/*` checks. A locked remote device neit
 | --- | --- |
 | `GET /api/approvals` | The queue, as in `DeskSnapshot.approvals` |
 | `POST /api/approvals/defer` | Local port only. `{command, cwd, reason?, paneId?}`. `201` queued, `200` already waiting, `403` hard-denied |
-| `POST /api/approvals/:id/approve` | `{allowStale?}`. `202` started or waiting for its folder, `409` stale, running or done |
+| `POST /api/approvals/:id/approve` | `{allowStale?, reviewedAt?}`. `202` started or waiting for its folder, `409` stale, running or done |
 | `POST /api/approvals/batch` | `{ids}`, 1 to 50, all or nothing. `202`, `400` not eligible, `409` not open |
 | `POST /api/approvals/:id/dismiss` | Closes an item without running it |
 

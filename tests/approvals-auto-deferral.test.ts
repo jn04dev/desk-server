@@ -220,7 +220,7 @@ describe("deferring a prompt nobody answers", () => {
     await s.show(prompt, 5 * MINUTE);
     const caller = { actor: { portKind: "local", deviceId: null }, mayAct: () => true } as const;
     if (decision === "approved") {
-      expect(await s.service.approve("DA-001", true, caller)).toMatchObject({ ok: true });
+      expect(await s.service.approve("DA-001", true, caller, s.service.get("DA-001")!.updatedAt)).toMatchObject({ ok: true });
       expect(await until(() => s.service.get("DA-001")?.status === "succeeded")).toBe(true);
     } else {
       expect(s.service.dismiss("DA-001", caller)).toMatchObject({ ok: true });
@@ -242,7 +242,7 @@ describe("deferring a prompt nobody answers", () => {
         return { uncertain: true };
       }
       // Not awaited: the approval is still being checked when the cancel comes back.
-      deciding = decision === "approved" ? s.service.approve("DA-001", true, caller) : s.service.dismiss("DA-001", caller);
+      deciding = decision === "approved" ? s.service.approve("DA-001", true, caller, s.service.get("DA-001")!.updatedAt) : s.service.dismiss("DA-001", caller);
       return { delivered: true };
     });
     await s.show(promptFor(s.repo, "touch once.txt"), 5 * MINUTE + 70_000);

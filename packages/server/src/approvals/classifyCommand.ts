@@ -47,7 +47,7 @@ const alone = (category: DeferredApprovalCategory): CommandClass => ({ category,
 const PRODUCTION_WORD_RE = /(?:^|[^a-z])(?:prod|production|deploy(?:ment|s)?|promote|publish|release|live)(?:$|[^a-z])/i;
 /** Tools that act on live services. Matched on the raw text, so an unreadable command is still labelled. */
 const PRODUCTION_TEXT_RE =
-  /\bgit\b[^;|&\n]*\bpush\b|\bgh\b[^;|&\n]*\b(?:pr\s+merge|release|workflow|api)\b|\b(?:vercel|netlify|wrangler|flyctl|fly|heroku|firebase|gcloud|aws|terraform|pulumi|kubectl|helm|supabase|psql|pg_restore|mysql|mariadb|sqlite3|mongosh|redis-cli|railway|alembic|flyway|liquibase|dbmate|pg_\w+|createdb|dropdb|vacuumdb|reindexdb|clusterdb|drizzle-kit|mysqldump|mongodump|mongorestore)\b|\b(?:mysqladmin|mysqlsh|sqlcmd|sqlplus|duckdb|cqlsh|clickhouse(?:-client)?|snowsql|cockroach|pgcli|mycli|litecli|usql|turso|neonctl|mongo|knex|typeorm|sequelize)\b|\bdotnet[\s-]+ef\b|\b(?:rails|rake)\s+db:|\bprisma\s+db\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bdocker\s+push\b|\bmigrat(?:e|ion)\b/i;
+  /\bgit\b[^;|&\n]*\bpush\b|\bgh\b[^;|&\n]*\b(?:pr\s+merge|release|workflow|api)\b|\b(?:vercel|netlify|wrangler|flyctl|fly|heroku|firebase|gcloud|aws|terraform|pulumi|kubectl|helm|supabase|psql|pg_restore|mysql|mariadb|sqlite3|mongosh|redis-cli|railway|alembic|flyway|liquibase|dbmate|pg_\w+|createdb|dropdb|vacuumdb|reindexdb|clusterdb|drizzle-kit|mysqldump|mongodump|mongorestore)\b|\b(?:mysqladmin|mysqlsh|sqlcmd|sqlplus|duckdb|cqlsh|clickhouse(?:-client)?|snowsql|cockroach|pgcli|mycli|litecli|usql|turso|neonctl|mongo|knex|typeorm|sequelize)\b|\bdotnet[\s-]+ef\b|\b(?:sqlx|diesel|sea-orm-cli|az|doctl|cdk|serverless|sls|ansible(?:-playbook)?|kamal|gsutil|rclone)\b|\b(?:rails|rake)\s+db:|\bprisma\s+db\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bdocker\s+push\b|\bmigrat(?:e|ion)\b/i;
 const LIVE_REFS = new Set(["main", "master", "production", "prod", "live", "release", "releases", "deploy", "head", "gh-pages", "trunk"]);
 const REF_RE = /^\w[\w./-]*(?::\w[\w./-]*)?$/;
 const REMOTE_NAME_RE = /^\w[\w.-]*$/;
@@ -165,6 +165,9 @@ function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: Classif
   return LOCAL_TOOLS.has(name) ? safe("local") : OTHER;
 }
 
+/** `refs/tags/x`, `tags/x` and `tag x`. `refs/heads/x` is a branch. */
+const namesNoBranch = (ref: string): boolean => ref.split(":").some((part) => /^(?:refs\/(?!heads\/)|tags\/|tag$)/i.test(part));
+
 function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: Place): Verdict {
   const sub = args[0] ?? "";
   // A global option (`-C`, `-c`, `--git-dir`) can point at another repository or change what git runs.
@@ -177,7 +180,7 @@ function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: P
     const [remote, ...refs] = names;
     const url = remote && place.inWorkFolder ? ctx.pushRemotes?.get(remote) : undefined;
     if (!known || !url || refs.length === 0) return PRODUCTION;
-    if (refs.some((r) => !REF_RE.test(r) || isLiveRef(r))) return PRODUCTION;
+    if (refs.some((r) => !REF_RE.test(r) || isLiveRef(r) || namesNoBranch(r))) return PRODUCTION;
     const owned = ctx.productionOwners.some((o) => url.toLowerCase().split(/[/:@]/).includes(o.toLowerCase()));
     return owned ? PRODUCTION : safe("git");
   }
@@ -190,11 +193,12 @@ function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: P
   if (GIT_READ_ONLY.has(sub)) return "neutral";
   // Both can overwrite files with changes that were never committed: `git restore x`, `git checkout x`.
   const ends = args.indexOf("--");
-  const staged = args.slice(0, ends < 0 ? args.length : ends).some((a) => a === "--staged" || a === "-S");
-  if (sub === "restore" && !staged) return alone("git");
+  // After `--`, `-n` is the name of a file.
+  const has = (...wanted: ReadonlyArray<string>) => args.slice(0, ends < 0 ? args.length : ends).some((a) => wanted.includes(a));
+  if (sub === "restore" && !has("--staged", "-S")) return alone("git");
   // Without `-n`, only a git setting decides whether it deletes.
-  if (sub === "clean" && !options.some((o) => o === "-n" || o === "--dry-run")) return alone("git");
-  if (sub === "checkout" && !options.includes("-b")) {
+  if (sub === "clean" && !has("-n", "--dry-run")) return alone("git");
+  if (sub === "checkout" && !has("-b")) {
     const branch = names.length === 1 && !options.includes("--") && REF_RE.test(names[0]!);
     if (!branch || fs.existsSync(resolveWord(names[0]!, place.here))) return alone("git");
   }

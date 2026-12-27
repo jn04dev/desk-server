@@ -89,9 +89,13 @@ export const DeferApprovalRequest = Schema.Struct({
 });
 export type DeferApprovalRequest = typeof DeferApprovalRequest.Type;
 
-/** `POST /api/approvals/:id/approve`. `allowStale` works only on an item already marked stale. */
+/**
+ * `POST /api/approvals/:id/approve`. `allowStale` works only on an item already marked stale, and only with the
+ * `updatedAt` of the item that the person looked at, so nobody approves a state that only another device showed.
+ */
 export const ApproveDeferredRequest = Schema.Struct({
   allowStale: Schema.optional(Schema.Boolean),
+  reviewedAt: Schema.optional(Schema.Number),
 });
 export type ApproveDeferredRequest = typeof ApproveDeferredRequest.Type;
 

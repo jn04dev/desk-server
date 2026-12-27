@@ -78,7 +78,8 @@ export interface ApprovalService {
   /** Checks a command and fills in everything a person needs to decide. Stores nothing. */
   readonly prepare: (candidate: DeferCandidate) => Promise<Prepared>;
   readonly defer: (req: DeferApprovalRequest, spaces: ReadonlyArray<Space>) => Promise<ApprovalResult>;
-  readonly approve: (id: string, allowStale: boolean, caller: ApprovalCaller) => Promise<ApprovalResult>;
+  /** `reviewedAt` is the `updatedAt` of the stale item that the person looked at. */
+  readonly approve: (id: string, allowStale: boolean, caller: ApprovalCaller, reviewedAt?: number) => Promise<ApprovalResult>;
   /** All or nothing: one id that is not bulk eligible, or not open, refuses the whole call. */
   readonly approveBatch: (ids: ReadonlyArray<string>, caller: ApprovalCaller) => Promise<ApprovalResult>;
   readonly dismiss: (id: string, caller?: ApprovalCaller) => ApprovalResult;
@@ -94,8 +95,6 @@ export interface ApprovalService {
 const MAX_SHOWN_FINISHED = 10;
 const MAX_SUMMARY_BYTES = 96 * 1024;
 const DRIFT_REFRESH_MS = 60_000;
-/** Enough for every device to show the new state, and for a person to look at it. */
-const REVIEW_MS = 5000;
 const NOT_RUNNABLE =
   "Desk kept no runnable copy: the command holds a secret, is too long, or its folder is unknown. Run it yourself, or let the Space ask again.";
 
@@ -147,8 +146,6 @@ export function createApprovalService(opts: {
   const homeDir = opts.homeDir ?? os.homedir();
   /** Approved items, from the tap until the command has ended. Taken without an await in between. */
   const claimed = new Set<string>();
-  /** When a forced approval last found another state than the one that was reviewed. */
-  const renewedAt = new Map<string, number>();
   /** The last approved command per folder. Commands in one folder run one after the other. */
   const folderTail = new Map<string, Promise<void>>();
   let closing = false;
@@ -309,7 +306,8 @@ export function createApprovalService(opts: {
   /** Every check between a person's tap and the command. The git check is last, and nothing is awaited after it. */
   const launch = async (id: string, how: { force: boolean; bulk: boolean; caller: ApprovalCaller }): Promise<Launch> => {
     const stop = (result: Refusal, patch: Partial<Omit<StoredApproval, "id">> = {}): Launch => {
-      const item = save(id, { queuedForRun: false, ...patch });
+      const updatedAt = Math.max(clock(), (store.get(id)?.updatedAt ?? 0) + 1);
+      const item = save(id, { queuedForRun: false, updatedAt, ...patch });
       // Access can be withdrawn while a check runs. Then the caller learns nothing about the item.
       return { result: how.caller.mayAct(id) ? { ...result, item } : lockedOut(), ended: Promise.resolve() };
     };
@@ -346,7 +344,6 @@ export function createApprovalService(opts: {
     // A state that cannot be read was not reviewed by anybody, so force does not help there.
     const asReviewed = print !== "error" && print === (how.force ? item.stalePrint : item.gitPrint);
     if (!asReviewed) {
-      if (how.force) renewedAt.set(id, clock());
       const drift = driftText(item.gitPrint, print) ?? "The folder changed again since you reviewed this.";
       return stop(refuse(409, `${drift} Nothing was run.`, { reason: "stale" }), {
         status: "stale",
@@ -391,7 +388,7 @@ export function createApprovalService(opts: {
   };
 
   /** Why an item cannot be approved as it is now. Null when it can. */
-  const conflict = (item: StoredApproval, allowStale: boolean): Refusal | null => {
+  const conflict = (item: StoredApproval, allowStale: boolean, reviewedAt?: number): Refusal | null => {
     const no = (error: string, reason: string) => refuse(409, error, { reason, item: toPublic(item) });
     if (claimed.has(item.id) || item.status === "running") return no("It was already approved.", "already_running");
     if (isFinished(item)) return no("It is already done or dismissed.", "already_finished");
@@ -399,9 +396,9 @@ export function createApprovalService(opts: {
     if (item.status === "stale" && !allowStale) {
       return no("The folder changed since this was queued. Review it, then use Force approve.", "stale");
     }
-    // Another device may have asked for the state before this one, and not show the new one yet.
-    if (item.status === "stale" && clock() - (renewedAt.get(item.id) ?? -Infinity) < REVIEW_MS) {
-      return no("The folder changed again a moment ago. Look at it once more, then use Force approve.", "stale");
+    // Every new stale state gets a later time, so this is the state that the person saw, and no other.
+    if (item.status === "stale" && reviewedAt !== item.updatedAt) {
+      return no("This changed after you looked at it. Look at it once more, then use Force approve.", "stale");
     }
     return null;
   };
@@ -495,11 +492,11 @@ export function createApprovalService(opts: {
       return { ok: true, status: 201, item };
     },
 
-    async approve(id, allowStale, caller) {
+    async approve(id, allowStale, caller, reviewedAt) {
       const item = visible(id);
       if (!item) return notFound();
       if (!caller.mayAct(id)) return lockedOut();
-      const no = conflict(item, allowStale);
+      const no = conflict(item, allowStale, reviewedAt);
       if (no) return no;
       const how = { force: item.status === "stale", bulk: false, caller };
       if (!folderTail.has(item.cwd)) {

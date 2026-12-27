@@ -196,7 +196,9 @@ function commandReason(words: ReadonlyArray<string>, how: Reading, ctx: TreeDele
     if (fromInput || how.afterLink) return UNKNOWN_TARGET;
     // `git submodule foreach rm ...` starts in another folder. `git rm` does not.
     const git = names.indexOf("git");
-    const where = git >= 0 && git < i - 1 ? { ...how, folders: null } : how;
+    // `env -C x rm ...` and `sudo -D x rm ...` start in another folder too.
+    const moved = words.slice(0, i).some((w) => /^-[a-zA-Z]*[CD]|^--(?:ch|cwd|dir|work)/.test(w));
+    const where = moved || (git >= 0 && git < i - 1) ? { ...how, folders: null } : how;
     const reason = names[i] === "find" ? targetsReason(findFolders(args), where.folders, ctx) : deleteReason(words, i, where, ctx);
     if (reason) return reason;
   }

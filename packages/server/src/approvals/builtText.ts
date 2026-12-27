@@ -71,8 +71,11 @@ export function commandsIn({ text, words }: RunText): ReadonlyArray<ReadonlyArra
   const commands = [...(words ?? read(text))];
   // `find . -exec rm {} +` and `git bisect run make`: the rest is a command of its own.
   for (const command of [...commands]) {
-    const at = command.findIndex((w, i) => /^-(?:exec|ok)(?:dir)?$/.test(w) || (w === "run" && command[i - 1] === "bisect"));
-    if (at >= 0) commands.push(command.slice(at + 1));
+    for (const [i, word] of command.entries()) {
+      const starts = /^-(?:exec|ok)(?:dir)?$/.test(word) || (word === "run" && command[i - 1] === "bisect");
+      if (starts) commands.push(command.slice(i + 1));
+      if (commands.length > MAX_COMMANDS) return [["xargs"]];
+    }
   }
   const bare = withoutQuotes(text);
   if (!RUNS_TEXT_RE.test(bare)) return commands;
@@ -113,8 +116,9 @@ export function hidesNameInPattern(run: RunText): boolean {
       const args = words.slice(i + 1);
       if (name === "supabase" || name === "security") return args.some(pattern);
       if (name !== "git") return false;
-      const sub = args.find((w, j) => !w.startsWith("-") && !/^-[cC]$/.test(args[j - 1] ?? ""));
-      return pattern(sub ?? "") || (args.includes("push") && args.some(pattern));
+      // Up to the first word that can only be what git does. The value of an option comes before it.
+      const sub = args.findIndex((w, j) => !w.startsWith("-") && !(args[j - 1] ?? "").startsWith("-"));
+      return args.slice(0, sub < 0 ? args.length : sub + 1).some(pattern) || (args.includes("push") && args.some(pattern));
     });
   });
 }
@@ -128,8 +132,8 @@ const SHELL_TABLE_RE = /\b(?:commands|functions|[gs]?aliases|options|builtins|na
 /** Settings that make a program run more than its own words say. */
 const PROGRAM_SETTING_RE =
   /\b(?:(?:BASH|DYLD|LD)_\w+|PERL5?(?:OPT|LIB|DB)|RUBY(?:OPT|LIB)|PYTHON(?!UNBUFFERED|DONTWRITEBYTECODE|PATH)\w+|NODE_(?!ENV\b)\w+|GIT_(?!TERMINAL_PROMPT\b|AUTHOR_|COMMITTER_)\w+|ZDOTDIR|EDITOR|VISUAL|PAGER)\+?=/;
-/** The one setting for Node that people use every day. */
-const NODE_MEMORY_RE = /\bNODE_OPTIONS=(["']?)--max[-_]old[-_]space[-_]size=\d+\1(?=[\s;]|$)/g;
+/** The one setting for Node that people use every day, at the start of a command. */
+const NODE_MEMORY_RE = /^[ \t]*NODE_OPTIONS=(["']?)--max[-_]old[-_]space[-_]size=\d+\1(?=[ \t])/;
 
 export function changesShell(run: RunText): boolean {
   const bare = run.text.replace(/["'\\]/g, "");

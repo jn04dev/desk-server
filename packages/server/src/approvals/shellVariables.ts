@@ -124,7 +124,7 @@ export function programPlaces(words: ReadonlyArray<string>): ReadonlyArray<numbe
     const option = word.startsWith("-");
     if (!option) places.push(i);
     // The word after an option can be its value, so the name may still follow.
-    if (!option && !afterOption && !BEFORE_NAME_RE.test(word)) break;
+    if (!option && !afterOption && !BEFORE_NAME_RE.test(word.slice(word.lastIndexOf("/") + 1)) && !BEFORE_NAME_RE.test(word)) break;
     afterOption = option;
   }
   return places;

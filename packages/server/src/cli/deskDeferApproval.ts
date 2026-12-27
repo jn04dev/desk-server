@@ -104,7 +104,12 @@ async function readAllStdin(): Promise<string> {
     if (total > MAX_STDIN_BYTES) throw new Error("the command on stdin is too long.");
     chunks.push(buf);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks));
+  } catch {
+    // Replacing the broken bytes would queue another command than the one that was sent.
+    throw new Error("the command on stdin is not valid UTF-8 text.");
+  }
 }
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";

@@ -210,12 +210,20 @@ describe("approving one command", () => {
 
 describe("what git settings and names can hide", () => {
   it("approves no push in bulk when a setting can send the branch somewhere else", async () => {
-    for (const setting of [["remote.origin.push", "refs/heads/topic:refs/heads/main"], ["push.default", "upstream"], ["push.followTags", "true"], ["remote.origin.mirror", "true"]]) {
+    for (const setting of [["remote.origin.push", "refs/heads/topic:refs/heads/main"], ["push.default", "upstream"], ["push.followTags", "true"], ["submodule.recurse", "true"], ["remote.origin.mirror", "true"]]) {
       const q = makeQueue(cleanup);
       expect((await q.queue("git push origin topic")).bulkEligible).toBe(true);
       git(q.repo, "config", setting[0]!, setting[1]!);
       expect((await q.queue("git push origin other")).bulkEligible).toBe(false);
     }
+  });
+
+  it("approves no push of a tag in bulk", async () => {
+    const q = makeQueue(cleanup);
+    for (const ref of ["refs/tags/beta", "tags/beta", "topic:refs/tags/beta", "tag beta"]) {
+      expect((await q.queue(`git push origin ${ref}`)).bulkEligible).toBe(false);
+    }
+    expect((await q.queue("git push origin refs/heads/topic")).bulkEligible).toBe(true);
   });
 
   it("tells a branch named detached from no branch at all", async () => {
@@ -250,14 +258,15 @@ describe("a folder that moved on", () => {
     });
     expect(await q.service.approve(item.id, false, anyone)).toMatchObject({ ok: false, status: 409, reason: "stale" });
     git(q.repo, "commit", "-q", "--allow-empty", "-m", "third");
-    q.tick(10_000);
-    expect(await q.service.approve(item.id, true, anyone)).toMatchObject({ ok: false, status: 409, reason: "stale" });
-    // Another device that still shows the state before this one.
-    q.tick(1000);
-    expect(await q.service.approve(item.id, true, anyone)).toMatchObject({ ok: false, status: 409, reason: "stale" });
+    const seen = q.service.get(item.id)!.updatedAt;
+    expect(await q.service.approve(item.id, true, anyone, seen)).toMatchObject({ ok: false, status: 409, reason: "stale" });
+    // Another device that still shows the state before this one, and a caller that names none.
+    q.tick(60_000);
+    for (const old of [seen, undefined]) {
+      expect(await q.service.approve(item.id, true, anyone, old)).toMatchObject({ ok: false, status: 409, reason: "stale" });
+    }
     expect(fs.existsSync(path.join(q.repo, "ran.txt"))).toBe(false);
-    q.tick(10_000);
-    expect(await q.service.approve(item.id, true, anyone)).toMatchObject({ ok: true, status: 202 });
+    expect(await q.service.approve(item.id, true, anyone, q.service.get(item.id)!.updatedAt)).toMatchObject({ ok: true, status: 202 });
     expect(await until(() => q.service.get(item.id)?.status === "succeeded")).toBe(true);
   });
 
@@ -286,7 +295,7 @@ describe("a folder that moved on", () => {
     fs.writeFileSync(path.join(q.repo, ".git", "HEAD"), "ref: refs/heads/../../broken\n");
     expect(await q.service.approve(b.id, false, anyone)).toMatchObject({ ok: false, status: 409, item: { status: "stale" } });
     // Nobody can have reviewed a state that Desk cannot read, so force does not help.
-    expect(await q.service.approve(b.id, true, anyone)).toMatchObject({ ok: false, status: 409, reason: "stale" });
+    expect(await q.service.approve(b.id, true, anyone, q.service.get(b.id)!.updatedAt)).toMatchObject({ ok: false, status: 409, reason: "stale" });
     expect(fs.existsSync(path.join(q.repo, "ran.txt"))).toBe(false);
   });
 

@@ -63,11 +63,13 @@ const ALWAYS = new Set([
 
 /** Programs that start another one. */
 const WRAPPERS = new Set([
-  "timeout", "gtimeout", "setsid", "stdbuf", "arch", "chroot", "npx", "pnpx", "bunx", "uv", "uvx", "poetry", "pipx", "docker",
+  "env", "sudo", "doas", "nice", "nohup", "time", "command", "timeout", "gtimeout", "setsid", "stdbuf", "arch", "chroot", "npx", "pnpx", "bunx", "uv", "uvx", "poetry", "pipx", "docker",
   "podman", "kubectl", "exec", "dlx", "script", "watch", "caffeinate", "flock", "su", "runuser", "unshare", "nsenter", "ionice", "taskset",
 ]);
 const languageOf = (name: string): string => name.replace(/[\d.]+$/, "");
-const isInterpreter = (name: string): boolean => SHELLS.has(name) || Object.hasOwn(LANGUAGES, languageOf(name));
+const SHORT_NAMES = new Set(["at", "ed", "ex", "batch"]);
+const isInterpreter = (name: string): boolean =>
+  (ALWAYS.has(languageOf(name)) && !SHORT_NAMES.has(name)) || SHELLS.has(name) || Object.hasOwn(LANGUAGES, languageOf(name));
 
 function takesCode(args: ReadonlyArray<string>, options: Options): boolean {
   if (args.length === 1 && ONLY_INFORMS_RE.test(args[0]!)) return false;
@@ -99,7 +101,7 @@ export function runsUnreadCode(words: ReadonlyArray<string>): boolean {
   return [...places, ...later].some((at) => {
     const name = nameAt(at);
     const language = languageOf(name);
-    if (name === "uv") return words.slice(at).includes("-");
+    if (name === "uv" || name === "uvx") return words.slice(at).some((w) => w === "-" || (ADDRESS_RE.test(w) && words.includes("run", at)));
     if (ALWAYS.has(name) || ALWAYS.has(language)) return true;
     // `curl -K -` and `crontab -` read what to do from the pipe or from a file.
     if (name === "curl") return words.some((w) => /^-[a-zA-Z]*K|^--config/.test(w));
