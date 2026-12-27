@@ -750,6 +750,7 @@ describe("TLA+ Part A: Engine C Serialized Stop/Restore (A-2), Acquire-Close Gua
         targetLabel: "ATHENA",
         userName: "Alice",
         origin: "dev-iphone",
+        portKind: "remote",
       },
       () => {}
     );
@@ -766,7 +767,7 @@ describe("TLA+ Part A: Engine C Serialized Stop/Restore (A-2), Acquire-Close Gua
     await phoneOpenPromise;
     expect(currentInput).toBe("BlackHole 2ch");
     expect(currentOutput).toBe("BlackHole 16ch");
-    expect(controller.getActiveSession()?.sessionId).toBe("phone-s2");
+    expect(controller.getActiveSession()).toEqual({ sessionId: "phone-s2", origin: "dev-iphone", portKind: "remote" });
 
     await phoneEngine.closeAsync();
     expect(currentInput).toBe("External Microphone");

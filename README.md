@@ -6,6 +6,7 @@ Backend daemon and schema package for orchestrating terminal-based AI coding age
 
 - **Effect-based Node.js backend (`@desk-v2/server`, `@desk-v2/schema`)**: Strongly typed HTTP and WebSocket API backed by SQLite state storage and schema-validated snapshots.
 - **Herdr terminal bridge**: Discovers live workspaces, tabs, and agent panes (`agy`, `claude`, `codex`), streams live terminal output, routes chat prompts and permission approvals, and supports one-tap workspace rollover.
+- **Gemini Live voice**: `voice.gemini` in `config.json` sets `voiceName` (Aoede, Zephyr, Puck, Kore, Fenrir, Leda, Orus or Charon) and `vad` (`startSensitivity` and `endSensitivity`: `low` or `high`; `prefixPaddingMs`; `silenceDurationMs`). A client may ask for another of these voices per call.
 - **Live Voice and CAM++ speaker gate**: Bidirectional audio bridge (`packages/audio-bridge`) with echo guarding, live pane tailing, and local ONNX CAM++ owner speaker verification (`bin/desk-voice-enroll`).
 - **Local admin and device pairing UI**: Minimal self-contained HTML admin page served strictly on `127.0.0.1` for generating one-time QR pairing codes, managing paired devices, and inspecting daemon health.
 - **ATHENA Fast Index**: Optional local SQLite FTS5 Markdown indexer (`scripts/athena-indexer.py`) with Darwin no-hydration guards (`setiopolicy_np`), bi-temporal fact tracking, and fail-closed privacy filtering.

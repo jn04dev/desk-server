@@ -13,6 +13,7 @@ import {
   resolveSecurityAndPrivacyConfig,
   type SecuritySettingsController,
 } from "./configPersistence.js";
+import { parseGeminiVoiceConfig, type GeminiVoiceConfig } from "./geminiVoiceConfig.js";
 import { debugCatch, refuseControlChars } from "./privacy.js";
 
 export {
@@ -57,14 +58,7 @@ export interface VoiceConfig {
   readonly idleResetS: number;
   readonly sampleRateIn: number;
   readonly sampleRateOut: number;
-  readonly gemini: {
-    readonly model: string;
-    readonly voiceName: string;
-    readonly apiKeyEnv: string;
-    readonly apiKeyFile: string | null;
-    readonly keychainService: string;
-    readonly wsUrl: string;
-  };
+  readonly gemini: GeminiVoiceConfig;
   readonly lanWorker: {
     readonly url: string;
     readonly ttsVoice: string;
@@ -162,7 +156,6 @@ export function defaultNativeCliConfig(): NativeCliVoiceConfig {
   };
 }
 
-const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const LAN_HOST_RE =
   /^(?:localhost|(?=[a-z0-9-]*[a-z])(?!0x[0-9a-f]+$)[a-z0-9][a-z0-9-]{0,62}|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:ts\.net|local))$/;
 
@@ -363,31 +356,7 @@ export function validateVoiceConfig(raw: unknown): Effect.Effect<VoiceConfig, Co
         throw new ConfigError({ key: "voice.sampleRateOut", message: "sampleRateOut must be 8000 to 48000" });
       }
 
-      const gRaw = (block.gemini ?? {}) as Record<string, unknown>;
-      if (typeof gRaw !== "object" || gRaw === null || Array.isArray(gRaw)) {
-        throw new ConfigError({ key: "voice.gemini", message: "voice.gemini must be an object" });
-      }
-      if ("api_key" in gRaw || "apiKey" in gRaw) {
-        throw new ConfigError({
-          key: "voice.gemini.api_key",
-          message: "literal api_key is not allowed in config.json; use env var, 0600 file, or Keychain",
-        });
-      }
-      const apiKeyEnv = String(gRaw.apiKeyEnv ?? gRaw.api_key_env ?? "GEMINI_API_KEY");
-      if (!ENV_NAME_RE.test(apiKeyEnv)) {
-        throw new ConfigError({ key: "voice.gemini.apiKeyEnv", message: "must be a valid env var name" });
-      }
-      const apiKeyFileRaw = gRaw.apiKeyFile ?? gRaw.api_key_file ?? null;
-      if (apiKeyFileRaw !== null && (typeof apiKeyFileRaw !== "string" || !apiKeyFileRaw.trim())) {
-        throw new ConfigError({ key: "voice.gemini.apiKeyFile", message: "must be a file path or null" });
-      }
-      const wsUrl = String(gRaw.wsUrl ?? gRaw.ws_url ?? DEFAULT_GEMINI_WS_URL);
-      if (!isSafeGeminiWsUrl(wsUrl)) {
-        throw new ConfigError({
-          key: "voice.gemini.wsUrl",
-          message: "voice.gemini.wsUrl must use wss:// (ws:// allowed only for loopback)",
-        });
-      }
+      const gemini = parseGeminiVoiceConfig(block.gemini);
 
       const lRaw = (block.lanWorker ?? block.lan_worker ?? {}) as Record<string, unknown>;
       if (typeof lRaw !== "object" || lRaw === null || Array.isArray(lRaw)) {
@@ -521,14 +490,7 @@ export function validateVoiceConfig(raw: unknown): Effect.Effect<VoiceConfig, Co
         idleResetS,
         sampleRateIn,
         sampleRateOut,
-        gemini: {
-          model: String(gRaw.model ?? DEFAULT_GEMINI_LIVE_MODEL).trim(),
-          voiceName: String(gRaw.voiceName ?? gRaw.voice_name ?? "Aoede").trim(),
-          apiKeyEnv,
-          apiKeyFile: typeof apiKeyFileRaw === "string" ? apiKeyFileRaw.trim() : null,
-          keychainService: String(gRaw.keychainService ?? "desk-voice-gemini").trim(),
-          wsUrl,
-        },
+        gemini,
         lanWorker: {
           url: lanUrl,
           ttsVoice: String(lRaw.ttsVoice ?? lRaw.tts_voice ?? "af_heart").trim(),
