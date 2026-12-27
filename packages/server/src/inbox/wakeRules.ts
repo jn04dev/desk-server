@@ -11,6 +11,7 @@ export interface InboxFleet {
 /** The state of a Space when it was settled. It wakes when something is new compared with this. */
 export const SettleBaseline = Schema.Struct({
   working: Schema.Boolean,
+  blocked: Schema.Boolean,
   blockedSince: Schema.NullOr(Schema.String),
   finishedAt: Schema.NullOr(Schema.String),
   outputId: Schema.NullOr(Schema.String),
@@ -46,6 +47,7 @@ const promptIds = (space: Space, fleet: InboxFleet): string[] =>
 export function settleBaseline(space: Space, fleet: InboxFleet): SettleBaseline {
   return {
     working: isWorking(space),
+    blocked: isBlocked(space),
     blockedSince: isBlocked(space) ? space.blockedSince ?? null : null,
     finishedAt: space.lastFinishedAt ?? null,
     outputId: newestOutput(space)?.id ?? null,
@@ -63,7 +65,8 @@ export function wakeReason(
 ): WakeReason | null {
   if (promptIds(space, fleet).some((id) => !before.promptIds.includes(id))) return "prompt";
   if (openDecisionIds(space, fleet).some((id) => !before.decisionIds.includes(id))) return "decision";
-  if (isBlocked(space) && (space.blockedSince ?? null) !== before.blockedSince) return "blocked";
+  // Herdr does not always say since when.
+  if (isBlocked(space) && (!before.blocked || (space.blockedSince ?? null) !== before.blockedSince)) return "blocked";
   const finishedAt = space.lastFinishedAt ?? null;
   if (finishedAt !== null && finishedAt !== before.finishedAt) return "finished";
   const working = isWorking(space);

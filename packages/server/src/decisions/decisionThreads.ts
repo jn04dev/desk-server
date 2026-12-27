@@ -199,17 +199,18 @@ export function createDecisionThreads(opts: {
     }
     // Read the row only now: the draft may have changed while the message was on its way.
     const row = rowOf(decision.id);
+    const local = isLocalRecord(decision) || isSpacePrivateForRemote(space);
     const message: DecisionMessage = {
       id: requestId,
       from: "person",
       text: req.text,
       at: new Date(sentAt).toISOString(),
-      local: isLocalRecord(decision) || isSpacePrivateForRemote(space),
+      local,
     };
     const sentDraft = row.draft?.text.trim() === req.text.trim();
     candidates.delete(decision.id);
     save({
-      ...(sentDraft ? withDraft(row, "", "desk-server", false) : row),
+      ...(sentDraft ? withDraft(row, "", "desk-server", local) : row),
       messages: withMessage(row, message),
       awaiting: { paneId: pane.paneId, sentAt, lastReplyId },
     });

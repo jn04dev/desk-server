@@ -1,6 +1,8 @@
+import { Effect } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CalendarResponse, SpaceInboxResponse } from "@desk-v2/schema";
-import { decision } from "./support/inboxKit.js";
+import { isDecisionPrivateForRemote } from "@desk-v2/server";
+import { decision, pane, space } from "./support/inboxKit.js";
 import { startDesk, type Cleanup } from "./support/deskOverHerdr.js";
 
 const cleanup: Cleanup = [];
@@ -148,6 +150,30 @@ describe("decision thread routes", () => {
     expect((await desk.shown("remote")).decisionThreads).toEqual([]);
     expect((await desk.post("remote", "/api/decisions/J-1/steer", { text: "x", requestId: "r-4" })).status).toBe(404);
     expect(desk.calls()).not.toContain("About decision");
+  });
+
+  it("treats a decision as private when its agent is retired in a private Space, or when no live Space has it", () => {
+    const hidden = isDecisionPrivateForRemote;
+    const card = decision("J-1", { spaceKey: "old-name", paneId: "w1:p1" });
+    const retired = (local: boolean) => space({ panes: [pane({ role: "retired", local })] });
+    expect(hidden(card, [retired(true)])).toBe(true);
+    expect(hidden(card, [retired(false)])).toBe(false);
+    expect(hidden(card, [space({ workspaceId: "w2" })])).toBe(true);
+  });
+
+  it("keeps the thread from a locked phone when the Space turned private while its message was on the way", async () => {
+    const desk = await start();
+    await desk.post("local", "/api/decisions/J-1/draft", { text: "public draft", clientId: "mac" });
+    const { sendPrompt } = desk.herdr;
+    desk.herdr.sendPrompt = (...args) =>
+      Effect.tap(sendPrompt(...args), () =>
+        Effect.promise(async () => {
+          desk.writeFleet({ cwd: desk.sealed, status: "idle" });
+          await desk.refresh();
+        })
+      );
+    const sending = desk.post("remote", "/api/decisions/J-1/steer", { text: "Why?", requestId: "r-5" });
+    expect(await json(sending)).toEqual({ ok: true });
   });
 
   it("does not show a draft from the private time of a Space that is public again", async () => {

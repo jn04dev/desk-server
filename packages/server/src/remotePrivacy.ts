@@ -34,7 +34,6 @@ import {
   scrubLinearError,
   scrubLinearName,
 } from "./adapters/linearRoadmapParser.js";
-import { resolveDecisionPane } from "./adapters/askJake.js";
 import { redactDecisionThreadsForRemote } from "./decisions/redaction.js";
 import { redactInboxForRemote } from "./inbox/redaction.js";
 import { hideCredentials, isLocalRecord, summarizePlainEnglish } from "./privacy.js";
@@ -63,12 +62,15 @@ export function isSpacePrivateForRemote(space: Space | null | undefined): boolea
   return space.local || space.panes.some((p) => p.local);
 }
 
-/** Private by its own mark, by the Space it names, or by the Space of the agent that gets its messages. */
+/**
+ * Private by its own mark, by the Space it names or by the Space of the agent that asked, a retired one
+ * included. A decision that no live Space has counts as private, as nobody can tell any more.
+ */
 export function isDecisionPrivateForRemote(decision: DecisionCard, spaces: ReadonlyArray<Space>): boolean {
-  if (isLocalRecord(decision)) return true;
-  if (spaces.some((s) => s.spaceKey === decision.spaceKey && isSpacePrivateForRemote(s))) return true;
-  const target = resolveDecisionPane(decision, spaces, { evenBlocked: true });
-  return target !== null && isSpacePrivateForRemote(target.space);
+  const owners = spaces.filter(
+    (s) => s.spaceKey === decision.spaceKey || s.panes.some((p) => p.paneId === decision.paneId)
+  );
+  return isLocalRecord(decision) || owners.length === 0 || owners.some(isSpacePrivateForRemote);
 }
 
 function buildSafeRemoteSummary(space: Space, safeFeed: ReadonlyArray<FeedItem>, openDecisions: number): string {

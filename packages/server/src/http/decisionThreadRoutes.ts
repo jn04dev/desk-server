@@ -37,16 +37,21 @@ export function registerDecisionThreadRoutes(
   const refuse = (c: Context, status: 400 | 403 | 404 | 409 | 413 | 500 | 502, error: string) =>
     c.json({ ok: false, error } satisfies DecisionThreadResponse, status);
 
+  const maySee = (decision: DecisionCard, caller: CallerAccess): boolean =>
+    caller.isUnlocked() || !isDecisionPrivateForRemote(decision, getSnapshot().spaces);
+
   /** The open decision, or null when there is none that this caller may see. */
   const openDecision = (id: string, caller: CallerAccess): DecisionCard | null => {
-    const { decisions, spaces } = getSnapshot();
-    const decision = decisions.find((d) => d.id === id && d.status === "open");
+    const decision = getSnapshot().decisions.find((d) => d.id === id && d.status === "open");
     if (!decision) return null;
-    return !caller.isUnlocked() && isDecisionPrivateForRemote(decision, spaces) ? null : decision;
+    return maySee(decision, caller) ? decision : null;
   };
 
+  /** Looks at the caller again, as a message can be on its way for a while. */
   const answer = (c: Context, decision: DecisionCard, caller: CallerAccess, uncertain = false) => {
-    const thread = redactDecisionThreadsForRemote(threads.getThreads([decision]), new Set([decision.id]), caller.isUnlocked())?.[0];
+    const visible = new Set(caller.isPaired() && maySee(decision, caller) ? [decision.id] : []);
+    const all = threads.getThreads([decision]).filter((t) => visible.has(t.decisionId));
+    const thread = redactDecisionThreadsForRemote(all, visible, caller.isUnlocked())?.[0];
     const res: DecisionThreadResponse = { ok: true, ...(thread ? { thread } : {}), ...(uncertain ? { uncertain } : {}) };
     c.header("Cache-Control", "private, no-store");
     return c.json(res);

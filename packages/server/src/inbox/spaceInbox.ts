@@ -108,9 +108,9 @@ export function createSpaceInbox(opts: {
 
   /** A Space that was sealed later hides its history too, also after it is closed and cannot be asked any more. */
   const sealEntries = (workspaceId: string): void => {
-    for (const entry of calendar.list()) {
-      if (entry.workspaceId === workspaceId && !entry.local) calendar.put(entry.id, { ...entry, local: true });
-    }
+    const open = calendar.list().filter((entry) => entry.workspaceId === workspaceId && !entry.local);
+    for (const entry of open) calendar.put(entry.id, { ...entry, local: true });
+    if (open.length > 0) calendarChanged();
   };
 
   const sameDay = (iso: string, ms: number): boolean => new Date(iso).toDateString() === new Date(ms).toDateString();

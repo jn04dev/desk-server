@@ -63,6 +63,12 @@ describe("settle and wake", () => {
     expect(settled(blocked, open).wakes(blocked, { ...open, decisions: [decision("J-1", { status: "answered" })] })).toBe(false);
   });
 
+  it("wakes when it starts to wait and nobody knows since when", () => {
+    const waiting = space({ status: "waiting", blockedCount: 1, blockedSince: null });
+    expect(settled(space()).wakes(waiting)).toBe(true);
+    expect(settled(waiting).wakes(waiting)).toBe(false);
+  });
+
   it("does not take a moved time stamp or a late reply for new output", () => {
     const { wakes } = settled(space({ feed: [row("a", T0 - 1000)] }));
     expect(wakes(space({ feed: [row("a", T0 + 9000)] }))).toBe(false);
@@ -179,8 +185,15 @@ describe("the calendar", () => {
   it("seals the older entries of a Space that turns private later", () => {
     const k = makeInbox();
     const { entry } = k.inbox.settle(space(), "finished", fleet([space()]));
-    k.inbox.observe(fleet([space({ panes: [pane({ local: true })] })]));
+    const { calendarRevision } = k.inbox.getSummary();
+    const sealed = fleet([space({ panes: [pane({ local: true })] })]);
+    k.inbox.observe(sealed);
     expect(k.restart().getCalendarEntry(entry.id)?.local).toBe(true);
+    // An open calendar loads again, once.
+    const after = k.inbox.getSummary().calendarRevision;
+    expect(after).toBeGreaterThan(calendarRevision);
+    k.inbox.observe(sealed);
+    expect(k.inbox.getSummary().calendarRevision).toBe(after);
   });
 
   it("keeps a sealed entry sealed when the Space is public again on the same day", () => {
