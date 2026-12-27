@@ -2,7 +2,6 @@ import crypto from "node:crypto";
 import { Effect } from "effect";
 import type WebSocket from "ws";
 import {
-  parseGeminiLiveVoice,
   TICKET_PREFIX,
   VOICE_DIRECT_CAPABILITY,
   VOICE_SUBPROTOCOL,
@@ -12,6 +11,7 @@ import {
   type VoiceMode,
 } from "@desk-v2/schema";
 import { defaultNativeCliConfig, type VoiceConfig } from "../config.js";
+import { parseGeminiCallChoice } from "../geminiVoiceConfig.js";
 import { WS_DEVICE_REVOKED, type WsLiveCheck } from "../security/wsLiveCheck.js";
 import { isSpacePrivateForRemote } from "../remotePrivacy.js";
 import { timingSafeEqualHex, type PortKind } from "../security/guard.js";
@@ -50,6 +50,7 @@ import {
 } from "./voiceSession.js";
 import type { StaleAgyGuardApi } from "./staleAgyGuard.js";
 import { voiceRejection } from "./voiceErrors.js";
+import type { VoiceSpaceDeps } from "./voiceSpaceLink.js";
 import type { SpeakerGateController } from "./speakerVerifier.js";
 
 const TICKET_TTL_MS = 30_000;
@@ -99,6 +100,7 @@ export function makeVoiceService(opts: {
   nativeCliDeps?: NativeCliExecDeps;
   staleAgyGuard?: StaleAgyGuardApi;
   speakerGate?: SpeakerGateController;
+  spaceDeps?: VoiceSpaceDeps;
   clock?: () => number;
 }): VoiceServiceApi {
   const clock = opts.clock ?? Date.now;
@@ -302,8 +304,10 @@ export function makeVoiceService(opts: {
           });
           return { ...voiceRejection.voiceUnavailable() };
         }
-        const voiceName = opts.cfg.engine === "gemini_live" && body.voiceName != null ? parseGeminiLiveVoice(body.voiceName) : undefined;
-        if (voiceName === null) return { ...voiceRejection.unknownVoiceName() };
+        const asked = parseGeminiCallChoice(opts.cfg.engine === "gemini_live" ? body : {});
+        if (!asked.ok) {
+          return { ...(asked.field === "voiceName" ? voiceRejection.unknownVoiceName() : voiceRejection.unknownSpeakingRate()) };
+        }
         const resumeOf = typeof body.resumeSessionId === "string" && body.resumeSessionId ? body.resumeSessionId : null;
         if (resumeOf) await endLostSession(resumeOf, origin, portKind);
         prune();
@@ -450,7 +454,7 @@ export function makeVoiceService(opts: {
           takeover,
           sessionId,
           ...(resumeOf ? { resumeOf } : {}),
-          ...(voiceName ? { voiceName } : {}),
+          gemini: asked.choice,
           ...(safeClientMeta ? { clientMeta: safeClientMeta } : {}),
           ...(safeRequestedCaps.length > 0 ? { requestedCapabilities: safeRequestedCaps } : {}),
         });
@@ -466,7 +470,7 @@ export function makeVoiceService(opts: {
             targetPaneId: target?.paneId ?? null,
             takeover,
             ...(resumeOf ? { resumed: true } : {}),
-            ...(voiceName ? { voiceName } : {}),
+            ...asked.choice,
             ...(negotiatedCaps.length > 0 ? { capabilities: negotiatedCaps } : {}),
             ...(safeClientMeta ?? {}),
           },
@@ -677,9 +681,8 @@ export function makeVoiceService(opts: {
         ticket,
         wsClientMeta: sanitizeVoiceClientMeta(wsClientMeta),
         wsRequestedCapabilities: parseVoiceCapabilities(wsRequestedCapabilities),
-        cfg: ticket.voiceName
-          ? { ...opts.cfg, gemini: { ...opts.cfg.gemini, voiceName: ticket.voiceName } }
-          : opts.cfg,
+        cfg: { ...opts.cfg, gemini: { ...opts.cfg.gemini, ...ticket.gemini } },
+        spaceDeps: opts.spaceDeps,
         userName: opts.userName,
         clock,
         isStopping: () => stopping,

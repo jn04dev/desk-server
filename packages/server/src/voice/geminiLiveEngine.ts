@@ -1,7 +1,9 @@
 import WebSocket from "ws";
 import {
   DEFAULT_GEMINI_LIVE_VOICE,
+  DEFAULT_GEMINI_SPEAKING_RATE,
   GEMINI_LIVE_VOICES,
+  GEMINI_SPEAKING_RATES,
   MAX_SAMPLE_RATE,
   MIN_SAMPLE_RATE,
   type VoiceDtxReason,
@@ -18,6 +20,7 @@ import {
 import { DEFAULT_GEMINI_VAD } from "../geminiVoiceConfig.js";
 import { hideCredentials, sanitizeForDisplay } from "../privacy.js";
 import type { EngineEvent, VoiceEngine, VoiceEngineContext, VoiceEngineStats } from "./engines.js";
+import { buildGeminiInstruction } from "./geminiInstruction.js";
 import { TurnPlayout, type TurnStamp } from "./turnPlayout.js";
 
 export function deskToolDeclarations() {
@@ -46,6 +49,30 @@ export function deskToolDeclarations() {
           yes: { type: "BOOLEAN", description: "True to propose recording the yesDefault." },
         },
         required: ["decision_id"],
+      },
+    },
+    {
+      name: "dispatch_work",
+      description:
+        "Hand a task the owner asked for to the live agent of a Space: edits, tests, builds, deploys, research. Returns at once; the agent works on by itself.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          task: { type: "STRING", description: "The complete task in plain words, with every detail the owner gave." },
+          space: { type: "STRING", description: "Name of the Space, from list_spaces. Leave out for the active Space." },
+        },
+        required: ["task"],
+      },
+    },
+    {
+      name: "check_space_status",
+      description:
+        "See what the agent of a Space is doing: its state (idle, working, blocked or done), its newest messages and the end of its terminal.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          space: { type: "STRING", description: "Name of the Space, from list_spaces. Leave out for the active Space." },
+        },
       },
     },
     {
@@ -142,6 +169,8 @@ export class GeminiLiveEngine implements VoiceEngine {
       hint: keyInfo.hint,
       voiceName: this.cfg.gemini.voiceName || DEFAULT_GEMINI_LIVE_VOICE,
       voices: [...GEMINI_LIVE_VOICES],
+      speakingRate: this.cfg.gemini.speakingRate ?? DEFAULT_GEMINI_SPEAKING_RATE,
+      speakingRates: [...GEMINI_SPEAKING_RATES],
     };
   }
 
@@ -266,12 +295,7 @@ export class GeminiLiveEngine implements VoiceEngine {
   }
 
   private setupPayload(ctx: VoiceEngineContext): Record<string, unknown> {
-    const { model, voiceName, vad = DEFAULT_GEMINI_VAD } = this.cfg.gemini;
-    const instruction =
-      `You are Desk Voice for ${ctx.userName || "the owner"}. ` +
-      `Active Space: ${ctx.targetLabel || "ATHENA"}. Keep spoken replies brief and clear. ` +
-      "Use send_chat to propose a message to the active Space (the owner confirms before delivery). " +
-      "Never record a decision directly; always call propose_decision so the owner can confirm.";
+    const { model, voiceName, speakingRate, vad = DEFAULT_GEMINI_VAD } = this.cfg.gemini;
     return {
       model: model.startsWith("models/") ? model : `models/${model}`,
       generationConfig: {
@@ -282,7 +306,7 @@ export class GeminiLiveEngine implements VoiceEngine {
           },
         },
       },
-      systemInstruction: { parts: [{ text: instruction }] },
+      systemInstruction: { parts: [{ text: buildGeminiInstruction(ctx, speakingRate) }] },
       tools: [{ functionDeclarations: deskToolDeclarations() }],
       realtimeInputConfig: {
         automaticActivityDetection: {
@@ -320,6 +344,7 @@ export class GeminiLiveEngine implements VoiceEngine {
     if (!sc || typeof sc !== "object") return;
     if (sc.interrupted) {
       this.playout.interrupted();
+      this.emit({ type: "turn_end" });
       this.emit({ type: "barge_in_ack" });
       this.emit({ type: "state", state: "listening" });
       return;
@@ -350,6 +375,8 @@ export class GeminiLiveEngine implements VoiceEngine {
     }
     // Gemini may hold back `turnComplete` until it thinks playback has ended; the audio is complete before that.
     if (sc.turnComplete || sc.generationComplete) this.playout.complete();
+    // Not at `generationComplete`: pieces of the transcript often arrive after it.
+    if (sc.turnComplete) this.emit({ type: "turn_end" });
   }
 
   /** False when the session dropped the chunk (`notifyOutboundAudioDropped`, called while it is emitted). */

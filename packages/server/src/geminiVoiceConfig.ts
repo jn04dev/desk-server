@@ -1,4 +1,13 @@
-import { DEFAULT_GEMINI_LIVE_VOICE, GEMINI_LIVE_VOICES, parseGeminiLiveVoice } from "@desk-v2/schema";
+import {
+  DEFAULT_GEMINI_LIVE_VOICE,
+  DEFAULT_GEMINI_SPEAKING_RATE,
+  GEMINI_LIVE_VOICES,
+  GEMINI_SPEAKING_RATES,
+  parseGeminiLiveVoice,
+  parseGeminiSpeakingRate,
+  type GeminiLiveVoice,
+  type GeminiSpeakingRate,
+} from "@desk-v2/schema";
 import { ConfigError, DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_WS_URL, isSafeGeminiWsUrl } from "./config.js";
 
 /** When Gemini decides that the user started and stopped speaking. */
@@ -17,6 +26,24 @@ export interface GeminiVoiceConfig {
   readonly keychainService: string;
   readonly wsUrl: string;
   readonly vad?: GeminiVadConfig;
+  readonly speakingRate?: GeminiSpeakingRate;
+}
+
+/** What one call asks for in place of the configured voice and speaking rate. */
+export interface GeminiCallChoice {
+  readonly voiceName?: GeminiLiveVoice;
+  readonly speakingRate?: GeminiSpeakingRate;
+}
+
+/** Reads the choice from a session request, or names the field whose value is not on its list. */
+export function parseGeminiCallChoice(
+  body: Record<string, unknown>
+): { readonly ok: true; readonly choice: GeminiCallChoice } | { readonly ok: false; readonly field: keyof GeminiCallChoice } {
+  const voiceName = body.voiceName == null ? undefined : parseGeminiLiveVoice(body.voiceName);
+  if (voiceName === null) return { ok: false, field: "voiceName" };
+  const speakingRate = body.speakingRate == null ? undefined : parseGeminiSpeakingRate(body.speakingRate);
+  if (speakingRate === null) return { ok: false, field: "speakingRate" };
+  return { ok: true, choice: { ...(voiceName ? { voiceName } : {}), ...(speakingRate ? { speakingRate } : {}) } };
 }
 
 /** Gemini's own default is high sensitivity, which takes speaker bleed for the user interrupting. */
@@ -91,6 +118,15 @@ export function parseGeminiVoiceConfig(raw: unknown): GeminiVoiceConfig {
       message: `voice.gemini.voiceName must be one of ${GEMINI_LIVE_VOICES.join(", ")}`,
     });
   }
+  const speakingRate = parseGeminiSpeakingRate(
+    block.speakingRate ?? block.speaking_rate ?? DEFAULT_GEMINI_SPEAKING_RATE
+  );
+  if (!speakingRate) {
+    throw new ConfigError({
+      key: "voice.gemini.speakingRate",
+      message: `voice.gemini.speakingRate must be one of ${GEMINI_SPEAKING_RATES.join(", ")}`,
+    });
+  }
   return {
     model: String(block.model ?? DEFAULT_GEMINI_LIVE_MODEL).trim(),
     voiceName,
@@ -99,5 +135,6 @@ export function parseGeminiVoiceConfig(raw: unknown): GeminiVoiceConfig {
     keychainService: String(block.keychainService ?? "desk-voice-gemini").trim(),
     wsUrl,
     vad: parseVad(block.vad ?? {}),
+    speakingRate,
   };
 }

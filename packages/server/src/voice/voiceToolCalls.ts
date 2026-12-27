@@ -5,6 +5,7 @@ import type { HerdrAdapterApi } from "../adapters/herdr.js";
 import type { PortKind } from "../security/guard.js";
 import type { EngineEvent } from "./engines.js";
 import { openDecisionsForVoiceModel, resolveSpaceTarget, type VoiceConfirmationBook } from "./voiceDiagnostics.js";
+import type { VoiceWorkTools } from "./voiceWorkTools.js";
 
 export interface VoiceToolCallContext {
   readonly ticket: { readonly portKind: PortKind; readonly origin: string; readonly sessionId: string };
@@ -17,6 +18,7 @@ export interface VoiceToolCallContext {
   readonly confirmBook: VoiceConfirmationBook;
   readonly listTargets: (excludeLocal?: boolean) => ReadonlyArray<{ spaceKey: string; label: string; paneId: string; isAthena: boolean }>;
   readonly emit: (ev: VoiceServerEvent) => void;
+  readonly work: VoiceWorkTools;
 }
 
 /** Runs a tool the voice model asked for and returns the result to hand back to it. */
@@ -78,6 +80,8 @@ export async function runVoiceToolCall(
     emit({ type: "confirm_decision", confirm: staged.confirm });
     return { ok: true, requiresConfirmation: true, confirmId: staged.confirm.confirmId };
   }
+  if (ev.name === "dispatch_work") return ctx.work.dispatchWork(ev.args, ev.callId, targetSpaceKey);
+  if (ev.name === "check_space_status") return ctx.work.checkSpaceStatus(ev.args, targetSpaceKey);
   if (ev.name === "list_spaces") return { ok: true, spaces: ctx.listTargets(excludeLocal) };
   if (ev.name === "read_queue") {
     return { ok: true, decisions: openDecisionsForVoiceModel(ctx.getSnapshot(), excludeLocal) };

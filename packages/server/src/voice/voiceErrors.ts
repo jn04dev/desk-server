@@ -165,4 +165,7 @@ export const voiceRejection = {
   unknownVoiceName(): VoiceRejection {
     return reject("unknown_voice_name", "That voice isn't available. Pick another voice in Settings, then try again.");
   },
+  unknownSpeakingRate(): VoiceRejection {
+    return reject("unknown_speaking_rate", "That speaking speed isn't available. Pick another one in Settings, then try again.");
+  },
 } as const;
