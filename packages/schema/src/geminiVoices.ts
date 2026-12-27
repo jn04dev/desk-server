@@ -18,3 +18,21 @@ export function parseGeminiLiveVoice(raw: unknown): GeminiLiveVoice | null {
   const wanted = raw.trim().toLowerCase();
   return GEMINI_LIVE_VOICES.find((v) => v.toLowerCase() === wanted) ?? null;
 }
+
+/**
+ * How fast Gemini Live talks. Gemini has no speed setting, and an unknown field in its setup closes the call
+ * with code 1007, so a preset is a sentence in the system instruction and never a setup field.
+ */
+export const GEMINI_SPEAKING_RATES = ["relaxed", "normal", "brisk", "fast"] as const;
+
+export const GeminiSpeakingRate = Schema.Literal(...GEMINI_SPEAKING_RATES);
+export type GeminiSpeakingRate = typeof GeminiSpeakingRate.Type;
+
+export const DEFAULT_GEMINI_SPEAKING_RATE: GeminiSpeakingRate = "normal";
+
+/** The preset `raw` names, ignoring case and outer spaces, or null. */
+export function parseGeminiSpeakingRate(raw: unknown): GeminiSpeakingRate | null {
+  if (typeof raw !== "string") return null;
+  const wanted = raw.trim().toLowerCase();
+  return GEMINI_SPEAKING_RATES.find((r) => r === wanted) ?? null;
+}

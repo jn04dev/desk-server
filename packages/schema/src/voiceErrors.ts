@@ -16,7 +16,8 @@ export const VoiceErrorCode = Schema.Literal(
   "pane_stopped",
   "pane_not_live",
   "voice_unavailable",
-  "unknown_voice_name"
+  "unknown_voice_name",
+  "unknown_speaking_rate"
 );
 export type VoiceErrorCode = typeof VoiceErrorCode.Type;
 

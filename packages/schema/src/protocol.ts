@@ -1,5 +1,6 @@
 import { Schema } from "effect";
 import { AgendaSummary } from "./agenda.js";
+import { AgentCompletionEvent } from "./completionEvents.js";
 import {
   ArtifactKind,
   ArtifactPreview,
@@ -551,6 +552,7 @@ export const VoiceServerEvent = Schema.Union(
   Schema.Struct({ type: Schema.Literal("speak_replies"), enabled: Schema.Boolean }),
   Schema.Struct({ type: Schema.Literal("echo_guard"), enabled: Schema.Boolean }),
   Schema.Struct({ type: Schema.Literal("pong"), id: Schema.optional(Schema.Number) }),
+  AgentCompletionEvent,
   Schema.Struct({
     type: Schema.Literal("error"),
     code: Schema.String,

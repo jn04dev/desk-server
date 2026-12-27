@@ -4,13 +4,14 @@ import WebSocket from "ws";
 import {
   packAudioFrame,
   unpackAudioFrame,
+  VOICE_COMPLETIONS_CAPABILITY,
   VOICE_DTX_CAPABILITY,
   type DeskSnapshot,
-  type GeminiLiveVoice,
   type VoiceMode,
   type VoiceServerEvent,
 } from "@desk-v2/schema";
 import type { VoiceConfig } from "../config.js";
+import type { GeminiCallChoice } from "../geminiVoiceConfig.js";
 import { formatForSpeech, hideCredentials, isLocalRecord, refuseControlChars, sanitizeForDisplay } from "../privacy.js";
 import { WS_STOPPING, type WsLiveCheck } from "../security/wsLiveCheck.js";
 import { isSpacePrivateForRemote } from "../remotePrivacy.js";
@@ -29,6 +30,8 @@ import {
   type VoiceDiagnosticsLogger,
 } from "./voiceDiagnostics.js";
 import { VoiceDtxMeter } from "./voiceDtxMeter.js";
+import { isVoiceFeedId } from "./voiceFeedLog.js";
+import { createVoiceSpaceLink, type VoiceSpaceDeps } from "./voiceSpaceLink.js";
 import { runVoiceToolCall } from "./voiceToolCalls.js";
 
 const FEED_POLL_MS = 1500;
@@ -50,7 +53,7 @@ export interface VoiceTicketRecord {
   readonly sessionId: string;
   /** The session this one replaces, after the client lost its connection. */
   readonly resumeOf?: string;
-  readonly voiceName?: GeminiLiveVoice;
+  readonly gemini?: GeminiCallChoice;
   readonly clientMeta?: VoiceClientMetadata;
   readonly requestedCapabilities?: ReadonlyArray<string>;
 }
@@ -79,6 +82,7 @@ export function attachVoiceWebSocketSession(opts: {
   readonly resolveConfirmation: (confirmId: string, approved: boolean, origin: string) => Promise<Record<string, unknown>>;
   readonly listTargets: (excludeLocal?: boolean) => ReadonlyArray<{ spaceKey: string; label: string; paneId: string; isAthena: boolean }>;
   readonly logger: VoiceDiagnosticsLogger;
+  readonly spaceDeps?: VoiceSpaceDeps;
   readonly onTargetChanged?: (sessionId: string, paneId: string | null) => void;
   readonly onRemoved: (sessionId: string) => void;
 }): AttachedVoiceSessionHandle {
@@ -120,6 +124,7 @@ export function attachVoiceWebSocketSession(opts: {
 
   const trackEngineClose = (prev: VoiceEngine | null): void => {
     if (!prev) return;
+    link.transcript.flush();
     if (prev.closeAsync) {
       const p = prev.closeAsync().catch(() => {});
       closingEngine = closingEngine ? closingEngine.then(() => p) : p;
@@ -198,6 +203,22 @@ export function attachVoiceWebSocketSession(opts: {
     return closed;
   };
 
+  const link = createVoiceSpaceLink({
+    deps: opts.spaceDeps ?? {},
+    sessionId: ticket.sessionId,
+    portKind: ticket.portKind,
+    getSnapshot: opts.getSnapshot,
+    herdr: opts.herdr,
+    clock,
+    emit: (ev) => void (endIfNotLive() || emitJson(ev)),
+    wantsCompletions: negotiatedCapabilities.includes(VOICE_COMPLETIONS_CAPABILITY),
+    announce: (text, spaceKey, label) => {
+      // `pollFeed` already reads out what the target Space's agent answers.
+      if (closed || !speakReplies || spaceKey === targetSpaceKey || engine?.name === "native_cli") return;
+      engine?.speakText(text, label);
+    },
+  });
+
   const onEngineEvent = (emittingEngine: VoiceEngine, ev: EngineEvent) => {
     if (closed) return;
     if (engine !== null && emittingEngine !== engine) return;
@@ -218,7 +239,12 @@ export function attachVoiceWebSocketSession(opts: {
       });
       return;
     }
+    if (ev.type === "turn_end") {
+      link.transcript.flush();
+      return;
+    }
     if (ev.type === "transcript") {
+      if (emittingEngine.name === "gemini_live") link.transcript.add(ev.role, ev.text, ev.final, targetSpaceKey);
       emitJson({ ...ev, text: sanitizeForDisplay(hideCredentials(ev.text)) });
       return;
     }
@@ -240,7 +266,7 @@ export function attachVoiceWebSocketSession(opts: {
   ) => {
     if (endIfNotLive()) return;
     const isCloud = emittingEngine.isCloud || cfg.engine === "gemini_live";
-    const result = await runVoiceToolCall(ev, { ...opts, isCloud, targetSpaceKey, targetPaneId, emit: emitJson });
+    const result = await runVoiceToolCall(ev, { ...opts, isCloud, targetSpaceKey, targetPaneId, emit: emitJson, work: link.work });
     emittingEngine.sendToolResult(ev.callId, ev.name, result);
   };
 
@@ -300,6 +326,7 @@ export function attachVoiceWebSocketSession(opts: {
             portKind: ticket.portKind,
             takeover: allowTakeover,
             echoGuardEnabled,
+            ...(eng.name === "gemini_live" ? { workspaceContext: link.context(targetSpaceKey) } : {}),
           },
           (ev) => onEngineEvent(eng, ev)
         );
@@ -410,7 +437,7 @@ export function attachVoiceWebSocketSession(opts: {
     if (!speakReplies) return;
     const suppressTts = engine.name === "native_cli";
     for (const item of seenFeed.takeNew(space)) {
-      if (item.role !== "assistant") continue;
+      if (item.role !== "assistant" || isVoiceFeedId(item.id)) continue;
       const isLocal = isLocalRecord(item) || space.local;
       if (isLocal && (engine.isCloud || ticket.portKind === "remote")) {
         const notice = `New private reply from ${space.label} is on screen.`;
@@ -444,6 +471,7 @@ export function attachVoiceWebSocketSession(opts: {
     if (cleanupPromise) return cleanupPromise;
     closed = true;
     clearInterval(feedTimer);
+    link.close();
     opts.onRemoved(ticket.sessionId);
     const eng = engine;
     engine = null;

@@ -16,6 +16,8 @@ export type EngineEvent =
   | { readonly type: "audio"; readonly pcm16: Uint8Array; readonly sampleRate: number }
   | { readonly type: "speak_fallback"; readonly text: string; readonly source?: string }
   | { readonly type: "tool_call"; readonly callId: string; readonly name: string; readonly args: Record<string, unknown> }
+  /** The model's turn is over or was cut off, so what both sides said in it is final. Not sent to the client. */
+  | { readonly type: "turn_end" }
   | { readonly type: "error"; readonly code: string; readonly message: string };
 
 export interface VoiceEngineContext {
@@ -29,6 +31,8 @@ export interface VoiceEngineContext {
   readonly portKind?: PortKind;
   readonly takeover?: boolean;
   readonly echoGuardEnabled?: boolean;
+  /** Recent public messages and workspace notes of the target Space (`voiceContext.ts`). Untrusted text. */
+  readonly workspaceContext?: string;
 }
 
 export interface VoiceEngineStats {

@@ -27,7 +27,9 @@ import { makeTokenLedger30dAdapter } from "./adapters/tokenLedger30d.js";
 import { startVaultBackupTimer } from "./adapters/vaultBackup.js";
 import { createAthenaIndexService } from "./athena/service.js";
 import { createDeskServer, type DeskServerHandle } from "./app.js";
+import { createCompletionWatcher } from "./events/completionWatcher.js";
 import { createFleetRefresh } from "./fleetRefresh.js";
+import { isPrivatePath } from "./privacy.js";
 import {
   createSecuritySettingsController,
   DEFAULT_LOCAL_LOCK_MODE,
@@ -118,6 +120,12 @@ export * from "./http/terminalWsHandler.js";
 export * from "./http/voiceSpeakerGateRoutes.js";
 export { TEXT_WS_PER_MESSAGE_DEFLATE_OPTIONS } from "./http/wsUpgrade.js";
 export * from "./geminiVoiceConfig.js";
+export * from "./events/completionWatcher.js";
+export * from "./http/completionRoutes.js";
+export * from "./voice/geminiInstruction.js";
+export * from "./voice/voiceContext.js";
+export * from "./voice/voiceFeedLog.js";
+export * from "./voice/voiceWorkTools.js";
 export * from "./voice/engines.js";
 export * from "./voice/turnPlayout.js";
 export * from "./voice/micGate.js";
@@ -327,6 +335,7 @@ export async function startDeskV2(
         logger: voiceLogger,
         onStateChanged: triggerLocalRefresh,
       });
+  const completions = createCompletionWatcher();
   const voice = makeVoiceService({
     cfg: cfg.voice,
     userName: cfg.userName,
@@ -337,6 +346,12 @@ export async function startDeskV2(
     store,
     staleAgyGuard,
     speakerGate,
+    spaceDeps: {
+      feedStateDir: useDemo ? undefined : cfg.stateDir,
+      completions,
+      isSealedPath: (p) => isPrivatePath(p, cfg.privacy),
+      deskWorkspaceLabel: cfg.deskWorkspaceLabel,
+    },
   });
   voiceRef = voice;
 
@@ -422,9 +437,11 @@ export async function startDeskV2(
       promptQueue,
       fleetRefresh,
       checklist,
+      completions,
       onSnapshot: (snap) => {
         remoteHandle?.pushExternalSnapshot(snap);
         herdrEvents?.onSnapshot(snap);
+        completions.observe(snap);
       },
       onDeviceRevoked: (deviceId) => {
         remoteHandle?.sweepRevokedSessions(deviceId);
@@ -508,9 +525,11 @@ export async function startDeskV2(
         promptQueue,
         fleetRefresh,
         checklist,
+        completions,
         onSnapshot: (snap) => {
           handle.pushExternalSnapshot(snap);
           herdrEvents?.onSnapshot(snap);
+          completions.observe(snap);
         },
       },
       {
