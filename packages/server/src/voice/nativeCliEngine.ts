@@ -274,7 +274,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       throw new Error(msg);
     }
 
-    const lockRes = await this.controller.acquire(ctx.sessionId, ctx.origin, () => this.closeAsync());
+    const lockRes = await this.controller.acquire(ctx.sessionId, ctx.origin, () => this.closeAsync(), ctx.portKind);
     if (!lockRes.ok) throw new Error(lockRes.error);
     // F-A2: If closeAsync() ran while waiting on acquire, release synchronously and abort without leaking `active`.
     if (this.closed) {

@@ -6,7 +6,9 @@ Backend daemon and schema package for orchestrating terminal-based AI coding age
 
 - **Effect-based Node.js backend (`@desk-v2/server`, `@desk-v2/schema`)**: Strongly typed HTTP and WebSocket API backed by SQLite state storage and schema-validated snapshots.
 - **Herdr terminal bridge**: Discovers live workspaces, tabs, and agent panes (`agy`, `claude`, `codex`), streams live terminal output, routes chat prompts and permission approvals, and supports one-tap workspace rollover.
-- **Deferred Approvals Queue**: Cancels a command prompt nobody answers within 5 minutes, keeps the exact command for a later one-tap or bulk approval, and lets the Space go on. See [docs/APPROVALS.md](docs/APPROVALS.md).
+- **Deferred Approvals Queue**: Cancels a command prompt nobody answers within 5 minutes, keeps the exact command for a later one-tap approval, and lets the Space go on. See [docs/APPROVALS.md](docs/APPROVALS.md).
+- **Gemini Live voice**: `voice.gemini` in `config.json` sets `voiceName` (Aoede, Zephyr, Puck, Kore, Fenrir, Leda, Orus or Charon) and `vad` (`startSensitivity` and `endSensitivity`: `low` or `high`; `prefixPaddingMs`; `silenceDurationMs`). `speakingRate` (`relaxed`, `normal`, `brisk` or `fast`) sets how fast it talks. A client may ask for another of these voices or rates per call. During a call Gemini can hand work to the agent of any public Space (`dispatch_work`) and look up how it is going (`check_space_status`). What was said is saved in the feed of the Space, never for a private one.
+- **Completion events**: `GET /api/events/completions` is a server-sent event stream (`event: completion`) that tells paired companions when an agent in a public Space finishes work. Missed events are not sent again after a reconnect.
 - **Live Voice and CAM++ speaker gate**: Bidirectional audio bridge (`packages/audio-bridge`) with echo guarding, live pane tailing, and local ONNX CAM++ owner speaker verification (`bin/desk-voice-enroll`).
 - **Local admin and device pairing UI**: Minimal self-contained HTML admin page served strictly on `127.0.0.1` for generating one-time QR pairing codes, managing paired devices, and inspecting daemon health.
 - **ATHENA Fast Index**: Optional local SQLite FTS5 Markdown indexer (`scripts/athena-indexer.py`) with Darwin no-hydration guards (`setiopolicy_np`), bi-temporal fact tracking, and fail-closed privacy filtering.
@@ -87,6 +89,7 @@ You can point `ATHENA_ENTITIES_JSON` at a local JSON file to customize vault fol
 - `packages/audio-bridge`: Swift CoreAudio loopback and capture bridge for macOS Live Voice.
 - `scripts/athena-indexer.py` & `scripts/athena_extract.py`: Incremental SQLite FTS5 Markdown indexer with privacy and secret filters.
 - `bin/desk-server` & `bin/desk-voice-enroll`: Daemon launcher and local CAM++ speaker enrollment CLI.
+- `bin/desk-server-pair` & `bin/desk-companion-sync`: Terminal pairing, and optional feed and Agenda sync with an always-on Linux host ([runbook](docs/headless-linux-pi.md)).
 
 ## Development and Testing
 

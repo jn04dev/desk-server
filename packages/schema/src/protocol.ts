@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 import { AgendaSummary } from "./agenda.js";
 import { ApprovalsSummary } from "./approvals.js";
+import { AgentCompletionEvent } from "./completionEvents.js";
 import {
   ArtifactKind,
   ArtifactPreview,
@@ -409,7 +410,8 @@ export const VoiceAudioTransport = Schema.Literal("direct", "tunnel");
 export type VoiceAudioTransport = typeof VoiceAudioTransport.Type;
 
 export const VoiceCommand = Schema.Union(
-  Schema.Struct({ type: Schema.Literal("ping") }),
+  // `id` comes back in the `pong`, so a client probing its link after a network change knows the answer is fresh.
+  Schema.Struct({ type: Schema.Literal("ping"), id: Schema.optional(Schema.Number) }),
   // Counts as activity for the idle reset (ping does not); sent by clients that upload no audio ("direct").
   Schema.Struct({ type: Schema.Literal("keepalive") }),
   Schema.Struct({ type: Schema.Literal("resume") }),
@@ -434,6 +436,9 @@ export const VoiceCommand = Schema.Union(
   Schema.Struct({
     type: Schema.Literal("playout_drained"),
     sessionId: Schema.optional(Schema.String),
+    // The newest pair the client got in a `speaking` state event; absent up to Desk 1.5.6.
+    turnId: Schema.optional(Schema.Number),
+    turnGen: Schema.optional(Schema.Number),
   }),
   Schema.Struct({
     type: Schema.Literal("set_target"),
@@ -485,6 +490,9 @@ export const VoiceServerEvent = Schema.Union(
     type: Schema.Literal("state"),
     state: VoiceStatus,
     detail: Schema.optional(Schema.String),
+    // Engine A, `speaking` only. `turnGen` moves on, after the last audio frame, when the turn's audio is complete.
+    turnId: Schema.optional(Schema.Number),
+    turnGen: Schema.optional(Schema.Number),
   }),
   Schema.Struct({
     type: Schema.Literal("level"),
@@ -544,7 +552,8 @@ export const VoiceServerEvent = Schema.Union(
   Schema.Struct({ type: Schema.Literal("mute"), muted: Schema.Boolean }),
   Schema.Struct({ type: Schema.Literal("speak_replies"), enabled: Schema.Boolean }),
   Schema.Struct({ type: Schema.Literal("echo_guard"), enabled: Schema.Boolean }),
-  Schema.Struct({ type: Schema.Literal("pong") }),
+  Schema.Struct({ type: Schema.Literal("pong"), id: Schema.optional(Schema.Number) }),
+  AgentCompletionEvent,
   Schema.Struct({
     type: Schema.Literal("error"),
     code: Schema.String,

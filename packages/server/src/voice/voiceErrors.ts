@@ -161,4 +161,11 @@ export const voiceRejection = {
       "Live Voice isn't available right now because voice is turned off or Desk is restarting. Please try again in a moment."
     );
   },
+  /** The name the client sent is not repeated: it is not on the list, so it could be anything. */
+  unknownVoiceName(): VoiceRejection {
+    return reject("unknown_voice_name", "That voice isn't available. Pick another voice in Settings, then try again.");
+  },
+  unknownSpeakingRate(): VoiceRejection {
+    return reject("unknown_speaking_rate", "That speaking speed isn't available. Pick another one in Settings, then try again.");
+  },
 } as const;

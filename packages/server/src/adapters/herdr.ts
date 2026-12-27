@@ -241,6 +241,7 @@ export function makeHerdrAdapter(opts: {
   let prevSpacesByKey = new Map<string, Space>();
   const runtimeState: HerdrRuntimeState = {
     livePaneIds: new Set<string>(),
+    shellPaneIds: new Set<string>(),
     blockedPermissionPaneIds: new Set<string>(),
     paneStateSeqs: new Map<string, string>(),
     lastLiveSnapshotAt: 0,
@@ -346,6 +347,7 @@ export function makeHerdrAdapter(opts: {
         if (raw._tag === "Left") {
           // Nothing may be written to a pane until Herdr has confirmed again that it is there.
           runtimeState.livePaneIds = new Set();
+          runtimeState.shellPaneIds = new Set();
           runtimeState.lastLiveSnapshotAt = 0;
           return {
             online: false,
@@ -408,6 +410,7 @@ export function makeHerdrAdapter(opts: {
         const paneSessionIds = new Map<string, string | null>();
         const paneStateSeqs = new Map<string, string>();
         const nextLivePanes = new Set<string>();
+        const nextShellPanes = new Set<string>();
         const activePermissionPaneIds = new Set<string>();
         const probedPromptPaneIds = new Set<string>();
         const permissions: PermissionPrompt[] = [];
@@ -446,7 +449,8 @@ export function makeHerdrAdapter(opts: {
             : typeof rawPane.cwd === "string"
             ? rawPane.cwd
             : null;
-          const agent = normalizeAgent(rawPane.agent ?? ag?.agent);
+          const rawAgent = rawPane.agent ?? ag?.agent;
+          const agent = normalizeAgent(rawAgent);
           const status = normalizeStatus(rawPane.agent_status ?? ag?.agent_status);
           const role = extractPaneRole(rawPane, ag);
           const isAthenaWs = (workspaceLabelById.get(workspaceId) ?? "").toUpperCase() === "ATHENA";
@@ -456,6 +460,8 @@ export function makeHerdrAdapter(opts: {
           });
           const title = sanitizeForDisplay(String(rawPane.title ?? ag?.title ?? ""));
           const retired = isRetiredPane({ role, title });
+          // Herdr names no agent at all for a bare shell; an unrecognised agent name is not one of these.
+          if ((agent === "shell" || !rawAgent) && !retired) nextShellPanes.add(paneId);
           if (agent !== "shell" && agent !== "unknown" && !retired) {
             nextLivePanes.add(paneId);
             if ((agent === "claude" || agent === "codex") && !deskWorkspaceIds.has(workspaceId)) {
@@ -744,6 +750,7 @@ export function makeHerdrAdapter(opts: {
           }
         }
         runtimeState.livePaneIds = nextLivePanes;
+        runtimeState.shellPaneIds = nextShellPanes;
         runtimeState.blockedPermissionPaneIds = activePermissionPaneIds;
         runtimeState.paneStateSeqs = paneStateSeqs;
         runtimeState.lastLiveSnapshotAt = Date.now();

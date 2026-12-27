@@ -39,6 +39,8 @@ import { registerArtifactRoutes } from "./http/artifactRoutes.js";
 import { registerAthenaRoutes } from "./http/athenaRoutes.js";
 import { registerAuditRoutes } from "./http/auditRoutes.js";
 import { registerAuthHandshakeRoutes } from "./http/authHandshakeRoutes.js";
+import type { CompletionWatcherApi } from "./events/completionWatcher.js";
+import { registerCompletionRoutes } from "./http/completionRoutes.js";
 import { createCompressionMiddleware } from "./http/compressionMiddleware.js";
 import { registerDeviceAuthRoutes } from "./http/deviceAuthRoutes.js";
 import { registerFilePreviewRoutes } from "./http/filePreviewRoutes.js";
@@ -122,6 +124,8 @@ export interface DeskServerDeps {
   readonly liveVoiceTailer?: LiveVoicePaneTailerApi;
   readonly linearRoadmap?: LinearRoadmapAdapterApi;
   readonly linearWrite?: LinearWriteAdapterApi;
+  /** Both listeners get the same one, fed from `onSnapshot`. */
+  readonly completions?: CompletionWatcherApi;
   readonly onSnapshot?: (snap: DeskSnapshot) => void;
   readonly onDeviceRevoked?: (deviceId: string) => void;
 }
@@ -635,6 +639,15 @@ export function createDeskServer(
     isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
       deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
   });
+
+  if (deps.completions) {
+    registerCompletionRoutes(app, {
+      portKind,
+      completions: deps.completions,
+      deviceLookup,
+      shutdown: shutdownController.signal,
+    });
+  }
 
   app.get("/api/voice", async (c) => {
     const authOrigin = String(c.get("authOrigin" as never) ?? "local");

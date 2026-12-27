@@ -571,6 +571,10 @@ export function redactSnapshotForRemote(
       isCloud: snap.voice.isCloud,
       audioOut: snap.voice.audioOut,
       hint: snap.voice.hint,
+      ...(snap.voice.voiceName !== undefined ? { voiceName: snap.voice.voiceName } : {}),
+      ...(snap.voice.voices !== undefined ? { voices: snap.voice.voices } : {}),
+      ...(snap.voice.speakingRate !== undefined ? { speakingRate: snap.voice.speakingRate } : {}),
+      ...(snap.voice.speakingRates !== undefined ? { speakingRates: snap.voice.speakingRates } : {}),
     },
     telemetry: redactTelemetryForRemote(snap.telemetry, privateSpaceKeys, allowLocalSpaces),
     ...(snap.reviewQueue !== undefined

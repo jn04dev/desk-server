@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# cost: one short-lived node process per call plus SSH to the companion, no daemon; review_by: 2027-05-18
+# desk-companion-sync: two-way feed and Agenda sync with an always-on companion host. Safe to symlink into ~/.local/bin.
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "${SOURCE}" ]]; do
+  DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+  SOURCE="$(readlink "${SOURCE}")"
+  [[ "${SOURCE}" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+ROOT="$(cd -P "$(dirname "${SOURCE}")/.." && pwd)"
+ENTRY="${ROOT}/packages/server/dist/companion/cli.js"
+
+if [[ ! -f "${ENTRY}" ]]; then
+  echo "desk-companion-sync: CLI build missing at ${ENTRY}; run 'pnpm build' first." >&2
+  exit 1
+fi
+
+# A non-interactive SSH session on macOS has no Homebrew on PATH.
+command -v node >/dev/null 2>&1 || PATH="${PATH}:/opt/homebrew/bin:/usr/local/bin"
+
+exec node "${ENTRY}" "$@"

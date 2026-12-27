@@ -11,6 +11,7 @@ import {
   type VoiceMode,
 } from "@desk-v2/schema";
 import { defaultNativeCliConfig, type VoiceConfig } from "../config.js";
+import { parseGeminiCallChoice } from "../geminiVoiceConfig.js";
 import { WS_DEVICE_REVOKED, type WsLiveCheck } from "../security/wsLiveCheck.js";
 import { isSpacePrivateForRemote } from "../remotePrivacy.js";
 import { timingSafeEqualHex, type PortKind } from "../security/guard.js";
@@ -49,6 +50,7 @@ import {
 } from "./voiceSession.js";
 import type { StaleAgyGuardApi } from "./staleAgyGuard.js";
 import { voiceRejection } from "./voiceErrors.js";
+import type { VoiceSpaceDeps } from "./voiceSpaceLink.js";
 import type { SpeakerGateController } from "./speakerVerifier.js";
 
 const TICKET_TTL_MS = 30_000;
@@ -98,6 +100,7 @@ export function makeVoiceService(opts: {
   nativeCliDeps?: NativeCliExecDeps;
   staleAgyGuard?: StaleAgyGuardApi;
   speakerGate?: SpeakerGateController;
+  spaceDeps?: VoiceSpaceDeps;
   clock?: () => number;
 }): VoiceServiceApi {
   const clock = opts.clock ?? Date.now;
@@ -234,6 +237,25 @@ export function makeVoiceService(opts: {
     await nativeController.forceCloseActive();
   };
 
+  /**
+   * Ends the call a client says it has lost, so that its reconnect does not find itself busy. A phone that
+   * leaves Wi-Fi sends no goodbye, and its session can look alive here for minutes. Only the device that owns
+   * the call can end it this way, and only by naming that exact session: a request that arrives late names a
+   * session that is already gone, and must not touch the one that replaced it.
+   */
+  const endLostSession = async (sessionId: string, origin: string, portKind: PortKind): Promise<void> => {
+    const session = sessions.get(sessionId);
+    if (session) {
+      if (session.origin !== origin || session.portKind !== portKind) return;
+      await session.closeAsync(1000, "resumed on a new connection");
+    }
+    // The server may have noticed the drop itself and be hanging up already: wait until the Mac is free again.
+    const native = nativeController.getActiveSession();
+    if (native?.sessionId === sessionId && native.origin === origin && native.portKind === portKind) {
+      await nativeController.forceCloseActive();
+    }
+  };
+
   return {
     async engineStatus() {
       return engineFactory(opts.cfg).status();
@@ -282,6 +304,12 @@ export function makeVoiceService(opts: {
           });
           return { ...voiceRejection.voiceUnavailable() };
         }
+        const asked = parseGeminiCallChoice(opts.cfg.engine === "gemini_live" ? body : {});
+        if (!asked.ok) {
+          return { ...(asked.field === "voiceName" ? voiceRejection.unknownVoiceName() : voiceRejection.unknownSpeakingRate()) };
+        }
+        const resumeOf = typeof body.resumeSessionId === "string" && body.resumeSessionId ? body.resumeSessionId : null;
+        if (resumeOf) await endLostSession(resumeOf, origin, portKind);
         prune();
         if (tickets.size >= MAX_TICKETS) {
           const oldest = [...tickets.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt)[0];
@@ -408,6 +436,13 @@ export function makeVoiceService(opts: {
         const ticket = crypto.randomBytes(24).toString("hex");
         const sessionId = crypto.randomBytes(8).toString("hex");
         const mode: VoiceMode = body.mode === "dictate" ? "dictate" : "live";
+        if (resumeOf) {
+          // The client gave up on its earlier tries at this reconnect: only the newest ticket may still open a call.
+          for (const [k, t] of [...tickets]) {
+            const replaced = t.sessionId === resumeOf || t.resumeOf === resumeOf;
+            if (replaced && t.origin === origin && t.portKind === portKind) tickets.delete(k);
+          }
+        }
         tickets.set(ticket, {
           portKind,
           origin,
@@ -418,6 +453,8 @@ export function makeVoiceService(opts: {
           speakReplies: body.speakReplies !== false,
           takeover,
           sessionId,
+          ...(resumeOf ? { resumeOf } : {}),
+          gemini: asked.choice,
           ...(safeClientMeta ? { clientMeta: safeClientMeta } : {}),
           ...(safeRequestedCaps.length > 0 ? { requestedCapabilities: safeRequestedCaps } : {}),
         });
@@ -432,6 +469,8 @@ export function makeVoiceService(opts: {
             mode,
             targetPaneId: target?.paneId ?? null,
             takeover,
+            ...(resumeOf ? { resumed: true } : {}),
+            ...asked.choice,
             ...(negotiatedCaps.length > 0 ? { capabilities: negotiatedCaps } : {}),
             ...(safeClientMeta ?? {}),
           },
@@ -446,6 +485,7 @@ export function makeVoiceService(opts: {
           audioTransport,
           target,
           idleResetS: opts.cfg.idleResetS,
+          ...(resumeOf ? { resumed: true } : {}),
           ...(negotiatedCaps.length > 0 ? { capabilities: negotiatedCaps } : {}),
         };
       }
@@ -641,7 +681,8 @@ export function makeVoiceService(opts: {
         ticket,
         wsClientMeta: sanitizeVoiceClientMeta(wsClientMeta),
         wsRequestedCapabilities: parseVoiceCapabilities(wsRequestedCapabilities),
-        cfg: opts.cfg,
+        cfg: { ...opts.cfg, gemini: { ...opts.cfg.gemini, ...ticket.gemini } },
+        spaceDeps: opts.spaceDeps,
         userName: opts.userName,
         clock,
         isStopping: () => stopping,
