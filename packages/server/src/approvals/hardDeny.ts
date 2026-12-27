@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { expandGroups, plainAddresses } from "./addresses.js";
-import { buildsText, changesShell, commandsIn, isUnreadable, runText, type RunText } from "./builtText.js";
+import { buildsText, changesShell, commandsIn, hidesNameInPattern, isUnreadable, runText, type RunText } from "./builtText.js";
 import { createLinkReader } from "./followLinks.js";
 import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
 import { commandName, joinLines, parseShell, withoutMessages } from "./shellCommands.js";
@@ -29,7 +29,7 @@ const WHOLE_FOLDER = "It would delete a whole protected folder.";
 const BUILT_TEXT =
   "Desk cannot read a part of it: words that another program writes while it runs, as with $(...), xargs or a pipe into a shell, or code for another program, as with python3 -c. Write it out, or put it in a script file.";
 const UNREADABLE =
-  "It uses shell syntax that Desk cannot read, such as a here-document or a bracket pattern. Write it in a simpler way, or put it in a script file.";
+  "It uses shell syntax that Desk cannot read, such as a here-document, a list in braces or a bracket pattern. Write it in a simpler way, or put it in a script file.";
 const UNKNOWN_VARIABLE =
   "It uses a variable that Desk cannot work out. A queued command gets no variables from its Space, so write the value out.";
 const GIT_ALIAS = "It gives git a command of its own (an alias), so Desk cannot see what git runs.";
@@ -322,6 +322,7 @@ export function hardDenyReason(input: string, ctx: HardDenyContext): string | nu
 function unreadReason(run: RunText, ctx: HardDenyContext): string | null {
   if (buildsText(run)) return BUILT_TEXT;
   if (isUnreadable(run)) return UNREADABLE;
+  if (hidesNameInPattern(run)) return "A file pattern hides which program it runs, or what that does. Write the name out.";
   if (changesShell(run)) return "It changes how the shell reads the rest of the command, as alias and setopt do.";
   const broken = brokenInWords(run);
   if (broken || run.words) return broken;

@@ -60,13 +60,14 @@ export function gitPrint(state: GitState): string {
 
 /**
  * Push address per remote. A remote that pushes to several places is left out, and so is every remote when a
- * setting can send a branch to one with another name: then `git push origin topic` can change `main`.
+ * setting can send a branch to one with another name, or more than the branch: then `git push origin topic` can
+ * change `main`, or publish a version tag.
  */
 export async function readPushRemotes(cwd: string): Promise<ReadonlyMap<string, string>> {
   const remotes = new Map<string, string>();
   const unclear = new Set<string>();
   // Ends with code 1 when there is no such setting.
-  const maps = await git(cwd, ["config", "--get-regexp", String.raw`^(remote\..*\.(push|mirror)|push\.default)$`]).catch(
+  const maps = await git(cwd, ["config", "--get-regexp", String.raw`^(remote\..*\.(push|mirror)|push\.(default|followtags|recursesubmodules))$`]).catch(
     (err: { code?: unknown }) => (err.code === 1 ? "" : "unknown")
   );
   if (maps.split("\n").some((line) => line && !/^push\.default (?:simple|current|nothing|matching)$/i.test(line))) return remotes;

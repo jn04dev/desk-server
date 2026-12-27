@@ -197,7 +197,7 @@ export function splitArgs(args: ReadonlyArray<string>): {
 
 export const SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish"]);
 /** Programs that run the text they are given. */
-export const RUNS_TEXT_RE = new RegExp(String.raw`(?<!\.)\b(?:eval|ssh|xargs|submodule\s+foreach|rebase\b[^;|&\n]*\s(?:--exec|-x)|${[...SHELLS].join("|")})\b`);
+export const RUNS_TEXT_RE = new RegExp(String.raw`(?<!\.)\b(?:eval|ssh|xargs|submodule\b[^\n]*\sforeach|rebase\b[^\n]*\s(?:--ex\w*|-[a-z]*x\S*)|${[...SHELLS].join("|")})\b`, "i");
 
 const MESSAGE_OPTIONS: Readonly<Record<string, RegExp>> = {
   git: /^(?:-a?m|--message)$/,
@@ -222,9 +222,12 @@ export function isInside(target: string, root: string): boolean {
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
-/** A command name, when it is a bare word or lives in a standard bin folder. Null for anything else. */
+/**
+ * A command name, when it is a bare word or lives in a standard bin folder. Null for anything else. In lower
+ * case, because on a Mac `GIT` and `/BIN/SH` run the same programs.
+ */
 export function commandName(word: string): string | null {
-  if (!word.includes("/")) return word;
-  const m = /^(?:\/usr)?(?:\/local)?\/s?bin\/([^/]+)$|^\/opt\/homebrew\/bin\/([^/]+)$/.exec(word);
+  if (!word.includes("/")) return word.toLowerCase();
+  const m = /^(?:\/usr)?(?:\/local)?\/s?bin\/([^/]+)$|^\/opt\/homebrew\/bin\/([^/]+)$/.exec(word.toLowerCase());
   return m ? m[1] ?? m[2] ?? null : null;
 }

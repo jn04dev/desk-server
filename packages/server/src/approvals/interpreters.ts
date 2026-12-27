@@ -49,14 +49,25 @@ const LANGUAGES: Readonly<Record<string, Options>> = {
   php: { alone: /^-[ln]$/, withValue: NONE_RE },
   osascript: { alone: NONE_RE, withValue: /^-l$/ },
 };
-const CODE_MODULE_RE = /^(?:code|codeop|timeit|trace|cProfile|profile|pdb|idlelib|IPython)\b/;
+/** Any other module can run code itself, as `timeit` and `asyncio` do. */
+const SAFE_MODULE_RE = /^(?:pytest|unittest|pip|venv|virtualenv|build|twine|black|ruff|isort|flake8|pylint|mypy|pyright|coverage|tox|nox|pre_commit|compileall|json\.tool|http\.server|uvicorn)$/;
+/** Code in an address: `deno run data:...`, `bun https://...`. */
+const ADDRESS_RE = /^(?:data|blob|https?|npm|jsr):/i;
 const CODE_TASKS = new Set(["eval", "repl", "exec", "-"]);
-const ONLY_INFORMS_RE = /^(?:--version|--help|-V|-h)$/;
+const ONLY_INFORMS_RE = /^(?:--version|--help)$/;
 /** They always run what they are given or what they read. */
 const ALWAYS = new Set([
   "xargs", "parallel", "at", "batch", "irb", "pry", "ipython", "bpython", "lua", "tclsh", "expect", "groovy", "jshell",
   "ghci", "gdb", "lldb", "ed", "ex",
 ]);
+
+/** Programs that start another one. */
+const WRAPPERS = new Set([
+  "timeout", "gtimeout", "setsid", "stdbuf", "arch", "chroot", "npx", "pnpx", "bunx", "uv", "uvx", "poetry", "pipx", "docker",
+  "podman", "kubectl", "exec", "dlx", "script", "watch", "caffeinate", "flock", "su", "runuser", "unshare", "nsenter", "ionice", "taskset",
+]);
+const languageOf = (name: string): string => name.replace(/[\d.]+$/, "");
+const isInterpreter = (name: string): boolean => SHELLS.has(name) || Object.hasOwn(LANGUAGES, languageOf(name));
 
 function takesCode(args: ReadonlyArray<string>, options: Options): boolean {
   if (args.length === 1 && ONLY_INFORMS_RE.test(args[0]!)) return false;
@@ -65,13 +76,13 @@ function takesCode(args: ReadonlyArray<string>, options: Options): boolean {
     const word = args[i]!;
     if (options.enough?.test(word)) {
       if (options === SHELL) return false;
-      if (options === LANGUAGES.python) return CODE_MODULE_RE.test(word.replace(/^-[a-zA-Z]*?m/, "") || (args[i + 1] ?? "code"));
+      if (options === LANGUAGES.python) return !SAFE_MODULE_RE.test(word.replace(/^-[a-zA-Z]*?m/, "") || (args[i + 1] ?? ""));
       enough = true;
     } else if (options.withValue.test(word)) {
       // `node --import data:text/javascript,...`
-      if (/^data:/i.test(args[++i] ?? "data:")) return true;
+      if (ADDRESS_RE.test(args[++i] ?? "data:")) return true;
     } else if (options.alone.test(word)) continue;
-    else if (options.tasks && !word.startsWith("-")) return CODE_TASKS.has(word) || args.includes("-", i);
+    else if (options.tasks && !word.startsWith("-")) return args.slice(i).some((w) => w === "-" || ADDRESS_RE.test(w)) || CODE_TASKS.has(word);
     else return /^[-+]/.test(word);
   }
   return !enough;
@@ -80,12 +91,15 @@ function takesCode(args: ReadonlyArray<string>, options: Options): boolean {
 /** Whether the command, or a program that it starts, runs code that Desk cannot read. */
 export function runsUnreadCode(words: ReadonlyArray<string>): boolean {
   if (words.some((w) => /^\/dev\/(?:stdin|fd\/)/.test(w))) return true;
-  // `find . -exec python3 -c '...'`
-  const started = words.findIndex((w) => /^-(?:exec|ok)(?:dir)?$/.test(w));
-  if (started >= 0 && runsUnreadCode(words.slice(started + 1))) return true;
-  return programPlaces(words).some((at) => {
-    const name = commandName(words[at]!) ?? words[at]!.split("/").pop()!;
-    const language = name.replace(/[\d.]+$/, "");
+  const nameAt = (at: number) => commandName(words[at]!) ?? words[at]!.split("/").pop()!.toLowerCase();
+  const places = programPlaces(words);
+  // `docker exec box sh`: only the wrapper knows which word is the program, so any later one can be.
+  const wrapper = places.find((at) => WRAPPERS.has(nameAt(at)));
+  const later = wrapper === undefined ? [] : words.flatMap((_, at) => (at > wrapper && isInterpreter(nameAt(at)) ? [at] : []));
+  return [...places, ...later].some((at) => {
+    const name = nameAt(at);
+    const language = languageOf(name);
+    if (name === "uv") return words.slice(at).includes("-");
     if (ALWAYS.has(name) || ALWAYS.has(language)) return true;
     // `curl -K -` and `crontab -` read what to do from the pipe or from a file.
     if (name === "curl") return words.some((w) => /^-[a-zA-Z]*K|^--config/.test(w));

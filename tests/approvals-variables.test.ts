@@ -156,6 +156,47 @@ describe("hard-deny rules and shell variables", () => {
     "ls\u00a0x > y",
     "echo $\"x\"",
     "echo $'a\\'b'",
+    "cat script | sh -h",
+    "cat script | dash -V",
+    "cat script | SH",
+    "cat script | /BIN/BASH",
+    "cat script | bash -c sh",
+    "cat script | bash -c python3",
+    "GIT push --force origin main",
+    "Python3 -c 'print(1)'",
+    "deno run data:text/javascript,x",
+    "bun run https://example.com/x.ts",
+    "python3 -m asyncio",
+    "cat script | uv run -",
+    "cat script | timeout 1.5 sh",
+    "cat script | docker exec -i box sh",
+    "cat script | kubectl exec -i pod -- bash",
+    "cat script | npx --yes tsx",
+    "git rebase -ix 'cat x | sh' HEAD~2",
+    "git rebase --exec='cat x | sh' HEAD~2",
+    "git rebase -x'cat x | sh' HEAD~2",
+    "git submodule --quiet foreach 'cat x | sh'",
+    "git bisect run python3 -c 1",
+    // A pattern or a list in the place of a name.
+    "/bin/r[m] -rf ~",
+    "sudo /bin/r? -rf dist",
+    "/usr/bin/gi[t] push --force origin main",
+    "git p* --force origin main",
+    "git push origin feature -*",
+    "supabase db p*",
+    "/usr/bin/securit? x",
+    "find . -exec /bin/r[m] -rf ~ +",
+    "{rm,-rf,~}",
+    "cat script | {sh,-s}",
+    "echo {1..3}",
+    "{ls;pwd}",
+    "for x in p*; do supabase db $x; done",
+    // Settings that load code.
+    "NODE_OPTIONS='--import data:text/javascript,x' node --test",
+    "NODE_OPTIONS='--max-old-space-size=1 --import data:text/javascript,x' node --test",
+    "DYLD_INSERT_LIBRARIES=x ls",
+    "GIT_SSH_COMMAND='sh x' git fetch",
+    "EDITOR='sh x' git commit",
     // Code for another program.
     "python3 -c 'print(1)'",
     "python3 -c 'import os; os.system(\"rm -rf \" + os.environ[\"HOME\"])'",
@@ -301,6 +342,15 @@ describe("hard-deny rules and shell variables", () => {
     "grep 'end$' notes.txt | sed 's/\\./x/'",
     "printf $'a\\tb\\n'",
     "python3 -W ignore tidy.py -c x",
+    "NODE_OPTIONS=--max-old-space-size=8192 pnpm build",
+    "NODE_OPTIONS='--max-old-space-size=8192' pnpm build",
+    "timeout 5 npx prettier --check 'src/**/*.ts'",
+    "git add src/*.ts && rm -f *.log > x",
+    "[ -d dist ] && ls dist > x",
+    "bash -c ls",
+    "bun add npm-run-all",
+    "docker run --rm node:22 pnpm test",
+    "gh api 'repos/{owner}/{repo}/pulls' > x",
     "uv run pytest | tail -5",
     "pnpm exec vitest run",
     "bun run build",
@@ -367,13 +417,13 @@ describe("hard-deny rules and shell variables", () => {
     for (const command of ["git checkout feature/x", "git checkout -b x", "git switch x", "git reset --soft HEAD~1", "git restore --staged a", "git clean -n", "git rm -r docs", "mv README.md READ.md", "mv README.md docs", "cp README.md docs", "mkdir x && mv README.md x"]) {
       expect([command, bulk(command)]).toEqual([command, true]);
     }
-    for (const command of ["git reset --hard", "git clean -fd", "git clean --force", "git restore .", "git restore -q .", "git restore -- --staged","git restore --staged --worktree a", "git checkout -- .", "git checkout .", "git checkout README.md", "git checkout HEAD a", "git checkout --theirs a", "git rm -rf docs", "mv README.md package.json", "cp README.md package.json", "mv src/APPROVALS.md docs", "mv docs/APPROVALS.md src/APPROVALS.md x", "mv README.md x && mv package.json x", "touch x && cp README.md x"]) {
+    for (const command of ["git reset --hard", "git clean -d", "git clean -fd", "git clean --force", "git restore .", "git restore -q .", "git restore -- --staged","git restore --staged --worktree a", "git checkout -- .", "git checkout .", "git checkout README.md", "git checkout HEAD a", "git checkout --theirs a", "git rm -rf docs", "mv README.md package.json", "cp README.md package.json", "mv src/APPROVALS.md docs", "mv docs/APPROVALS.md src/APPROVALS.md x", "mv README.md x && mv package.json x", "touch x && cp README.md x"]) {
       expect([command, bulk(command)]).toEqual([command, false]);
     }
   });
 
   it("calls database tools production, and says what a push of everything pushes", () => {
-    for (const command of ["dotnet ef database update", "mysqladmin create reporting", "npx knex migrate:latest", "rails db:drop"]) {
+    for (const command of ["dotnet ef database update", "mysqladmin create reporting", "sqlcmd -Q x", "duckdb a.duckdb x", "mysqlsh --sql -e x", "npx knex migrate:latest", "rails db:drop"]) {
       expect([command, classifyCommand(command, { cwd: home, homeDir: home, productionOwners: [] }).category]).toEqual([command, "production"]);
     }
     const say = (command: string) => describeCommand(command, { cwd: home, homeDir: home, category: "production" }).plainSummary;

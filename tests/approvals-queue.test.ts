@@ -210,7 +210,7 @@ describe("approving one command", () => {
 
 describe("what git settings and names can hide", () => {
   it("approves no push in bulk when a setting can send the branch somewhere else", async () => {
-    for (const setting of [["remote.origin.push", "refs/heads/topic:refs/heads/main"], ["push.default", "upstream"], ["remote.origin.mirror", "true"]]) {
+    for (const setting of [["remote.origin.push", "refs/heads/topic:refs/heads/main"], ["push.default", "upstream"], ["push.followTags", "true"], ["remote.origin.mirror", "true"]]) {
       const q = makeQueue(cleanup);
       expect((await q.queue("git push origin topic")).bulkEligible).toBe(true);
       git(q.repo, "config", setting[0]!, setting[1]!);

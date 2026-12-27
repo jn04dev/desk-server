@@ -129,6 +129,17 @@ export function readShell(text: string): string | null {
     } else if (ch === "#" && word === null) {
       const end = text.indexOf("\n", i);
       i = (end < 0 ? text.length : end) - 1;
+    } else if (ch === "{" || ch === "}") {
+      // The placeholder of `find -exec`, or the two ends of a group. Never a list: `{a,b}`, `{1..3}`.
+      if (ch === "{" && next === "}") {
+        add("{}", "{}");
+        i++;
+      } else {
+        const opens = ch === "{" && words.every((w) => BEFORE_COMMAND.has(w)) && /\s/.test(next);
+        const closes = ch === "}" && words.length === 0 && (!next || /[\s;|&)<>]/.test(next));
+        if (word !== null || !(opens || closes)) return null;
+        add(ch, ch);
+      }
     } else if (ch === "`" || ODD_CHAR_RE.test(ch)) {
       return null;
     } else if (word === null && ch === "=" && !/[=~\s]/.test(next)) {

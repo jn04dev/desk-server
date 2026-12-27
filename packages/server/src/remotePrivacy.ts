@@ -443,8 +443,8 @@ export function redactApprovalsForRemote(
   return {
     version: 1,
     openCount: items.filter((a) => a.status === "pending" || a.status === "stale").length,
+    // Without `truncated`: it would tell that there are more items, which can be private ones.
     items,
-    ...(approvals.truncated ? { truncated: true } : {}),
   };
 }
 

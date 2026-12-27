@@ -1,6 +1,6 @@
 import { runsUnreadCode } from "./interpreters.js";
 import { looseCommands } from "./looseShell.js";
-import { commandName, parseShell, RUNS_TEXT_RE, withoutMessages } from "./shellCommands.js";
+import { commandName, parseShell, RUNS_TEXT_RE, SHELLS, withoutMessages } from "./shellCommands.js";
 import { endsInTheOpen, readShell } from "./readShell.js";
 import { programPlaces } from "./shellVariables.js";
 
@@ -69,12 +69,24 @@ export function commandsIn({ text, words }: RunText): ReadonlyArray<ReadonlyArra
     return plain === null ? splitBoth(from) : split(plain);
   };
   const commands = [...(words ?? read(text))];
+  // `find . -exec rm {} +` and `git bisect run make`: the rest is a command of its own.
+  for (const command of [...commands]) {
+    const at = command.findIndex((w, i) => /^-(?:exec|ok)(?:dir)?$/.test(w) || (w === "run" && command[i - 1] === "bisect"));
+    if (at >= 0) commands.push(command.slice(at + 1));
+  }
   const bare = withoutQuotes(text);
   if (!RUNS_TEXT_RE.test(bare)) return commands;
   commands.push(...splitBoth(bare));
   // `bash -c '...'`: the script is one word here. This also visits the commands that it adds.
   for (const command of commands) {
-    for (const word of command) if (/\s/.test(word)) commands.push(...read(word));
+    const shell = command.findIndex((w) => SHELLS.has(commandName(w) ?? ""));
+    const script = shell < 0 ? -1 : command.findIndex((w, i) => i > shell && /^-[a-z]*c[a-z]*$/.test(w));
+    for (const [i, word] of command.entries()) {
+      // `git rebase --exec='...'`
+      const own = word.replace(/^(?:--ex\w*=|-[a-z]*x(?=[^a-z]))/, "");
+      // `bash -c sh`: a script can be a single word.
+      if (/\s/.test(word) || own !== word || (script >= 0 && i > script && command.length > 1)) commands.push(...read(own));
+    }
     // Too much to check counts as something that cannot be read.
     if (commands.length > MAX_COMMANDS) return [["xargs"]];
   }
@@ -90,6 +102,23 @@ export function isUnreadable(run: RunText): boolean {
   );
 }
 
+/** Whether a file pattern stands for the name of a program or of what it does: `/bin/r[m]`, `git p*`. */
+export function hidesNameInPattern(run: RunText): boolean {
+  // One bracket alone is no pattern: `[ -f x ]`.
+  const pattern = (word: string) => /[*?]|\[.+\]/.test(word);
+  return commandsIn(run).some((words) => {
+    if (programPlaces(words).some((at) => pattern(words[at]!))) return true;
+    return words.some((word, i) => {
+      const name = commandName(word);
+      const args = words.slice(i + 1);
+      if (name === "supabase" || name === "security") return args.some(pattern);
+      if (name !== "git") return false;
+      const sub = args.find((w, j) => !w.startsWith("-") && !/^-[cC]$/.test(args[j - 1] ?? ""));
+      return pattern(sub ?? "") || (args.includes("push") && args.some(pattern));
+    });
+  });
+}
+
 /** After these, a word can stand for another one: `alias -g F=--force`, `hash ls=/bin/rm`. */
 const CHANGES_SHELL = new Set([
   "alias", "hash", "setopt", "unsetopt", "shopt", "emulate", "enable", "disable", "autoload", "zmodload", "functions",
@@ -97,11 +126,14 @@ const CHANGES_SHELL = new Set([
 /** The same through a variable of the shell itself: `commands[ls]=/bin/rm`, `IFS=x`. */
 const SHELL_TABLE_RE = /\b(?:commands|functions|[gs]?aliases|options|builtins|nameddirs)(?:\[|\+?=)|\bIFS\+?=/;
 /** Settings that make a program run more than its own words say. */
-const PROGRAM_SETTING_RE = /\b(?:PYTHONINSPECT|PYTHONSTARTUP|BASH_ENV|ZDOTDIR|PERL5OPT|RUBYOPT|GIT_CONFIG\w*)\+?=/;
+const PROGRAM_SETTING_RE =
+  /\b(?:(?:BASH|DYLD|LD)_\w+|PERL5?(?:OPT|LIB|DB)|RUBY(?:OPT|LIB)|PYTHON(?!UNBUFFERED|DONTWRITEBYTECODE|PATH)\w+|NODE_(?!ENV\b)\w+|GIT_(?!TERMINAL_PROMPT\b|AUTHOR_|COMMITTER_)\w+|ZDOTDIR|EDITOR|VISUAL|PAGER)\+?=/;
+/** The one setting for Node that people use every day. */
+const NODE_MEMORY_RE = /\bNODE_OPTIONS=(["']?)--max[-_]old[-_]space[-_]size=\d+\1(?=[\s;]|$)/g;
 
 export function changesShell(run: RunText): boolean {
   const bare = run.text.replace(/["'\\]/g, "");
-  if (SHELL_TABLE_RE.test(bare) || PROGRAM_SETTING_RE.test(bare)) return true;
+  if (SHELL_TABLE_RE.test(bare) || PROGRAM_SETTING_RE.test(withoutQuotes(run.text.replace(NODE_MEMORY_RE, "")))) return true;
   return commandsIn(run).some((words) => programPlaces(words).some((at) => CHANGES_SHELL.has(words[at]!)));
 }
 

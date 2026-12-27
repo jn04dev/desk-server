@@ -79,7 +79,7 @@ export function fillVariables(command: string): ReadonlyArray<string> | null {
   const loop = next(FIRST_LOOP_RE);
   const list = loop?.[2]!.trim().split(/\s+/) ?? [];
   if (list.length > MAX_LOOP) return null;
-  if (!loop || !list.every((word) => /^[^$`("'\\{}]+$/.test(word))) {
+  if (!loop || !list.every((word) => /^[^$`("'\\{}*?[\]]+$/.test(word))) {
     const filled = fill(command);
     return filled === null ? null : [filled];
   }
@@ -114,7 +114,7 @@ export function readCodes(command: string): string | null {
 
 /** Words that can stand before the name of a program. */
 const BEFORE_NAME_RE =
-  /^(?:[a-z_]\w*\+?=.*|[{!-]|do|then|else|elif|if|while|until|sudo|doas|exec|command|builtin|env|time|nice|nohup|eval|xargs|caffeinate|noglob|nocorrect|repeat|g?timeout|setsid|stdbuf|arch|chroot|npx|pnpx|bunx|uvx?|poetry|pipx|npm|pnpm|yarn|docker|podman|kubectl|run|dlx|\d+[smhd]?)$/is;
+  /^(?:[a-z_]\w*\+?=.*|[{!-]|do|then|else|elif|if|while|until|sudo|doas|exec|command|builtin|env|time|nice|nohup|eval|xargs|caffeinate|noglob|nocorrect|repeat|g?timeout|setsid|stdbuf|arch|chroot|npx|pnpx|bunx|uvx?|poetry|pipx|npm|pnpm|yarn|docker|podman|kubectl|run|dlx|\d+(?:\.\d+)?[smhd]?)$/is;
 
 /** Where the name of a program can stand: `sudo`, `bob` and `rm` in `sudo -u bob rm x`. */
 export function programPlaces(words: ReadonlyArray<string>): ReadonlyArray<number> {
