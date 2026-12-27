@@ -13,7 +13,7 @@ import {
 } from "@desk-v2/schema";
 import { resolveDecisionPane } from "../adapters/askJake.js";
 import { isLocalRecord } from "../privacy.js";
-import { isDecisionPrivateForRemote, isSpacePrivateForRemote } from "../remotePrivacy.js";
+import { isDecisionThreadPrivateForRemote, isSpacePrivateForRemote } from "../remotePrivacy.js";
 import { createDocStore } from "../store/docStore.js";
 
 const FACTS_TTL_MS = 2 * 60 * 1000;
@@ -86,7 +86,7 @@ const isBusy = (pane: Pane): boolean => pane.status === "working" || pane.status
 
 /** By the decision itself, or by the Space of the agent that hears about it. */
 const isPrivateTalk = (decision: DecisionCard, target: Space, spaces: ReadonlyArray<Space>): boolean =>
-  isSpacePrivateForRemote(target) || isDecisionPrivateForRemote(decision, spaces);
+  isSpacePrivateForRemote(target) || isDecisionThreadPrivateForRemote(decision, spaces);
 
 function lastReply(space: Space, paneId: string): FeedItem | null {
   return space.feed.findLast((f) => f.role === "assistant" && f.paneId === paneId && f.text.trim() !== "") ?? null;

@@ -1,7 +1,7 @@
 import { Effect } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CalendarResponse, SpaceInboxResponse } from "@desk-v2/schema";
-import { isDecisionPrivateForRemote } from "@desk-v2/server";
+import { isDecisionThreadPrivateForRemote } from "@desk-v2/server";
 import { decision, pane, space } from "./support/inboxKit.js";
 import { startDesk, type Cleanup } from "./support/deskOverHerdr.js";
 
@@ -153,7 +153,7 @@ describe("decision thread routes", () => {
   });
 
   it("treats a decision as private when its agent is retired in a private Space, or when no live Space has it", () => {
-    const hidden = isDecisionPrivateForRemote;
+    const hidden = isDecisionThreadPrivateForRemote;
     const card = decision("J-1", { spaceKey: "old-name", paneId: "w1:p1" });
     const retired = (local: boolean) => space({ panes: [pane({ role: "retired", local })] });
     expect(hidden(card, [retired(true)])).toBe(true);

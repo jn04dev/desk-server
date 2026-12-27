@@ -29,6 +29,8 @@ Settling asks for an outcome: `finished`, `paused` or `dropped`. It writes one e
 - `messages`: what the person asked and what the agent answered. A message never answers the decision. The answer of the agent is taken from the Space when its pane is quiet.
 - `draft`: one unsent text per decision for all apps. The last writer wins and `revision` grows with every change, also when the draft is cleared. A decision that no live Space has counts as private. What is written while a decision is private is marked `local` and stays hidden from a locked remote device, also when the decision is public later. The same goes for every later draft of an app that could see that text.
 
+The card with the question follows almost the same rule. A locked remote device gets it without its text, and cannot answer it, when it is marked private, or when the Space it names or the Space of the agent that asked is private. The one difference: a decision of a closed Space stays visible and can be answered.
+
 ## API
 
 On both listeners, behind the usual `/api/*` checks. A locked remote device neither sees nor changes anything of a private Space.

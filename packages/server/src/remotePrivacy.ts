@@ -62,15 +62,24 @@ export function isSpacePrivateForRemote(space: Space | null | undefined): boolea
   return space.local || space.panes.some((p) => p.local);
 }
 
+/** The live Spaces of a decision: the one it names, and the one of the agent that asked, a retired one included. */
+const spacesOfDecision = (decision: DecisionCard, spaces: ReadonlyArray<Space>): ReadonlyArray<Space> =>
+  spaces.filter((s) => s.spaceKey === decision.spaceKey || s.panes.some((p) => p.paneId === decision.paneId));
+
 /**
- * Private by its own mark, by the Space it names or by the Space of the agent that asked, a retired one
- * included. A decision that no live Space has counts as private, as nobody can tell any more.
+ * The card itself, for seeing and for answering: private by its own mark or by one of its Spaces. A decision
+ * of a closed Space stays visible and can be answered (Jake, 2026-12-27).
  */
-export function isDecisionPrivateForRemote(decision: DecisionCard, spaces: ReadonlyArray<Space>): boolean {
-  const owners = spaces.filter(
-    (s) => s.spaceKey === decision.spaceKey || s.panes.some((p) => p.paneId === decision.paneId)
-  );
-  return isLocalRecord(decision) || owners.length === 0 || owners.some(isSpacePrivateForRemote);
+export function isDecisionCardPrivateForRemote(decision: DecisionCard, spaces: ReadonlyArray<Space>): boolean {
+  return isLocalRecord(decision) || spacesOfDecision(decision, spaces).some(isSpacePrivateForRemote);
+}
+
+/**
+ * The facts, messages and draft of a decision. Stricter than the card: when no live Space has the decision,
+ * nobody can tell any more, so they count as private.
+ */
+export function isDecisionThreadPrivateForRemote(decision: DecisionCard, spaces: ReadonlyArray<Space>): boolean {
+  return isDecisionCardPrivateForRemote(decision, spaces) || spacesOfDecision(decision, spaces).length === 0;
 }
 
 function buildSafeRemoteSummary(space: Space, safeFeed: ReadonlyArray<FeedItem>, openDecisions: number): string {
@@ -491,9 +500,7 @@ export function redactSnapshotForRemote(
 
   const redactedDecisions: DecisionCard[] = allowLocalSpaces
     ? [...snap.decisions]
-    : snap.decisions.map((d) =>
-        isLocalRecord(d) || localSpaceKeys.has(d.spaceKey) ? buildRedactedDecision(d) : d
-      );
+    : snap.decisions.map((d) => (isDecisionCardPrivateForRemote(d, snap.spaces) ? buildRedactedDecision(d) : d));
 
   const redactedPermissions: PermissionPrompt[] = allowLocalSpaces
     ? [...snap.permissions]
@@ -615,7 +622,7 @@ export function redactSnapshotForRemote(
       ? {
           decisionThreads: redactDecisionThreadsForRemote(
             snap.decisionThreads,
-            new Set(snap.decisions.filter((d) => !isDecisionPrivateForRemote(d, snap.spaces)).map((d) => d.id)),
+            new Set(snap.decisions.filter((d) => !isDecisionThreadPrivateForRemote(d, snap.spaces)).map((d) => d.id)),
             allowLocalSpaces
           ),
         }

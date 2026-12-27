@@ -12,7 +12,7 @@ import {
 import type { DecisionThreads } from "../decisions/decisionThreads.js";
 import { redactDecisionThreadsForRemote } from "../decisions/redaction.js";
 import { refuseControlChars } from "../privacy.js";
-import { isDecisionPrivateForRemote } from "../remotePrivacy.js";
+import { isDecisionThreadPrivateForRemote } from "../remotePrivacy.js";
 import { readJsonBounded } from "./agendaRoutes.js";
 import { readCaller, type CallerAccess, type CallerContext } from "./callerAccess.js";
 
@@ -38,7 +38,7 @@ export function registerDecisionThreadRoutes(
     c.json({ ok: false, error } satisfies DecisionThreadResponse, status);
 
   const maySee = (decision: DecisionCard, caller: CallerAccess): boolean =>
-    caller.isUnlocked() || !isDecisionPrivateForRemote(decision, getSnapshot().spaces);
+    caller.isUnlocked() || !isDecisionThreadPrivateForRemote(decision, getSnapshot().spaces);
 
   /** The open decision, or null when there is none that this caller may see. */
   const openDecision = (id: string, caller: CallerAccess): DecisionCard | null => {
@@ -111,7 +111,7 @@ export function registerDecisionThreadRoutes(
     },
     async (c, { text, clientId }, decision, caller) => {
       threads.saveDraft(decision.id, text, clientId, {
-        isPrivate: isDecisionPrivateForRemote(decision, getSnapshot().spaces),
+        isPrivate: isDecisionThreadPrivateForRemote(decision, getSnapshot().spaces),
         seesPrivateDrafts: caller.isUnlocked(),
       });
       publish();

@@ -170,6 +170,7 @@ esac
     calls,
     /** What the ask-jake queue holds; change it in place. */
     decisions,
+    reviewQueue,
     herdr,
     local,
     remote,
@@ -186,10 +187,10 @@ esac
     /** Lets the waits on an agent that got a prompt end. */
     agentReacts: () => fs.writeFileSync(file("reacted"), ""),
     setScreen: (text: string) => fs.writeFileSync(file("screen.txt"), text),
-    request: (port: "local" | "remote", method: string, route: string, body?: object) =>
+    request: (port: "local" | "remote", method: string, route: string, body?: object, extraHeaders: Record<string, string> = {}) =>
       fetch(`${baseUrl[port]}${route}`, {
         method,
-        headers: { "Content-Type": "application/json", ...headers(port) },
+        headers: { "Content-Type": "application/json", ...headers(port), ...extraHeaders },
         ...(body ? { body: JSON.stringify(body) } : {}),
       }),
     post: (port: "local" | "remote", route: string, body: object) =>
