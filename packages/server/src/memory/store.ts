@@ -55,7 +55,8 @@ const DDL = `
     sealed INTEGER NOT NULL DEFAULT 0, warm_evicted INTEGER NOT NULL DEFAULT 0,
     cold_path TEXT, cold_store TEXT, cold_bytes INTEGER NOT NULL DEFAULT 0,
     cold_source_size INTEGER NOT NULL DEFAULT 0, cold_source_mtime_ms INTEGER NOT NULL DEFAULT 0,
-    cold_pruned INTEGER NOT NULL DEFAULT 0
+    cold_pruned INTEGER NOT NULL DEFAULT 0,
+    unchecked INTEGER NOT NULL DEFAULT 0
   );
   CREATE TABLE IF NOT EXISTS chunks (
     id INTEGER PRIMARY KEY, doc_id TEXT NOT NULL, role TEXT NOT NULL, at TEXT NOT NULL, text TEXT NOT NULL
@@ -212,7 +213,7 @@ export function createMemoryStore(dbPath: string) {
     },
 
     finishRead(id: string, seen: { size: number; mtimeMs: number; inode: string }): void {
-      sql("UPDATE docs SET read_size = ?, read_mtime_ms = ?, read_inode = ? WHERE id = ?").run(
+      sql("UPDATE docs SET read_size = ?, read_mtime_ms = ?, read_inode = ?, unchecked = 0 WHERE id = ?").run(
         seen.size,
         seen.mtimeMs,
         seen.inode,
@@ -229,6 +230,17 @@ export function createMemoryStore(dbPath: string) {
              started_at = NULL, read_offset = 0 WHERE id = ?`
         ).run(id);
       });
+    },
+
+    /**
+     * The privacy rules changed: every session with a source is read again from the start, and is left
+     * out of search and the archive until it has been.
+     */
+    uncheckAll(): void {
+      sql(
+        `UPDATE docs SET read_offset = 0, read_size = 0, read_inode = '',
+           unchecked = source_present WHERE sealed = 0`
+      ).run();
     },
 
     evictText(id: string): void {
@@ -300,7 +312,7 @@ export function createMemoryStore(dbPath: string) {
          FROM (SELECT rowid, rank FROM chunks_fts WHERE chunks_fts MATCH ?) m
          JOIN chunks c ON c.id = m.rowid
          JOIN docs d ON d.id = c.doc_id
-         WHERE d.sealed = 0 AND (? IS NULL OR d.provider = ?)
+         WHERE d.sealed = 0 AND d.unchecked = 0 AND (? IS NULL OR d.provider = ?)
          GROUP BY c.doc_id ORDER BY best LIMIT ?`
       ).all(match, provider ?? null, provider ?? null, limit) as Row[];
       const snippet = sql(

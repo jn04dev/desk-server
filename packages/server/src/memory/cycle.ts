@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { MemorySettings } from "@desk-v2/schema";
-import { debugCatch, type PrivacyPathPolicy } from "../privacy.js";
+import { debugCatch, isPrivatePath, type PrivacyPathPolicy } from "../privacy.js";
 import { archiveRelPath, removeArchive, writeArchive } from "./archive.js";
 import { coldRootStatus, type ColdRootEnv } from "./coldRoot.js";
 import { readIntoIndex } from "./indexer.js";
@@ -76,6 +76,10 @@ async function indexStep(ctx: CycleContext, sources: ReadonlyArray<TranscriptSou
 function sealStep(ctx: CycleContext): void {
   const docs = ctx.store.listDocs();
   const sealed = new Set(docs.filter((d) => d.sealed).map((d) => `${d.provider}:${d.sessionId}`));
+  // Also sessions whose source is gone: a rule added later can seal their recorded folder.
+  for (const doc of docs) {
+    if (!doc.sealed && doc.cwd && isPrivatePath(doc.cwd, ctx.privacy)) sealed.add(`${doc.provider}:${doc.sessionId}`);
+  }
   const storeId = readyStoreId(ctx);
   const root = ctx.settings().coldRoot;
   for (const doc of docs) {

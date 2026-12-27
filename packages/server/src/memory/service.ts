@@ -16,6 +16,7 @@ import { coldRootStatus, isVolumeMounted, prepareColdRoot, type ColdRootEnv } fr
 import { COLD_STORE_META, coldBytes, readyStoreId, runCycle } from "./cycle.js";
 import { loadMemorySettings, MEGABYTE, saveMemorySettings } from "./settings.js";
 import { discoverTranscripts, type TranscriptSource } from "./sources.js";
+import { privacyFingerprint } from "./seal.js";
 import { createMemoryStore, ftsQuery, type MemoryDoc, type MemoryStore } from "./store.js";
 import { dueForArchive, hotTier, type Clock } from "./tiers.js";
 
@@ -52,6 +53,7 @@ export interface MemoryServiceApi {
 }
 
 const DISCOVERY_CACHE_MS = 30_000;
+const PRIVACY_META = "privacy_rules";
 const BACKLOG_DELAY_MS = 30_000;
 
 export function createMemoryService(opts: MemoryServiceOptions): MemoryServiceApi {
@@ -80,7 +82,17 @@ export function createMemoryService(opts: MemoryServiceOptions): MemoryServiceAp
   let discovered: { at: number; sources: TranscriptSource[] } | null = null;
 
   /** Opened on first need: an engine that was never turned on leaves no database behind. */
-  const openStore = (): MemoryStore => (db ??= createMemoryStore(dbPath));
+  const openStore = (): MemoryStore => {
+    if (db) return db;
+    db = createMemoryStore(dbPath);
+    // Checked on opening, not on a run, so it holds while the engine is off too.
+    const rules = privacyFingerprint(opts.privacy);
+    if (db.getMeta(PRIVACY_META) !== rules) {
+      db.uncheckAll();
+      db.setMeta(PRIVACY_META, rules);
+    }
+    return db;
+  };
   const existingStore = (): MemoryStore | null => (db || fs.existsSync(dbPath) ? openStore() : null);
   const clock = (): Clock => ({ now: now(), quietMs: opts.quietMs ?? 30 * 60_000, liveSessionIds: live });
 

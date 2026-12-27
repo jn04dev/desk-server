@@ -1,4 +1,5 @@
-import { createSealCheck, lineFacts, readTranscriptLines, type MemoryChunk } from "./extract.js";
+import { lineFacts, readTranscriptLines, type MemoryChunk } from "./extract.js";
+import { createSealCheck } from "./seal.js";
 import type { TranscriptSource } from "./sources.js";
 import type { MemoryDoc, MemoryStore } from "./store.js";
 import type { PrivacyPathPolicy } from "../privacy.js";
@@ -39,7 +40,7 @@ export async function readIntoIndex(req: ReadRequest): Promise<ReadResult> {
     doc.readInode === source.inode &&
     source.size >= doc.readSize;
   if (!resume) store.resetText(doc.id);
-  const seal = createSealCheck(req.privacy, req.fileRoots);
+  const seal = createSealCheck(req.privacy, req.fileRoots, doc.cwd || null);
   const fallbackIso = new Date(source.mtimeMs).toISOString();
   const start = resume ? doc.readOffset : 0;
   let offset = start;
@@ -50,7 +51,21 @@ export async function readIntoIndex(req: ReadRequest): Promise<ReadResult> {
     store.appendText(doc.id, pending, { offset, cwd });
     pending = [];
   };
-  for await (const line of readTranscriptLines(source.path, { start, zstd: source.zstd, settled: req.settled })) {
+  let sealedInWindow = false;
+  const reader = readTranscriptLines(source.path, {
+    start,
+    zstd: source.zstd,
+    // A compressed rollout is one Codex has finished with.
+    settled: req.settled || source.zstd,
+    onOversized: (window) => {
+      sealedInWindow ||= seal.window(window);
+    },
+  });
+  for await (const line of reader) {
+    if (sealedInWindow) {
+      store.seal(doc.id);
+      return { bytes: line.end - start, sealed: true };
+    }
     if (line.text !== null) {
       const facts = lineFacts(line.text, source.provider, source.sessionId, fallbackIso, seal);
       if (facts.sealed) {
@@ -68,7 +83,13 @@ export async function readIntoIndex(req: ReadRequest): Promise<ReadResult> {
       if (stopped()) break;
     }
   }
+  // A line still being written was neither checked nor indexed, so record only what was read: the
+  // session is then not read through, and is neither archived nor skipped on the next run.
+  if (sealedInWindow) {
+    store.seal(doc.id);
+    return { bytes: offset - start, sealed: true };
+  }
   flush();
-  if (!stopped()) store.finishRead(doc.id, source);
+  if (!stopped()) store.finishRead(doc.id, { ...source, size: source.zstd ? source.size : offset });
   return { bytes: offset - start, sealed: false };
 }

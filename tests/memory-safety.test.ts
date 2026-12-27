@@ -211,6 +211,68 @@ describe("tiered memory: sealed folders", () => {
     expect(service.search("narwhal").hits).toEqual([]);
   });
 
+  it("checks nested, relative and differently named tool paths", async () => {
+    const service = world.service();
+    service.updateSettings({ enabled: true });
+    const sealedDir = path.join(world.home, "05 Health");
+    const line = (value: unknown) => `${JSON.stringify(value)}\n`;
+    const nested = world.codex(turn("narwhal"), 1);
+    world.write(nested.path, nested.body + line({ type: "response_item", payload: { type: "function_call", arguments: JSON.stringify({ command: ["ls"], workdir: sealedDir }) } }), 1);
+    const relative = world.claude(turn("puffin"), 1, { cwd: world.home });
+    world.write(relative.path, relative.body + line({ type: "assistant", message: { content: [{ type: "tool_use", input: { file_path: "05 Health/results.md" } }] } }), 1);
+    const cased = world.agy(turn("osprey"), 1);
+    world.write(cased.path, cased.body + line({ type: "PLANNER_RESPONSE", tool_calls: [{ args: { Path: `"${sealedDir}/a.md"` } }] }), 1);
+    await service.runNow();
+    for (const word of ["narwhal", "puffin", "osprey"]) expect(service.search(word).hits, word).toEqual([]);
+    expect((await service.getStats()).sealedSkipped).toBe(3);
+  });
+
+  it("checks a line too long to index", async () => {
+    const service = world.service();
+    service.updateSettings({ enabled: true });
+    const session = world.claude(turn("narwhal"), 1);
+    const huge = JSON.stringify({
+      type: "user",
+      message: { role: "user", content: "x".repeat(5 * 1024 * 1024) },
+      cwd: path.join(world.home, "Tax", "2026"),
+    });
+    world.write(session.path, `${session.body}${huge}\n`, 1);
+    await service.runNow();
+    expect(service.search("narwhal").hits).toEqual([]);
+    expect((await service.getStats()).sealedSkipped).toBe(1);
+  });
+
+  it("never records a half-written last line as read", async () => {
+    const service = world.service();
+    service.updateSettings({ enabled: true, coldRoot: world.coldRoot });
+    const session = world.claude(turn("narwhal"), 0);
+    const last = claudeLines(path.join(world.home, "Code", "app"), turn("puffin"), NOW).trimEnd();
+    world.write(session.path, session.body + last, 0);
+    await service.runNow();
+    expect(service.search("decided ship puffin").hits).toEqual([]);
+    // Nothing more is written; the session goes quiet and the last line counts as complete.
+    world.state.now += 40 * DAY_MS;
+    await service.runNow();
+    expect(service.search("decided ship puffin").hits).toHaveLength(1);
+    expect(world.archives(world.coldRoot)).toHaveLength(1);
+  });
+
+  it("re-checks stored sessions when the privacy rules change, hiding them until it has", async () => {
+    const session = world.claude(turn("narwhal"), 40);
+    const toolUse = { type: "assistant", message: { content: [{ type: "tool_use", input: { file_path: path.join(world.home, "Code", "secretproject", "a.md") } }] } };
+    world.write(session.path, `${session.body}${JSON.stringify(toolUse)}\n`, 40);
+    const open = world.service();
+    open.updateSettings({ enabled: true, coldRoot: world.coldRoot });
+    await open.runNow();
+    expect(open.search("narwhal").hits).toHaveLength(1);
+    await open.stop();
+    const sealed = world.service({ privacy: { privatePathPatterns: ["secretproject"] } });
+    expect(sealed.search("narwhal").hits).toEqual([]);
+    await sealed.runNow();
+    expect(sealed.search("narwhal").hits).toEqual([]);
+    expect(world.archives(world.coldRoot)).toEqual([]);
+  });
+
   it("applies a sealed pattern added after a session was indexed", async () => {
     world.claude(turn("narwhal"), 1, { cwd: path.join(world.home, "Code", "secretproject") });
     const open = world.service();
