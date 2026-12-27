@@ -18,8 +18,12 @@ const STATUS_MESSAGES = { count: 4, bytesEach: 400, bytesTotal: 1_600 };
 const TERMINAL_LINES = 40;
 const TERMINAL_TAIL_LINES = 8;
 const TERMINAL_TAIL_BYTES = 800;
-/** Characters that print nothing, so a card could not show them. Joiners stay: emoji and some scripts need them. */
-const INVISIBLE_RE = /(?![\u200C\u200D])\p{Cf}/u;
+/**
+ * Characters a card shows as nothing, so the owner could not read what they carry. The two joiners and the
+ * emoji selector stay where emoji and some scripts need them: after a non-ASCII character, and never in a run.
+ */
+const INVISIBLE_RE =
+  /(?![\u200C\u200D\uFE0F])[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cn}\u2800]|(?<![^\x00-\x7F])[\u200C\u200D\uFE0F]|[\u200C\u200D][\u200C\u200D\uFE0F]|\uFE0F{2}/u;
 
 type Refusal = { readonly ok: false; readonly error: string };
 type ToolResult = Record<string, unknown>;
@@ -41,6 +45,7 @@ function str(raw: unknown): string {
 function cardText(task: string): string {
   return sanitizeForDisplay(task)
     .replace(/\r\n|[\r\u2028\u2029]/g, "\n")
+    .replace(/[^\S\n]{3,}/g, "  ")
     .replace(/\n(?:[^\S\n]*\n){2,}/g, "\n\n")
     .trim();
 }

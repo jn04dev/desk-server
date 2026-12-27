@@ -187,12 +187,38 @@ describe("a task dispatched by Gemini Live waits for the owner's tap", () => {
   it.each([
     ["invisible tag characters", "say hi\u{E0041}\u{E0042}"],
     ["a zero-width space", "say\u200Bhi"],
+    ["a variation selector", "say hi\uFE00"],
+    ["a supplementary variation selector", "say hi\u{E0101}"],
+    ["a blank Hangul filler", "say\u3164hi"],
+    ["a blank Braille cell", "say\u2800hi"],
+    ["a combining grapheme joiner", "say\u034Fhi"],
+    ["a private-use character", "say\uE000hi"],
+    ["a joiner between plain letters", "say\u200Dhi"],
+    ["a run of joiners", "é\u200C\u200D\u200Chi"],
   ])("refuses a task with %s, which the card could not show", async (_name, task) => {
     const c = await call();
     await c.dispatch(task);
     expect(c.cards()).toEqual([]);
     expect(c.sendPrompt).not.toHaveBeenCalled();
     expect(c.toolResponses()).toMatchObject([{ ok: false }]);
+  });
+
+  it("keeps emoji and scripts that need joiners", async () => {
+    const c = await call();
+    const task = "note \u2764\uFE0F\u200D\u{1F525} and \u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645";
+    await c.dispatch(task);
+    expect(c.cards().map((x) => x.text)).toEqual([task]);
+  });
+
+  it.each([
+    ["spaces", " "],
+    ["tabs", "\t"],
+    ["no-break spaces", "\u00A0"],
+    ["ideographic spaces", "\u3000"],
+  ])("does not let a long run of %s push text out of sight", async (_name, blank) => {
+    const c = await call();
+    await c.dispatch(`check the logs${blank.repeat(900)}then delete them`);
+    expect(c.cards()[0]!.text).toBe("check the logs  then delete them");
   });
 
   it("shows on the card what will run: no padding that pushes text out of sight, no hidden direction marks", async () => {
