@@ -194,11 +194,19 @@ export function makeHerdrSpaceLifecycle(ctx: {
             let workspaceId = "";
             try {
               const parsed = JSON.parse(wsOut) as {
-                result?: { workspace_id?: string; id?: string };
+                result?: { workspace?: { workspace_id?: string; id?: string }; workspace_id?: string; id?: string };
                 workspace_id?: string;
                 id?: string;
               };
-              workspaceId = parsed.result?.workspace_id ?? parsed.result?.id ?? parsed.workspace_id ?? parsed.id ?? "";
+              // Herdr 0.9.x nests the id under `result.workspace`; the flat shapes are older replies.
+              workspaceId =
+                parsed.result?.workspace?.workspace_id ??
+                parsed.result?.workspace?.id ??
+                parsed.result?.workspace_id ??
+                parsed.result?.id ??
+                parsed.workspace_id ??
+                parsed.id ??
+                "";
             } catch {
               const m = /\b(w[A-Za-z0-9]*\d[A-Za-z0-9]*)\b/.exec(wsOut);
               workspaceId = m ? m[1]! : "";
@@ -206,40 +214,41 @@ export function makeHerdrSpaceLifecycle(ctx: {
             if (!WORKSPACE_ID_RE.test(workspaceId)) {
               throw new Error("could not determine created workspace id");
             }
-            const leadArgs = [workspaceId, tabLabel, resolvedCwd, briefPath, model];
-            let leadOut = "";
+            // From here the workspace exists, so any failure closes it rather than leave an empty Space.
             try {
-              const resLead = await execFileAsync(ffLeadBin, leadArgs, { timeout: 120000 });
-              leadOut = resLead.stdout;
-            } catch (leadErr) {
-              await execFileAsync(herdrBin, ["workspace", "close", workspaceId], { timeout: 5000 }).catch(() => {});
-              throw leadErr;
-            }
-            const paneMatch = /\b(w[A-Za-z0-9]+:p[A-Za-z0-9]+)\b/.exec(leadOut);
-            const paneId = paneMatch ? paneMatch[1]! : null;
-            store.logEvent(
-              "space_create",
-              spaceKey(label),
-              `Created Space ${label}`,
-              {
+              const leadArgs = [workspaceId, tabLabel, resolvedCwd, briefPath, model];
+              const { stdout: leadOut } = await execFileAsync(ffLeadBin, leadArgs, { timeout: 120000 });
+              const paneMatch = /\b(w[A-Za-z0-9]+:p[A-Za-z0-9]+)\b/.exec(leadOut);
+              const paneId = paneMatch ? paneMatch[1]! : null;
+              store.logEvent(
+                "space_create",
+                spaceKey(label),
+                `Created Space ${label}`,
+                {
+                  workspaceId,
+                  paneId,
+                  label,
+                },
+                {
+                  deviceId: input.deviceId ?? null,
+                  portKind: input.portKind ?? (input.remotePort ? "remote" : "local"),
+                  isPrivate: isCreatedPrivate,
+                }
+              );
+              return {
+                ok: true,
                 workspaceId,
-                paneId,
                 label,
-              },
-              {
-                deviceId: input.deviceId ?? null,
-                portKind: input.portKind ?? (input.remotePort ? "remote" : "local"),
-                isPrivate: isCreatedPrivate,
-              }
-            );
-            return {
-              ok: true,
-              workspaceId,
-              label,
-              spaceKey: spaceKey(label),
-              paneId,
-              output: sanitizeForDisplay(leadOut.trim()),
-            } satisfies SpaceLifecycleResult;
+                spaceKey: spaceKey(label),
+                paneId,
+                output: sanitizeForDisplay(leadOut.trim()),
+              } satisfies SpaceLifecycleResult;
+            } catch (err) {
+              await execFileAsync(herdrBin, ["workspace", "close", workspaceId], { timeout: 5000 }).catch((closeErr) =>
+                debugCatch("herdrSpaceLifecycle.closeAfterFailedCreate", closeErr)
+              );
+              throw err;
+            }
           },
           catch: (err) => ({
             ok: false,
