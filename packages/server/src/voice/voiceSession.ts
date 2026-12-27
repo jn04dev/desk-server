@@ -205,7 +205,7 @@ export function attachVoiceWebSocketSession(opts: {
 
   const link = createVoiceSpaceLink({
     deps: opts.spaceDeps ?? {},
-    sessionId: ticket.sessionId,
+    stage: (proposal) => opts.confirmBook.proposeDispatch(proposal, ticket.origin, ticket.sessionId),
     portKind: ticket.portKind,
     getSnapshot: opts.getSnapshot,
     herdr: opts.herdr,
@@ -813,7 +813,7 @@ export function attachVoiceWebSocketSession(opts: {
       if (res.kind === "send") {
         emitJson({
           type: "action_result",
-          action: "send_chat",
+          action: typeof res.action === "string" ? res.action : "send_chat",
           delivered: res.delivered === true,
           cancelled: res.cancelled === true,
           label: typeof res.label === "string" ? res.label : undefined,
