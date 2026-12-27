@@ -71,14 +71,25 @@ const WRAPPERS = new Set([
   "env", "ssh", "sudo", "doas", "nice", "nohup", "time", "command", "timeout", "gtimeout", "setsid", "stdbuf", "arch", "chroot", "npx", "pnpx", "bunx", "uv", "uvx", "poetry", "pipx", "docker",
   "podman", "kubectl", "exec", "dlx", "script", "watch", "caffeinate", "flock", "su", "runuser", "unshare", "nsenter", "ionice", "taskset",
 ]);
+/** The program can stand anywhere in their arguments, so `programPlaces` does not find it. */
+export const HIDES_PROGRAM: ReadonlySet<string> = new Set([
+  "script", "watch", "flock", "su", "runuser", "unshare", "nsenter", "ionice", "taskset", "ssh", "docker", "podman", "kubectl",
+]);
 /** They can start a program too, by its name: `bun x tsx`, `yarn workspace a tsx`. */
 const TASK_RUNNERS = new Set(["bun", "npm", "pnpm", "yarn"]);
 /** After these, `tsx` is the name of a package: `pnpm add tsx -D`. */
 const INSTALLS = new Set(["install", "i", "add", "remove", "uninstall", "rm", "update", "up", "why", "info", "view"]);
+const RUNNER_VALUE_RE = /^(?:-C|-F|--prefix|--filter|--cwd|--dir|workspace)$/;
+/** Whether the first word that can be the action is one of these. An unknown option makes that a no. */
+function installs(args: ReadonlyArray<string>): boolean {
+  let at = 0;
+  while (at < args.length && (args[at]!.startsWith("-") || args[at] === "workspace")) at += RUNNER_VALUE_RE.test(args[at]!) ? 2 : 1;
+  return INSTALLS.has(args[at] ?? "");
+}
 const languageOf = (name: string): string => name.replace(/[\d.]+$/, "");
 const SHORT_NAMES = new Set(["at", "ed", "ex", "batch"]);
 const isInterpreter = (name: string): boolean =>
-  (ALWAYS.has(languageOf(name)) && !SHORT_NAMES.has(name)) || SHELLS.has(name) || Object.hasOwn(LANGUAGES, languageOf(name));
+  name === "security" || (ALWAYS.has(languageOf(name)) && !SHORT_NAMES.has(name)) || SHELLS.has(name) || Object.hasOwn(LANGUAGES, languageOf(name));
 
 function takesCode(args: ReadonlyArray<string>, options: Options): boolean {
   if (args.length === 1 && (ONLY_INFORMS_RE.test(args[0]!) || args[0] === options.version)) return false;
@@ -119,7 +130,7 @@ export function runsUnreadCode(words: ReadonlyArray<string>): boolean {
   if (words.some((_, at) => nameAt(at) === "env" && splitsWord(words.slice(at + 1)))) return true;
   const places = programPlaces(words);
   // `docker exec box sh`: only the wrapper knows which word is the program, so any later one can be.
-  const startsAny = (at: number) => TASK_RUNNERS.has(nameAt(at)) && !words.slice(at + 1).some((w) => INSTALLS.has(w));
+  const startsAny = (at: number) => TASK_RUNNERS.has(nameAt(at)) && !installs(words.slice(at + 1));
   const wrapper = places.find((at) => WRAPPERS.has(nameAt(at)) || startsAny(at));
   const later = wrapper === undefined ? [] : words.flatMap((_, at) => (at > wrapper && isInterpreter(nameAt(at)) ? [at] : []));
   return [...places, ...later].some((at) => {
@@ -129,6 +140,8 @@ export function runsUnreadCode(words: ReadonlyArray<string>): boolean {
     if (ALWAYS.has(name) || ALWAYS.has(language)) return true;
     // `curl -K -` and `crontab -` read what to do from the pipe or from a file.
     if (name === "curl") return words.some((w) => /^-[a-zA-Z]*K|^--config/.test(w));
+    // Without a subcommand, the Keychain tool reads its commands from the pipe.
+    if (name === "security") return !/^[a-z]/i.test(words[at + 1] ?? "");
     if (name === "crontab") return !words.includes("-l");
     const options = SHELLS.has(name) ? SHELL : Object.hasOwn(LANGUAGES, language) ? LANGUAGES[language]! : null;
     return options !== null && takesCode(words.slice(at + 1), options);

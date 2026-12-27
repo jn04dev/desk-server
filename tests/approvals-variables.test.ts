@@ -486,13 +486,32 @@ describe("hard-deny rules and shell variables", () => {
     "bun x tsx -e 'console.log(1)'",
     "bun run tsx -e 'console.log(1)'",
     "yarn workspace a tsx -e 'console.log(1)'",
+    "bun x tsx -e 'console.log(1)' add",
+    // The shell ends the message somewhere else than it looks.
+    "git commit -m \"$(cat <<'EOF'\na\n EOF\n)\"; echo '\nEOF\n)\"; python3 -c \"import os\" # '",
+    "git commit -m \"$(cat <<'EOF'\na\n\tEOF\n)\"; echo '\nEOF\n)\"; python3 -c \"import os\" # '",
+    "git commit -m \"$(cat <<'EOF'\na\nEOF \n)\"; echo '\nEOF\n)\"; python3 -c \"import os\" # '",
+    "git commit -m \"$(cat <<-'EOF'\na\n EOF\n)\"; echo '\nEOF\n)\"; python3 -c \"import os\" # '",
+    "git push -fo_x origin feature",
+    "git push -foci_skip origin feature",
+    "cat cmds.txt | security",
+    "security < cmds.txt",
+    "security -q < cmds.txt",
+    "security -p x < cmds.txt",
+    "script -q /dev/null security < cmds.txt",
+    "script -q /dev/null /bin/r[m] -rf ~",
+    "script -q /dev/null /usr/bin/gi[t] push origin x",
+    "docker exec box /bin/r[m] -rf x",
+    "bun x /bin/r[m] -rf x",
+    "yarn workspace add tsx -e 'console.log(1)'",
+    "bun x add tsx -e 'console.log(1)'",
     "npm --prefix a run b node -e 'console.log(1)'",
     "pnpm --shell-mode exec 'cat x | python3 -'",
   ])("refuses %s, also when a redirect or a tool's own shell is in the way", (command) => {
     expect(deny(command)).toEqual(expect.any(String));
   });
 
-  it.each(["X=a; ls > $X.txt 2>&1", "X=a; sort < $X.txt # note", "for X in a b; do ls > $X.txt; done", "pnpm exec --shell-mode 'ls && pwd'", "env -u X A=b curl -sS localhost:3000", "pnpm add tsx -D", "npm install tsx --save-dev", "bun x vitest run", "yarn workspace a tsx tidy.ts"])(
+  it.each(["X=a; ls > $X.txt 2>&1", "X=a; sort < $X.txt # note", "for X in a b; do ls > $X.txt; done", "pnpm exec --shell-mode 'ls && pwd'", "env -u X A=b curl -sS localhost:3000", "pnpm add tsx -D", "npm install tsx --save-dev", "yarn workspace a add tsx -D", "pnpm --filter a add tsx -D", "bun x vitest run", "git push -u origin feature-f", "docker ps -a", "script -q /dev/null ls", "grep security notes.txt", "git commit -m \"$(cat <<-'EOF'\n\ta\n\tEOF\n)\"", "yarn workspace a tsx tidy.ts"])(
     "still lets %s through to a person",
     (command) => {
       expect(deny(command)).toBeNull();
@@ -525,7 +544,7 @@ describe("hard-deny rules and shell variables", () => {
   });
 
   it("calls database tools production, and says what a push of everything pushes", () => {
-    for (const command of ["dotnet ef database update", "dbt run", "pgbench -i benchdb", "mysqladmin create reporting", "sqlcmd -Q x", "duckdb a.duckdb x", "mysqlsh --sql -e x", "sqlx database create", "az webapp up", "mysqlimport sales orders.txt", "pgloader load.conf", "npx knex migrate:latest", "rails db:drop"]) {
+    for (const command of ["dotnet ef database update", "dbt run", "createuser analyst", "dropuser analyst", "mongoimport --db shop --file orders.json", "mongodump", "mongosh x", "pgbench -i benchdb", "mysqladmin create reporting", "sqlcmd -Q x", "duckdb a.duckdb x", "mysqlsh --sql -e x", "sqlx database create", "az webapp up", "mysqlimport sales orders.txt", "pgloader load.conf", "npx knex migrate:latest", "rails db:drop"]) {
       expect([command, classifyCommand(command, { cwd: home, homeDir: home, productionOwners: [] }).category]).toEqual([command, "production"]);
     }
     const say = (command: string) => describeCommand(command, { cwd: home, homeDir: home, category: "production" }).plainSummary;
@@ -543,7 +562,7 @@ describe("hard-deny rules and shell variables", () => {
     for (const command of ["git push origin topic", "git push --delete origin refs/heads/topic", "git fetch origin", "git fetch origin topic", "npm install left-pad", "pnpm add @scope/pkg@^1.2 x", "npm install"]) {
       expect([command, bulk(command)]).toEqual([command, true]);
     }
-    for (const command of ["git push --delete origin topic", "git push -d origin topic", "git push origin -d refs/heads/topic topic", "git fetch origin +topic:main", "git fetch origin topic:topic", "git pull origin topic:main", "npm install file:../x", "npm install x@file:/etc/pkg", "pnpm add github:a/b", "npm install a/b", "yarn add x@git+ssh://git@example.com/a", "pnpm add link:../x"]) {
+    for (const command of ["git push --delete origin topic", "git push -d origin topic", "git push origin -d refs/heads/topic topic", "git fetch origin +topic:main", "git fetch origin topic:topic", "git pull origin topic:main", "npm install file:../x", "npm install x@file:/etc/pkg", "pnpm add github:a/b", "npm install a/b", "npm install x@a/b", "npm install x@../y", "npm install x@..", "npm install ./x", "/usr/bin/../../tmp/x/bin/rm -rf dist", "/usr/bin/../bin/git add .", "yarn add x@git+ssh://git@example.com/a", "pnpm add link:../x"]) {
       expect([command, bulk(command)]).toEqual([command, false]);
     }
   });

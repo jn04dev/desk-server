@@ -126,8 +126,16 @@ export function createApprovalStore(opts: { readonly stateDir?: string; readonly
     return all.filter((a) => !isFinished(a) || keep.has(a.id));
   };
 
-  /** A number far above every one that was counted up, for when nobody knows the last one. It grows every second. */
-  const unusedNumber = (): number => Math.max(1, Math.floor(clock() / 1000) - 1_700_000_000);
+  /** The files that could not be read and were moved aside. */
+  const countAside = (): number => {
+    const folder = path.dirname(file!);
+    return fs.existsSync(folder) ? fs.readdirSync(folder).filter((f) => f.startsWith(`${APPROVALS_FILE}.unreadable-`)).length : 0;
+  };
+  /**
+   * A number far above every one that was counted up, for when nobody knows the last one. It grows every second
+   * and with every damaged file.
+   */
+  const unusedNumber = (): number => Math.max(1, Math.floor(clock() / 1000) - 1_700_000_000) + countAside() * 1000;
   const save = (): void => {
     try {
       write(items, nextNumber);
@@ -141,9 +149,7 @@ export function createApprovalStore(opts: { readonly stateDir?: string; readonly
     if (!file) return;
     if (!fs.existsSync(file)) {
       // Moved aside earlier, and nothing could be saved since.
-      const folder = path.dirname(file);
-      const lost = fs.existsSync(folder) && fs.readdirSync(folder).some((f) => f.startsWith(`${APPROVALS_FILE}.unreadable-`));
-      if (lost) nextNumber = unusedNumber();
+      if (countAside() > 0) nextNumber = unusedNumber();
       return;
     }
     let text = "";

@@ -1,4 +1,4 @@
-import { runsUnreadCode } from "./interpreters.js";
+import { HIDES_PROGRAM, runsUnreadCode } from "./interpreters.js";
 import { looseCommands } from "./looseShell.js";
 import { commandName, parseShell, programName, RUNS_TEXT_RE, SHELLS, withoutMessages } from "./shellCommands.js";
 import { endsInTheOpen, readShell } from "./readShell.js";
@@ -22,19 +22,20 @@ const REDIRECT_RE = /(?:\d|&)?(?:>{1,2}|<{1,3}>?)(?:&\d|\s*[^\s;|&]+)?/g;
  * Only at the start of a command: `eval git commit -m "$(...)"` does run it.
  */
 const LONG_MESSAGE_RE =
-  /(?<=(?:^|[;|&(\n])[ \t]*)((?:git[ \t]+(?:-C[ \t]+[^\s;|&`$"'()]+[ \t]+)?(?:commit|merge|tag|notes)|gh[ \t]+(?:pr|issue|release))(?=[ \t])(?:"[^"`$\\]*"|'[^']*'|[^\n;|&`$"'])*?[ \t](?:-a?m|--message|-b|--body|--notes)(?:[ \t]+|=))"\$\(cat <<-?[ \t]*(['"]?)(\w+)\2\n([\s\S]*?)\n[ \t]*\3\s*\)"/g;
+  /(?<=(?:^|[;|&(\n])[ \t]*)((?:git[ \t]+(?:-C[ \t]+[^\s;|&`$"'()]+[ \t]+)?(?:commit|merge|tag|notes)|gh[ \t]+(?:pr|issue|release))(?=[ \t])(?:"[^"`$\\]*"|'[^']*'|[^\n;|&`$"'])*?[ \t](?:-a?m|--message|-b|--body|--notes)(?:[ \t]+|=))"\$\(cat <<(-?)[ \t]*(['"]?)(\w+)\3\n([\s\S]*?)\n(\t*)\4\n[ \t\n]*\)"/g;
 
 function withoutLongMessages(command: string): string {
   let before = "";
   let last = 0;
-  const text = command.replace(LONG_MESSAGE_RE, (all, start: string, quote: string, end: string, body: string, at: number) => {
+  const text = command.replace(LONG_MESSAGE_RE, (all, start: string, dash: string, quote: string, end: string, body: string, tabs: string, at: number) => {
     before += command.slice(last, at);
     last = at + all.length;
     // In `x "a; git commit -m "$(...)""` it stands in quotes, and its words go to `x`. After a `#`, the lines
     // of the message are commands.
     const hidden = !endsInTheOpen(before) || !endsInTheOpen(before + start);
     const endsEarlier = body.split("\n").some((line) => line.trim() === end);
-    const kept = hidden || endsEarlier || (quote === "" && /[$`]/.test(body));
+    // The end marker stands alone on its line. Only `<<-` allows tabs before it.
+    const kept = hidden || endsEarlier || (tabs !== "" && dash === "") || (quote === "" && /[$`]/.test(body));
     before += kept ? all : `${start}text`;
     return kept ? all : `${start}text`;
   });
@@ -113,7 +114,11 @@ export function hidesNameInPattern(run: RunText): boolean {
   // One bracket alone is no pattern: `[ -f x ]`.
   const pattern = (word: string) => /[*?]|\[.+\]/.test(word);
   return commandsIn(run).some((words) => {
-    if (programPlaces(words).some((at) => pattern(words[at]!))) return true;
+    const places = programPlaces(words);
+    if (places.some((at) => pattern(words[at]!))) return true;
+    // `script -q /dev/null /bin/r[m]`. A word with spaces is a script, and is read on its own.
+    const starter = places.find((at) => HIDES_PROGRAM.has(programName(words[at]!)));
+    if (starter !== undefined && words.slice(starter + 1).some((w) => pattern(w) && !/\s/.test(w))) return true;
     return words.some((word, i) => {
       const name = programName(word);
       const args = words.slice(i + 1);

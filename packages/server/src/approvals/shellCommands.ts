@@ -228,6 +228,7 @@ export function isInside(target: string, root: string): boolean {
  */
 export function commandName(word: string): string | null {
   if (!word.includes("/")) return word.toLowerCase();
+  if (stepsUp(word)) return null;
   // `/bin//rm` and `/usr/bin/./rm` are the same file.
   const m = /^(?:\/usr)?(?:\/local)?\/s?bin\/([^/]+)$|^\/opt\/homebrew\/bin\/([^/]+)$/.exec(path.posix.normalize(word).toLowerCase());
   return m ? m[1] ?? m[2] ?? null : null;

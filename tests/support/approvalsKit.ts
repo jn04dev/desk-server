@@ -37,6 +37,7 @@ export function makeQueue(cleanup: Cleanup, opts: { guard?: CommandGuard; timeou
   const sent: Array<{ paneId: string; text: string; spaceKey: string; local: boolean }> = [];
   const services: Array<{ close: () => Promise<void> }> = [];
   const audits: string[] = [];
+  let audit = (line: string): void => void audits.push(line);
   let changes = 0;
   const guardCalls: string[] = [];
   let guard: CommandGuard = opts.guard ?? (async () => ({ kind: "ok" }));
@@ -63,7 +64,7 @@ export function makeQueue(cleanup: Cleanup, opts: { guard?: CommandGuard; timeou
       homeDir: path.join(dir, "home"),
       clock: () => now,
       onChanged: () => changes++,
-      audit: (summary, _item, actor) => audits.push(actor ? `${summary} by ${actor.portKind} ${actor.deviceId}` : summary),
+      audit: (summary, _item, actor) => audit(actor ? `${summary} by ${actor.portKind} ${actor.deviceId}` : summary),
     });
     services.push(service);
     return { store, notices, service };
@@ -96,6 +97,7 @@ export function makeQueue(cleanup: Cleanup, opts: { guard?: CommandGuard; timeou
     guardCalls,
     changes: () => changes,
     setGuard: (next: CommandGuard) => (guard = next),
+    setAudit: (next: (line: string) => void) => (audit = next),
     tick: (ms: number) => (now += ms),
     restart: start,
     async queue(command: string, cwd = repo): Promise<DeferredApproval> {

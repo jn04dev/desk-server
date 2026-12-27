@@ -119,6 +119,7 @@ function driftText(before: string, now: string): string | null {
   if (before === now) return null;
   const [kindA, shaA, ...branchA] = before.split(":");
   const [kindB, shaB, ...branchB] = now.split(":");
+  if (kindA === "none" && kindB === "none") return "Another folder took the place of this one since the command was queued.";
   if (kindA !== "repo" || kindB !== "repo") return "The git state of this folder changed since the command was queued.";
   const from = branchA.join(":");
   const to = branchB.join(":");
@@ -356,7 +357,13 @@ export function createApprovalService(opts: {
     if (!how.caller.mayAct(id)) return stopLockedOut();
     // On disk as running before it starts. If this cannot be saved, it throws and nothing starts.
     const running = save(id, { status: "running", queuedForRun: false, note: null });
-    opts.audit(`${id} approved${how.force ? " after review of a stale state" : ""}`, running, how.caller.actor);
+    try {
+      opts.audit(`${id} approved${how.force ? " after review of a stale state" : ""}`, running, how.caller.actor);
+    } catch (err) {
+      console.warn(`[desk-server] approvals: ${id} was not run: ${String(err)}`);
+      const note = "Desk could not record the approval, so nothing was run. Try again.";
+      return stop(refuse(500, note), { status: item.status, note });
+    }
     const ended = runner.run(item.command, item.cwd).then((run) => finish(id, run));
     return { result: { ok: true, status: 202, item: running }, ended };
   };

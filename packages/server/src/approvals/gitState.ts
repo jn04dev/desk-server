@@ -7,7 +7,8 @@ const execFileAsync = promisify(execFile);
 
 export type GitState =
   | { readonly kind: "repo"; readonly sha: string | null; readonly branch: string | null }
-  | { readonly kind: "none" }
+  /** No repository. `folder` tells this folder from another one that took its place. */
+  | { readonly kind: "none"; readonly folder: string }
   | { readonly kind: "error" };
 
 async function git(cwd: string, args: ReadonlyArray<string>): Promise<string> {
@@ -35,7 +36,13 @@ export async function readGitState(cwd: string): Promise<GitState> {
   } catch (err) {
     const stderr = String((err as { stderr?: unknown }).stderr ?? "");
     // Git says the same about a folder without a repository and one whose repository is damaged.
-    return /not a git repository/i.test(stderr) && !hasGitEntry(cwd) ? { kind: "none" } : { kind: "error" };
+    if (!/not a git repository/i.test(stderr) || hasGitEntry(cwd)) return { kind: "error" };
+    try {
+      const { ino, birthtimeMs } = fs.statSync(cwd);
+      return { kind: "none", folder: `${ino}-${Math.floor(birthtimeMs)}` };
+    } catch {
+      return { kind: "error" };
+    }
   }
   try {
     const readBranch = () => git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => null);
@@ -55,6 +62,7 @@ export async function readGitState(cwd: string): Promise<GitState> {
 
 /** One string per state, so "has anything moved?" is one comparison. A branch name cannot hold a space. */
 export function gitPrint(state: GitState): string {
+  if (state.kind === "none") return `none:${state.folder}`;
   return state.kind === "repo" ? `repo:${state.sha ?? "unborn"}:${state.branch ?? "no branch"}` : state.kind;
 }
 

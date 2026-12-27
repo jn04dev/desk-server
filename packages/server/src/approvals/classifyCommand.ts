@@ -49,7 +49,7 @@ const alone = (category: DeferredApprovalCategory): CommandClass => ({ category,
 const PRODUCTION_WORD_RE = /(?:^|[^a-z])(?:prod|production|deploy(?:ment|s)?|promote|publish|release|live)(?:$|[^a-z])/i;
 /** Tools that act on live services. Matched on the raw text, so an unreadable command is still labelled. */
 const PRODUCTION_TEXT_RE =
-  /\bgit\b[^;|&\n]*\bpush\b|\bgh\b[^;|&\n]*\b(?:pr\s+merge|release|workflow|api)\b|\b(?:vercel|netlify|wrangler|flyctl|fly|heroku|firebase|gcloud|aws|terraform|pulumi|kubectl|helm|supabase|psql|pg_restore|mysql|mariadb|sqlite3|mongosh|redis-cli|railway|alembic|flyway|liquibase|dbmate|pg_\w+|createdb|dropdb|vacuumdb|reindexdb|clusterdb|drizzle-kit|mysqldump|mysqlimport|pgloader|mongodump|mongorestore)\b|\b(?:dbt|pgbench|mysqladmin|mysqlsh|sqlcmd|sqlplus|duckdb|cqlsh|clickhouse(?:-client)?|snowsql|cockroach|pgcli|mycli|litecli|usql|turso|neonctl|mongo|knex|typeorm|sequelize)\b|\bdotnet[\s-]+ef\b|\b(?:sqlx|diesel|sea-orm-cli|az|doctl|cdk|serverless|sls|ansible(?:-playbook)?|kamal|gsutil|rclone)\b|\b(?:rails|rake)\s+db:|\bprisma\s+db\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bdocker\s+push\b|\bmigrat(?:e|ion)\b/i;
+  /\bgit\b[^;|&\n]*\bpush\b|\bgh\b[^;|&\n]*\b(?:pr\s+merge|release|workflow|api)\b|\b(?:vercel|netlify|wrangler|flyctl|fly|heroku|firebase|gcloud|aws|terraform|pulumi|kubectl|helm|supabase|psql|pg_restore|mysql|mariadb|sqlite3|redis-cli|railway|alembic|flyway|liquibase|dbmate|pg_\w+|createdb|dropdb|createuser|dropuser|vacuumdb|reindexdb|clusterdb|drizzle-kit|mysqldump|mysqlimport|pgloader)\b|\b(?:dbt|pgbench|mysqladmin|mysqlsh|sqlcmd|sqlplus|duckdb|cqlsh|clickhouse(?:-client)?|snowsql|cockroach|pgcli|mycli|litecli|usql|turso|neonctl|mongo\w*|knex|typeorm|sequelize)\b|\bdotnet[\s-]+ef\b|\b(?:sqlx|diesel|sea-orm-cli|az|doctl|cdk|serverless|sls|ansible(?:-playbook)?|kamal|gsutil|rclone)\b|\b(?:rails|rake)\s+db:|\bprisma\s+db\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bdocker\s+push\b|\bmigrat(?:e|ion)\b/i;
 const LIVE_REFS = new Set(["main", "master", "production", "prod", "live", "release", "releases", "deploy", "head", "gh-pages", "trunk"]);
 const REF_RE = /^\w[\w./-]*(?::\w[\w./-]*)?$/;
 const REMOTE_NAME_RE = /^\w[\w.-]*$/;
@@ -68,6 +68,8 @@ const FILE_ACTION_OPTIONS = new Set(["-p", "-v", "-n", "-f"]);
 const LOCAL_TOOLS = new Set(["tsc", "vitest", "jest", "eslint", "prettier", "pytest", "ruff"]);
 const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 const INSTALL_ACTIONS = new Set(["install", "i", "add", "ci", "remove", "uninstall", "rm", "update", "up", "dedupe", "prune"]);
+/** `x`, `@scope/x`, `x@^1.2`. Not `owner/repo` or `x@owner/repo` (from GitHub), and not `./x` or `x@../y`. */
+const REGISTRY_PACKAGE_RE = /^(?:@[^/@:]+\/)?[^/@:.][^/@:]*(?:@(?!\.)[^/@:]*)?$/;
 /** Not from the registry: `file:../x`, `github:owner/repo`, `x@git+ssh:...`. */
 const PACKAGE_ADDRESS_RE = /^git[+@]|(?:^|@)(?:file|link|portal|patch|github|gitlab|bitbucket|gist|git|ssh|https?)(?:\+\w+)?:/i;
 /** A package script can be anything, so only the three names whose meaning everybody shares are in. */
@@ -159,8 +161,7 @@ function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: Classif
   if (!place.inProject || !knownToolOptions(args.filter((a) => a.startsWith("-"))) || targets.some((t) => path.isAbsolute(t) || stepsUp(t))) return OTHER;
   const action = args[0] ?? "";
   if (PACKAGE_MANAGERS.has(name)) {
-    // `npm install owner/repo` takes the package from GitHub.
-    if (INSTALL_ACTIONS.has(action)) return targets.some((t) => /^[^@./][^/]*\//.test(t)) ? OTHER : safe("install");
+    if (INSTALL_ACTIONS.has(action)) return targets.every((t) => REGISTRY_PACKAGE_RE.test(t)) ? safe("install") : OTHER;
     return SAFE_SCRIPTS.has(action === "run" ? args[1] ?? "" : action) ? safe("local") : OTHER;
   }
   if (name === "brew") return ["install", "upgrade", "uninstall"].includes(action) ? safe("install") : OTHER;

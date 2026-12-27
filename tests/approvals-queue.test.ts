@@ -302,6 +302,34 @@ describe("a folder that moved on", () => {
     expect(fs.existsSync(path.join(q.repo, "ran.txt"))).toBe(false);
   });
 
+  it("goes stale when another folder without git took the place of the first", async () => {
+    const q = makeQueue(cleanup);
+    const plain = path.join(q.dir, "plain");
+    fs.mkdirSync(plain);
+    const item = await q.queue("touch ran.txt", plain);
+    fs.writeFileSync(path.join(plain, "new.txt"), "");
+    fs.renameSync(plain, path.join(q.dir, "old"));
+    fs.mkdirSync(plain);
+    expect(await q.service.approve(item.id, false, anyone)).toMatchObject({ ok: false, status: 409, reason: "stale", error: expect.stringMatching(/^Another folder/) });
+    expect(fs.readdirSync(plain)).toEqual([]);
+    const reviewed = q.service.get(item.id)!.updatedAt;
+    expect(await q.service.approve(item.id, true, anyone, reviewed)).toMatchObject({ ok: true });
+    expect(await until(() => q.service.get(item.id)?.status === "succeeded")).toBe(true);
+  });
+
+  it("runs nothing when the approval cannot be recorded, and lets a person try again", async () => {
+    const q = makeQueue(cleanup);
+    const item = await q.queue("touch ran.txt");
+    q.setAudit(() => {
+      throw new Error("the disk is full");
+    });
+    expect(await q.service.approve(item.id, false, anyone)).toMatchObject({ ok: false, status: 500, item: { status: "pending" } });
+    expect(fs.existsSync(path.join(q.repo, "ran.txt"))).toBe(false);
+    q.setAudit(() => {});
+    expect(await q.service.approve(item.id, false, anyone)).toMatchObject({ ok: true });
+    expect(await until(() => q.service.get(item.id)?.status === "succeeded")).toBe(true);
+  });
+
   it("warns on the waiting item before anybody taps, without making it stale", async () => {
     const q = makeQueue(cleanup);
     const item = await q.queue("touch ran.txt");
@@ -458,12 +486,18 @@ describe("the queue file", () => {
       return Number(item!.id.slice(3));
     };
     fs.mkdirSync(q.stateDir, { recursive: true });
-    for (const damaged of ["", "{", '{"version":1,"nextNumber":12']) {
+    const ids: number[] = [];
+    for (const damaged of ["", "{", '{"version":1,"nextNumber":12', '{"version":1,"items":[]}']) {
       fs.writeFileSync(q.file, damaged);
-      expect(await queueAfterRestart()).toBeGreaterThan(1_000_000);
-      fs.rmSync(q.file);
-      expect(await queueAfterRestart()).toBeGreaterThan(1_000_000);
+      ids.push(await queueAfterRestart(), await queueAfterRestart());
+      q.tick(1000);
     }
+    q.tick(60_000);
+    fs.rmSync(q.file);
+    ids.push(await queueAfterRestart());
+    expect(Math.min(...ids)).toBeGreaterThan(1_000_000);
+    // The second request of each pair finds the first one waiting.
+    expect(new Set(ids).size).toBe(5);
   });
 
   it("keeps a good queue when it cannot be saved at startup", async () => {

@@ -36,7 +36,7 @@ const GIT_ALIAS = "It gives git a command of its own (an alias), so Desk cannot 
 const SELF_APPROVAL ="It would answer or change approvals by itself.";
 
 /** Force options of `git push`. Git accepts shortened long options, so `--mir` is `--mirror`. */
-const FORCE_OPTION = String.raw`(?:--(?:forc?e?|m[a-z]*)(?:-[a-z-]*)?(?![a-z])|-[a-zA-Z0-9]*f[a-zA-Z0-9]*\b|\+\S)`;
+const FORCE_OPTION = String.raw`(?:--(?:forc?e?|m[a-z]*)(?:-[a-z-]*)?(?![a-z])|-[a-zA-Z0-9]*f|\+\S)`;
 const FORCE_WORD_RE = new RegExp(`^${FORCE_OPTION}`, "i");
 const FORCE_IN_TEXT_RE = new RegExp(String.raw`\s${FORCE_OPTION}`, "i");
 /**
