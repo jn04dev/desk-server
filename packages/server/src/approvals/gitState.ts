@@ -65,36 +65,3 @@ export function gitPrint(state: GitState): string {
   if (state.kind === "none") return `none:${state.folder}`;
   return state.kind === "repo" ? `repo:${state.sha ?? "unborn"}:${state.branch ?? "no branch"}` : state.kind;
 }
-
-/** The branches of this repository. A name that is not among them can be a tag. */
-export async function readBranches(cwd: string): Promise<ReadonlySet<string>> {
-  const out = await git(cwd, ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags"]).catch(() => "");
-  const names = (kind: string) => out.split("\n").filter((l) => l.startsWith(kind)).map((l) => l.slice(kind.length));
-  const tags = new Set(names("refs/tags/"));
-  // With a tag of the same name, only git knows which of the two it pushes.
-  return new Set(names("refs/heads/").filter((name) => !tags.has(name)));
-}
-
-/**
- * Push address per remote. A remote that pushes to several places is left out, and so is every remote when a
- * setting can send a branch to one with another name, or more than the branch: then `git push origin topic` can
- * change `main`, or publish a version tag.
- */
-export async function readPushRemotes(cwd: string): Promise<ReadonlyMap<string, string>> {
-  const remotes = new Map<string, string>();
-  const unclear = new Set<string>();
-  // Ends with code 1 when there is no such setting.
-  const maps = await git(cwd, ["config", "--get-regexp", String.raw`^(remote\..*\.(push|mirror)|push\.(default|followtags|recursesubmodules)|submodule\.recurse)$`]).catch(
-    (err: { code?: unknown }) => (err.code === 1 ? "" : "unknown")
-  );
-  if (maps.split("\n").some((line) => line && !/^push\.default (?:simple|current|nothing|matching)$/i.test(line))) return remotes;
-  const out = await git(cwd, ["remote", "-v"]).catch(() => "");
-  for (const line of out.split("\n")) {
-    const m = /^(\S+)\t(\S+) \(push\)/.exec(line);
-    if (!m) continue;
-    if (remotes.has(m[1]!)) unclear.add(m[1]!);
-    remotes.set(m[1]!, m[2]!);
-  }
-  for (const name of unclear) remotes.delete(name);
-  return remotes;
-}

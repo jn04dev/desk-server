@@ -19,8 +19,7 @@ describe("queueing a command ahead of time", () => {
     expect(item).toMatchObject({
       id: "DA-001",
       status: "pending",
-      category: "cleanup",
-      bulkEligible: true,
+      category: "other",
       source: "planned",
       title: "rm prototype/node_modules",
       command: "rm -rf prototype/node_modules",
@@ -88,7 +87,6 @@ describe("approving one command", () => {
   it("runs the exact command in its folder, keeps the outcome and tells the pane", async () => {
     const q = makeQueue(cleanup);
     const item = await q.queue("pwd > where.txt; echo done");
-    expect(item.bulkEligible).toBe(false);
     const res = await q.service.approve(item.id, false, anyone);
     expect(res).toMatchObject({ ok: true, status: 202, item: { status: "running" } });
     expect(await until(() => q.service.get(item.id)?.status === "succeeded")).toBe(true);
@@ -190,6 +188,15 @@ describe("approving one command", () => {
     expect(fs.existsSync(path.join(q.repo, "late.txt"))).toBe(false);
   });
 
+  it("stops at a variable that only the Space had, instead of using it as empty", async () => {
+    const q = makeQueue(cleanup);
+    const item = await q.queue("echo $DESK_TEST_UNSET/*\ntouch after.txt");
+    await q.service.approve(item.id, false, anyone);
+    expect(await until(() => q.service.get(item.id)?.status === "failed")).toBe(true);
+    expect(q.service.get(item.id)?.outputExcerpt).toMatch(/DESK_TEST_UNSET: (?:parameter not set|unbound variable)$/);
+    expect(fs.readdirSync(q.repo)).toEqual([".git"]);
+  });
+
   it("does not give a command the server's own environment", async () => {
     const paneBefore = process.env.HERDR_PANE_ID;
     process.env.DESK_TEST_KEY_X = "leak";
@@ -208,27 +215,7 @@ describe("approving one command", () => {
   });
 });
 
-describe("what git settings and names can hide", () => {
-  it("approves no push in bulk when a setting can send the branch somewhere else", async () => {
-    for (const setting of [["remote.origin.push", "refs/heads/topic:refs/heads/main"], ["push.default", "upstream"], ["push.followTags", "true"], ["submodule.recurse", "true"], ["remote.origin.mirror", "true"]]) {
-      const q = makeQueue(cleanup);
-      for (const name of ["topic", "other"]) git(q.repo, "branch", name);
-      expect((await q.queue("git push origin topic")).bulkEligible).toBe(true);
-      git(q.repo, "config", setting[0]!, setting[1]!);
-      expect((await q.queue("git push origin other")).bulkEligible).toBe(false);
-    }
-  });
-
-  it("approves no push of a tag in bulk", async () => {
-    const q = makeQueue(cleanup);
-    for (const name of ["topic", "both"]) git(q.repo, "branch", name);
-    for (const name of ["beta", "both"]) git(q.repo, "tag", name);
-    for (const ref of ["beta", "both", "topic:beta", "gone", "refs/tags/beta", "tags/beta", "topic:refs/tags/beta", "tag beta"]) {
-      expect((await q.queue(`git push origin ${ref}`)).bulkEligible).toBe(false);
-    }
-    expect((await q.queue("git push origin refs/heads/topic")).bulkEligible).toBe(true);
-  });
-
+describe("a folder that moved on", () => {
   it("tells a branch named detached from no branch at all", async () => {
     const q = makeQueue(cleanup);
     git(q.repo, "checkout", "-q", "-b", "detached");
@@ -237,17 +224,6 @@ describe("what git settings and names can hide", () => {
     expect(await q.service.approve(item.id, false, anyone)).toMatchObject({ ok: false, status: 409, item: { status: "stale" } });
   });
 
-  it("holds its limit when many requests arrive at once", async () => {
-    const q = makeQueue(cleanup);
-    const all = await Promise.all(
-      Array.from({ length: 104 }, (_, i) => q.service.defer({ command: `touch f${i}`, cwd: q.repo }, q.spaces))
-    );
-    expect(all.filter((r) => r.ok)).toHaveLength(100);
-    expect(all.find((r) => !r.ok)).toMatchObject({ status: 503 });
-  }, 30_000);
-});
-
-describe("a folder that moved on", () => {
   it("goes stale after a new commit, and runs only after a review of exactly that state", async () => {
     const q = makeQueue(cleanup);
     const item = await q.queue("touch ran.txt");
@@ -341,32 +317,8 @@ describe("a folder that moved on", () => {
   });
 });
 
-describe("bulk approve", () => {
-  it("refuses the whole call when one item is production work, and runs nothing", async () => {
-    const q = makeQueue(cleanup);
-    const safe = await q.queue("touch safe.txt");
-    const live = await q.queue("git push origin main");
-    expect(live).toMatchObject({ category: "production", bulkEligible: false });
-    expect(await q.service.approveBatch([safe.id, live.id], anyone)).toMatchObject({
-      ok: false,
-      status: 400,
-      reason: "not_bulk_eligible",
-      rejected: [live.id],
-    });
-    expect(q.service.get(safe.id)).toMatchObject({ status: "pending", queuedForRun: false });
-    expect(fs.existsSync(path.join(q.repo, "safe.txt"))).toBe(false);
-  });
-
-  it("does not trust a stored flag: it reads the command again", async () => {
-    const q = makeQueue(cleanup);
-    const item = await q.queue("git push origin feature");
-    expect(item.bulkEligible).toBe(true);
-    git(q.repo, "remote", "set-url", "origin", "git@github.com:flora-farms/shop.git");
-    expect(await q.service.approveBatch([item.id], anyone)).toMatchObject({ ok: false, status: 400, rejected: [item.id] });
-    expect(q.service.get(item.id)).toMatchObject({ bulkEligible: false, category: "production", status: "pending" });
-  });
-
-  it("runs safe items one after the other in one folder, each once", async () => {
+describe("several approvals in one folder", () => {
+  it("runs them one after the other, each once", async () => {
     const real = createCommandRunner({ timeoutMs: 10_000 });
     const ran: string[] = [];
     let now = 0;
@@ -383,26 +335,35 @@ describe("bulk approve", () => {
     const q = makeQueue(cleanup, { runner: { run, stopAll: real.stopAll } });
     const ids: string[] = [];
     for (const name of ["a", "b", "c"]) ids.push((await q.queue(`mkdir ${name}`)).id);
-    const [first, second] = await Promise.all([
-      q.service.approveBatch([...ids, ids[0]!], anyone),
-      q.service.approveBatch(ids, anyone),
-    ]);
-    expect([first.ok, second.ok].sort()).toEqual([false, true]);
+    // Every item is tapped twice, on two devices.
+    const taps = await Promise.all([...ids, ...ids].map((id) => q.service.approve(id, false, anyone)));
+    expect(taps.map((r) => r.status)).toEqual([202, 202, 202, 409, 409, 409]);
+    expect(taps[1]).toMatchObject({ item: { status: "pending", queuedForRun: true } });
     expect(await until(() => ids.every((id) => q.service.get(id)?.status === "succeeded"))).toBe(true);
     expect(fs.readdirSync(q.repo).sort()).toEqual([".git", "a", "b", "c"]);
     expect([ran, most]).toEqual([["mkdir a", "mkdir b", "mkdir c"], 1]);
   });
 
-  it("refuses stale, unknown and running items, and leaves out one that drifts on the way", async () => {
+  it("does not run one whose turn comes after the branch moved", async () => {
     const q = makeQueue(cleanup);
-    const a = await q.queue("mkdir a");
-    expect(await q.service.approveBatch([a.id, "DA-999"], anyone)).toMatchObject({ ok: false, status: 404, rejected: ["DA-999"] });
-    git(q.repo, "commit", "-q", "--allow-empty", "-m", "second");
-    expect(await q.service.approveBatch([a.id], anyone)).toMatchObject({ ok: true, accepted: [a.id] });
-    expect(await until(() => q.service.get(a.id)?.status === "stale")).toBe(true);
-    expect(await q.service.approveBatch([a.id], anyone)).toMatchObject({ ok: false, status: 409, rejected: [a.id] });
+    const first = await q.queue("sleep 0.3; git -c user.name=T -c user.email=t@example.com commit -q --allow-empty -m second");
+    const second = await q.queue("mkdir a");
+    expect(await q.service.approve(first.id, false, anyone)).toMatchObject({ ok: true, item: { status: "running" } });
+    expect(await q.service.approve(second.id, false, anyone)).toMatchObject({ ok: true, item: { queuedForRun: true } });
+    expect(await until(() => q.service.get(second.id)?.status === "stale")).toBe(true);
+    expect(q.service.get(first.id)?.status).toBe("succeeded");
+    expect(q.service.get(second.id)).toMatchObject({ queuedForRun: false, driftWarning: expect.stringMatching(/^Branch feature moved/) });
     expect(fs.existsSync(path.join(q.repo, "a"))).toBe(false);
   });
+
+  it("holds its limit when many requests arrive at once", async () => {
+    const q = makeQueue(cleanup);
+    const all = await Promise.all(
+      Array.from({ length: 104 }, (_, i) => q.service.defer({ command: `touch f${i}`, cwd: q.repo }, q.spaces))
+    );
+    expect(all.filter((r) => r.ok)).toHaveLength(100);
+    expect(all.find((r) => !r.ok)).toMatchObject({ status: 503 });
+  }, 30_000);
 });
 
 describe("dismissing", () => {
@@ -460,7 +421,7 @@ describe("the queue file", () => {
     const after = q.restart();
     expect(after.service.get(a.id)).toMatchObject({ status: "failed", note: expect.stringMatching(/result is unknown/) });
     expect(after.service.get(b.id)).toMatchObject({ status: "pending", queuedForRun: false });
-    expect(after.service.get(c.id)).toMatchObject({ status: "stale", bulkEligible: false });
+    expect(after.service.get(c.id)).toMatchObject({ status: "stale" });
     expect(fs.readdirSync(q.repo)).toEqual([".git"]);
     after.store.remove(c.id);
     const next = await q.restart().service.defer({ command: "ls", cwd: q.repo }, q.spaces);

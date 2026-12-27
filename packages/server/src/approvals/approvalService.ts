@@ -11,10 +11,9 @@ import {
 import { isHookHintPrivate, redactShellCommandSecrets, type PendingHookApprovalHint } from "../adapters/hookApprovals.js";
 import type { PrivacyPathPolicy } from "../privacy.js";
 import { isFinished, QUEUE_FULL, type ApprovalStore, type StoredApproval } from "./approvalStore.js";
-import { classifyCommand, type CommandClass } from "./classifyCommand.js";
 import type { CommandRunner, RunResult } from "./commandRunner.js";
 import { describeCommand } from "./describeCommand.js";
-import { gitPrint, readBranches, readGitState, readPushRemotes } from "./gitState.js";
+import { gitPrint, readGitState } from "./gitState.js";
 import type { CommandGuard, GuardVerdict } from "./guardScript.js";
 import { hardDenyReason } from "./hardDeny.js";
 import type { PaneNotices } from "./paneNotices.js";
@@ -30,7 +29,6 @@ export type ApprovalResult =
       readonly ok: true;
       readonly status: 200 | 201 | 202;
       readonly item?: DeferredApproval;
-      readonly accepted?: ReadonlyArray<string>;
     }
   | {
       readonly ok: false;
@@ -38,7 +36,6 @@ export type ApprovalResult =
       readonly error: string;
       readonly reason?: string;
       readonly locked?: boolean;
-      readonly rejected?: ReadonlyArray<string>;
       readonly item?: DeferredApproval;
     };
 type Refusal = Extract<ApprovalResult, { ok: false }>;
@@ -80,8 +77,6 @@ export interface ApprovalService {
   readonly defer: (req: DeferApprovalRequest, spaces: ReadonlyArray<Space>) => Promise<ApprovalResult>;
   /** `reviewedAt` is the `updatedAt` of the stale item that the person looked at. */
   readonly approve: (id: string, allowStale: boolean, caller: ApprovalCaller, reviewedAt?: number) => Promise<ApprovalResult>;
-  /** All or nothing: one id that is not bulk eligible, or not open, refuses the whole call. */
-  readonly approveBatch: (ids: ReadonlyArray<string>, caller: ApprovalCaller) => Promise<ApprovalResult>;
   readonly dismiss: (id: string, caller?: ApprovalCaller) => ApprovalResult;
   /** Queues a message for the pane that asked, and remembers it across a restart. */
   readonly notify: (id: string, text: string) => void;
@@ -133,8 +128,6 @@ export function createApprovalService(opts: {
   readonly guard: CommandGuard;
   readonly notices: PaneNotices;
   readonly privacy: PrivacyPathPolicy;
-  readonly productionOwners: ReadonlyArray<string>;
-  readonly scratchDir?: string;
   readonly protectedRoots?: ReadonlyArray<string>;
   readonly homeDir?: string;
   readonly clock?: () => number;
@@ -179,15 +172,6 @@ export function createApprovalService(opts: {
     return whole ? opts.guard(command, cwd) : { kind: "ok" };
   };
 
-  const classify = async (command: string, cwd: string): Promise<CommandClass> =>
-    classifyCommand(command, {
-      cwd,
-      homeDir,
-      scratchDir: opts.scratchDir,
-      productionOwners: opts.productionOwners,
-      ...(/\bpush\b/.test(command) ? { pushRemotes: await readPushRemotes(cwd), branches: await readBranches(cwd) } : {}),
-    });
-
   const isPrivatePath = (command: string, cwd: string): boolean =>
     isHookHintPrivate({ isPrivate: false, command, cwd } as PendingHookApprovalHint, opts.privacy, homeDir);
 
@@ -204,17 +188,14 @@ export function createApprovalService(opts: {
     if (verdict.kind === "unavailable") {
       return { kind: "unavailable", reason: "The safety guard did not answer, so the command was not queued." };
     }
-    const cls = await classify(c.command, cwd);
     const git = folder ? await readGitState(folder) : ({ kind: "error" } as const);
     const now = clock();
     return {
       kind: "ready",
       item: {
         status: "pending",
-        category: cls.category,
-        bulkEligible: replayable && cls.bulkEligible && git.kind !== "error",
         source: c.source,
-        ...describeCommand(c.command, { cwd, homeDir, category: cls.category }),
+        ...describeCommand(c.command, { cwd, homeDir }),
         reason: c.reason,
         command: c.command,
         cwd,
@@ -305,7 +286,7 @@ export function createApprovalService(opts: {
   }
 
   /** Every check between a person's tap and the command. The git check is last, and nothing is awaited after it. */
-  const launch = async (id: string, how: { force: boolean; bulk: boolean; caller: ApprovalCaller }): Promise<Launch> => {
+  const launch = async (id: string, how: { force: boolean; caller: ApprovalCaller }): Promise<Launch> => {
     const stop = (result: Refusal, patch: Partial<Omit<StoredApproval, "id">> = {}): Launch => {
       const updatedAt = Math.max(clock(), (store.get(id)?.updatedAt ?? 0) + 1);
       const item = save(id, { queuedForRun: false, updatedAt, ...patch });
@@ -324,7 +305,7 @@ export function createApprovalService(opts: {
     const verdict = await checkForbidden(item.command, item.cwd);
     if (verdict.kind === "denied") {
       const note = `The safety rules forbid this command: ${verdict.reason}`;
-      return stop(refuse(403, note, { reason: "hard_denied" }), { status: "stale", replayable: false, bulkEligible: false, note });
+      return stop(refuse(403, note, { reason: "hard_denied" }), { status: "stale", replayable: false, note });
     }
     if (verdict.kind === "unavailable") {
       const note = "The safety guard did not answer, so nothing was run. Try again.";
@@ -333,13 +314,6 @@ export function createApprovalService(opts: {
     if (realFolder(item.cwd) !== item.cwd) {
       const note = "The folder is gone or was moved, so nothing was run.";
       return stop(refuse(409, note, { reason: "stale" }), { status: "stale", stalePrint: null, driftWarning: note, note });
-    }
-    if (how.bulk) {
-      const cls = await classify(item.command, item.cwd);
-      if (!cls.bulkEligible) {
-        const note = "This now needs its own approval, so it was left out of the bulk approval.";
-        return stop(refuse(400, note, { reason: "not_bulk_eligible" }), { ...cls, note });
-      }
     }
     const print = gitPrint(await readGitState(item.cwd));
     // A state that cannot be read was not reviewed by anybody, so force does not help there.
@@ -505,7 +479,7 @@ export function createApprovalService(opts: {
       if (!caller.mayAct(id)) return lockedOut();
       const no = conflict(item, allowStale, reviewedAt);
       if (no) return no;
-      const how = { force: item.status === "stale", bulk: false, caller };
+      const how = { force: item.status === "stale", caller };
       if (!folderTail.has(item.cwd)) {
         claimed.add(id);
         return (await enqueue(id, item.cwd, how)).result;
@@ -514,61 +488,6 @@ export function createApprovalService(opts: {
       claimed.add(id);
       void enqueue(id, item.cwd, how);
       return { ok: true, status: 202, item: waiting };
-    },
-
-    async approveBatch(rawIds, caller) {
-      const ids = [...new Set(rawIds)];
-      const check = (): Refusal | null => {
-        const items = ids.map(visible);
-        const missing = ids.filter((_, i) => items[i] === null);
-        if (missing.length > 0) return refuse(404, "Some approvals are not in the queue any more.", { rejected: missing });
-        if (!ids.every((id) => caller.mayAct(id))) return lockedOut();
-        const single = ids.filter((_, i) => !items[i]!.bulkEligible);
-        if (single.length > 0) {
-          return refuse(400, `These need their own approval: ${single.join(", ")}. Nothing was run.`, {
-            reason: "not_bulk_eligible",
-            rejected: single,
-          });
-        }
-        const busy = ids.filter((_, i) => conflict(items[i]!, false) !== null);
-        if (busy.length > 0) {
-          return refuse(409, `These cannot be approved as they are now: ${busy.join(", ")}. Nothing was run.`, {
-            reason: "not_open",
-            rejected: busy,
-          });
-        }
-        return null;
-      };
-      const before = check();
-      if (before) return before;
-      for (const id of ids) {
-        const item = store.get(id);
-        const cls = item ? await classify(item.command, item.cwd) : null;
-        if (cls && !cls.bulkEligible && store.get(id)) save(id, { ...cls });
-      }
-      const after = check();
-      if (after) return after;
-      // No await from the last check to the last claim, so a double tap finds every item taken.
-      const marked: string[] = [];
-      try {
-        for (const id of ids) {
-          save(id, { queuedForRun: true });
-          marked.push(id);
-        }
-      } catch (err) {
-        // Not one of them starts, so none may look as if it waits for its turn.
-        for (const id of marked) {
-          try {
-            save(id, { queuedForRun: false });
-          } catch {
-            // Still not possible to save. It can be approved all the same, and a restart clears the mark.
-          }
-        }
-        throw err;
-      }
-      for (const id of ids) claimed.add(id);
-      for (const id of ids) void enqueue(id, store.get(id)!.cwd, { force: false, bulk: true, caller });
-      return { ok: true, status: 202, accepted: ids };
     },
 
     dismiss(id, caller) {

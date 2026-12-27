@@ -1,7 +1,6 @@
 import { Schema } from "effect";
 import type { Context, Hono } from "hono";
 import {
-  ApproveBatchRequest,
   ApproveDeferredRequest,
   DeferApprovalRequest,
   type DeferredApproval,
@@ -91,25 +90,6 @@ export function registerApprovalRoutes(
     const decoded = Schema.decodeUnknownEither(DeferApprovalRequest)(body.value);
     if (decoded._tag === "Left") return c.json({ ok: false, error: "'command' and 'cwd' are required." }, 400);
     return act(c, () => approvals.defer(decoded.right, getSnapshot().spaces));
-  });
-
-  app.post("/api/approvals/batch", async (c) => {
-    const body = await readJsonBounded(c.req.raw, MAX_BODY_BYTES);
-    if (!body.ok) return c.json({ ok: false, error: "A valid JSON body is required." }, body.status);
-    const decoded = Schema.decodeUnknownEither(ApproveBatchRequest)(body.value, { onExcessProperty: "error" });
-    // An unknown field is refused, so `allowStale` can never be thought to work here.
-    if (decoded._tag === "Left") return c.json({ ok: false, error: "The body must hold 1 to 50 'ids' and nothing else." }, 400);
-    const { ids } = decoded.right;
-    const { caller, maySee } = callerOf(c);
-    // One answer for ids that do not exist and ids this caller may not know about.
-    const missingIds = ids.filter((id) => {
-      const item = approvals.get(id);
-      return item === null || !maySee(item);
-    });
-    if (missingIds.length > 0) {
-      return send(c, { ok: false, status: 404, error: "Some approvals are not in the queue any more.", rejected: missingIds });
-    }
-    return act(c, () => approvals.approveBatch(ids, caller));
   });
 
   app.post("/api/approvals/:id/approve", async (c) => {

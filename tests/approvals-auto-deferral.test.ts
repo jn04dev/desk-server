@@ -105,7 +105,6 @@ describe("deferring a prompt nobody answers", () => {
           confirmTag: "a1b2c3-00000001",
           reason: "Confirmation required: rm",
           gitHeadSha: git(s.repo, "rev-parse", "HEAD"),
-          bulkEligible: true,
         },
       ],
     });
@@ -195,7 +194,7 @@ describe("deferring a prompt nobody answers", () => {
     const prompt = promptFor(s.repo, "rm -rf dist");
     await s.show(prompt, 5 * MINUTE);
     expect(s.service.getSummary().items).toMatchObject([
-      { status: "stale", bulkEligible: false, note: expect.stringMatching(/could not confirm/) },
+      { status: "stale", note: expect.stringMatching(/could not confirm/) },
     ]);
     outcome = { delivered: true };
     await s.show(prompt, 70_000);
@@ -289,15 +288,15 @@ describe("deferring a prompt nobody answers", () => {
     const s = setup(() => ({ delivered: true }));
     await s.show(promptFor(s.repo, "TOKEN=[secret hidden] ./run.sh", { exactCommand: null }), 5 * MINUTE);
     const [item] = s.service.getSummary().items;
-    expect(item).toMatchObject({ replayable: false, bulkEligible: false, status: "pending" });
+    expect(item).toMatchObject({ replayable: false, status: "pending" });
     expect(await s.service.approve(item!.id, true, { mayAct: () => true })).toMatchObject({ ok: false, reason: "not_replayable" });
   });
 
-  it("keeps a command that is too long to store as not runnable, and out of Bulk Approve", async () => {
+  it("keeps a command that is too long to store as not runnable", async () => {
     const s = setup(() => ({ delivered: true }));
     await s.show(promptFor(s.repo, `rm ${"dist/file.txt ".repeat(400)}`), 5 * MINUTE);
     expect(s.service.getSummary().items).toMatchObject([
-      { replayable: false, bulkEligible: false, note: expect.stringMatching(/no runnable copy/) },
+      { replayable: false, note: expect.stringMatching(/no runnable copy/) },
     ]);
   });
 

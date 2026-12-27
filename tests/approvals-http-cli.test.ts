@@ -169,22 +169,16 @@ describe("approvals over HTTP", () => {
     expect(Schema.decodeUnknownEither(DeskSnapshot)(JSON.parse(JSON.stringify(snap)))._tag).toBe("Right");
   });
 
-  it("rejects production work in a batch with 400, and unknown fields such as allowStale", async () => {
+  it("has no way to approve several commands with one request", async () => {
     const p = await startPair();
-    const defer = async (command: string) => (await p.onLocal("POST", "/api/approvals/defer", { command, cwd: p.q.repo })).json.item!.id;
-    const safe = await defer("mkdir a");
-    const live = await defer("git push origin main");
-    expect(await p.onLocal("POST", "/api/approvals/batch", { ids: [safe, live] })).toMatchObject({
-      status: 400,
-      json: { ok: false, rejected: [live], reason: "not_bulk_eligible" },
+    const { json } = await p.onLocal("POST", "/api/approvals/defer", { command: "mkdir a", cwd: p.q.repo });
+    const res = await fetch(`${p.localUrl}/api/approvals/batch`, {
+      method: "POST",
+      headers: { Origin: p.localUrl, "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: [json.item!.id] }),
     });
-    for (const body of [{ ids: [safe], allowStale: true }, { ids: [] }, {}, { ids: "all" }]) {
-      expect((await p.onLocal("POST", "/api/approvals/batch", body)).status).toBe(400);
-    }
-    expect(p.q.service.get(safe)?.status).toBe("pending");
-    expect(await p.onLocal("POST", "/api/approvals/batch", { ids: [safe] })).toMatchObject({ status: 202, json: { accepted: [safe] } });
-    expect(await until(() => p.q.service.get(safe)?.status === "succeeded")).toBe(true);
-    expect((await p.onLocal("POST", `/api/approvals/${live}/dismiss`)).status).toBe(200);
+    expect(res.status).toBe(404);
+    expect(p.q.service.get(json.item!.id)?.status).toBe("pending");
   });
 
   it("refuses hard-denied commands, bad bodies, missing Origin and unpaired devices", async () => {
@@ -220,16 +214,12 @@ describe("approvals over HTTP", () => {
       expect((await p.onRemote("POST", `/api/approvals/${hidden}/${action}`)).status).toBe(404);
     }
     // The same answer for a private id and for one that does not exist.
-    expect(await p.onRemote("POST", "/api/approvals/batch", { ids: [shown, hidden, "DA-999"] })).toMatchObject({
-      status: 404,
-      json: { rejected: [hidden, "DA-999"] },
-    });
+    expect(await p.onRemote("POST", `/api/approvals/${hidden}/approve`)).toEqual(await p.onRemote("POST", "/api/approvals/DA-999/approve"));
     // A Space that Desk no longer knows counts as private.
     p.q.store.update(shown, { spaceId: "gone" });
     for (const url of [`/api/approvals/${shown}/approve`, `/api/approvals/${shown}/dismiss`]) {
       expect((await p.onRemote("POST", url)).status).toBe(404);
     }
-    expect((await p.onRemote("POST", "/api/approvals/batch", { ids: [shown] })).status).toBe(404);
     p.q.store.update(shown, { spaceId: open.workspaceId });
     expect(p.q.service.get(shown)?.status).toBe("pending");
     expect((await p.onRemote("POST", `/api/approvals/${shown}/approve`)).status).toBe(202);
@@ -276,7 +266,6 @@ describe("desk-defer-approval", () => {
     expect(first).toMatchObject({ code: 0, out: expect.stringMatching(/^Queued as DA-001: rm dist\nIt has not run\./) });
     expect(p.q.service.get("DA-001")).toMatchObject({ cwd: p.q.repo, paneId: env.HERDR_PANE_ID, reason: "The Space says: free space" });
     expect(await run(["-"], { env, cwd: p.q.repo, stdin: "rm -rf dist\n" })).toMatchObject({ code: 0, out: expect.stringMatching(/^Already waiting as DA-001/) });
-    expect((await run(["git push origin main"], { env, cwd: p.q.repo })).out).toMatch(/needs its own approval/);
     expect(await run(["rm -rf ~"], { env, cwd: p.q.repo })).toMatchObject({ code: 1, err: expect.stringMatching(/can never be queued/) });
     expect(JSON.parse((await run(["--json", "ls"], { env, cwd: p.q.repo })).out)).toMatchObject({ ok: true });
   });

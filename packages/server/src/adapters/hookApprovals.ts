@@ -8,7 +8,7 @@ import {
   stripAnsi,
   type PrivacyPathPolicy,
 } from "../privacy.js";
-import { exactHookCommand } from "../approvals/exactCommand.js";
+import { exactHookCommand } from "./exactHookCommand.js";
 import { stripBoxBorder } from "./permissionKeys.js";
 import { AGY_APPROVAL_QUESTION_LINE_RE } from "./agyApprovalDialogs.js";
 

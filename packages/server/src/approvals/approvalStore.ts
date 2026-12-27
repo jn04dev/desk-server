@@ -29,7 +29,7 @@ const ID_RE = /^DA-(\d{3,9})$/;
 
 export const QUEUE_FULL = "The approvals queue is full. Approve or dismiss some items first.";
 
-export const isFinished =(a: Pick<StoredApproval, "status">): boolean =>
+export const isFinished = (a: Pick<StoredApproval, "status">): boolean =>
   a.status === "succeeded" || a.status === "failed" || a.status === "dismissed";
 
 export interface ApprovalStore {
@@ -54,7 +54,6 @@ function withoutSecrets<T extends Omit<StoredApproval, "id">>(item: T): T {
     ...item,
     command,
     replayable: item.replayable && whole,
-    bulkEligible: item.bulkEligible && whole,
     title: redactShellCommandSecrets(item.title),
     plainSummary: redactShellCommandSecrets(item.plainSummary),
     reason: redactShellCommandSecrets(item.reason),
@@ -79,7 +78,6 @@ function afterRestart(item: StoredApproval, now: number): StoredApproval {
       ...item,
       arming: false,
       status: "stale",
-      bulkEligible: false,
       stalePrint: item.gitPrint,
       updatedAt: now,
       note: "Desk stopped while it was cancelling the prompt. Check that the command did not run already.",

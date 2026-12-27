@@ -68,6 +68,7 @@ export * from "./adapters/herdr.js";
 export * from "./adapters/herdrArtifacts.js";
 export * from "./adapters/herdrEvents.js";
 export * from "./adapters/herdrStability.js";
+export * from "./adapters/exactHookCommand.js";
 export * from "./adapters/hookApprovals.js";
 export * from "./adapters/filePreview.js";
 export * from "./adapters/sessionMetadata.js";

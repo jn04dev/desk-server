@@ -114,9 +114,8 @@ export async function runDeskDeferApproval(argv: ReadonlyArray<string>, io: Desk
       return 1;
     }
     if (!values.json) {
-      const { id, title, bulkEligible } = body.item;
+      const { id, title } = body.item;
       io.out(`${res.status === 201 ? "Queued" : "Already waiting"} as ${id}: ${title}`);
-      if (!bulkEligible) io.out("It needs its own approval; Bulk Approve leaves it out.");
       io.out("It has not run. Do not run it yourself. Continue with work that does not depend on it.");
     }
     return 0;

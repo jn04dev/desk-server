@@ -57,8 +57,6 @@ export function startApprovals(opts: {
     runner: createCommandRunner({ timeoutMs: settings.commandTimeoutMs }),
     guard: createGuardScript(demo ? null : settings.guardScript),
     privacy: cfg.privacy ?? { shareableRoots: [], privatePathPatterns: [] },
-    productionOwners: settings.productionOwners,
-    scratchDir: cfg.scratchDir,
     protectedRoots: cfg.paths?.vaultDir ? [cfg.paths.vaultDir] : [],
     clock,
     onChanged,

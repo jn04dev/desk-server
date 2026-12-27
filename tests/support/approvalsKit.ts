@@ -60,7 +60,6 @@ export function makeQueue(cleanup: Cleanup, opts: { guard?: CommandGuard; timeou
         return guard(command, cwd);
       },
       privacy: { shareableRoots: [dir], privatePathPatterns: [] },
-      productionOwners: ["flora-farms"],
       homeDir: path.join(dir, "home"),
       clock: () => now,
       onChanged: () => changes++,

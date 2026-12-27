@@ -10,15 +10,12 @@ export interface ApprovalsConfig {
   readonly guardScript: string | null;
   /** How long an approved command may run. */
   readonly commandTimeoutMs: number;
-  /** GitHub owners whose repositories count as live production, whatever the branch. */
-  readonly productionOwners: ReadonlyArray<string>;
 }
 
 export const DEFAULT_APPROVALS_CONFIG: ApprovalsConfig = {
   timeoutMs: 300_000,
   guardScript: null,
   commandTimeoutMs: 600_000,
-  productionOwners: ["flora-farms"],
 };
 
 export function resolveApprovalsConfig(
@@ -33,7 +30,7 @@ export function resolveApprovalsConfig(
   if (typeof raw !== "object" || Array.isArray(raw)) {
     return Effect.fail(new ConfigError({ key: "approvals", message: "approvals must be an object" }));
   }
-  const { timeoutMs, guardScript, commandTimeoutMs, productionOwners } = {
+  const { timeoutMs, guardScript, commandTimeoutMs } = {
     ...DEFAULT_APPROVALS_CONFIG,
     ...(raw as Record<string, unknown>),
   };
@@ -46,13 +43,9 @@ export function resolveApprovalsConfig(
   if (guardScript !== null && (typeof guardScript !== "string" || !/^(?:~\/|\/)/.test(guardScript))) {
     return fail("guardScript", "must be the full path of the guard script, or null");
   }
-  if (!Array.isArray(productionOwners) || !productionOwners.every((o) => typeof o === "string" && /^[\w.-]+$/.test(o))) {
-    return fail("productionOwners", "must be a list of GitHub owner names");
-  }
   return Effect.succeed({
     timeoutMs,
     commandTimeoutMs,
-    productionOwners,
     guardScript: typeof guardScript === "string" ? path.resolve(guardScript.replace(/^~(?=\/)/, home)) : null,
   });
 }

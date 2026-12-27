@@ -155,7 +155,6 @@ export function createAutoDeferral(opts: {
       store.update(id, {
         arming: false,
         status: "stale",
-        bulkEligible: false,
         stalePrint: gitPrint,
         updatedAt: clock(),
         note: "Desk could not confirm that the prompt was cancelled. Check in Terminal that the command did not run already.",
