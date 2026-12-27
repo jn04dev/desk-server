@@ -23,6 +23,8 @@ export interface SharedAgendaItem {
   /** Web and Linear links only: file paths and Space ids mean nothing on another host. */
   readonly links: ReadonlyArray<Pick<AgendaLink, "kind" | "label" | "target">>;
   readonly spaceLabel: string | null;
+  /** Labels of the Spaces the item links to. Space ids differ per host, so links are rebuilt by label. */
+  readonly linkedSpaceLabels: ReadonlyArray<string>;
   /** The latest change was a person's. A later agent edit, forced or not, does not count as one. */
   readonly byPerson: boolean;
   readonly updatedAt: string;
@@ -69,6 +71,7 @@ export function shareableAgendaItems(
       curator: item.curator,
       links: portableLinks(item.links),
       spaceLabel: item.spaceLabel,
+      linkedSpaceLabels: item.links.filter((l) => l.kind === "space").map((l) => l.label),
       byPerson: item.userEditedAt !== null && item.userEditedAt === item.updatedAt,
       updatedAt: item.updatedAt,
     });
@@ -128,9 +131,9 @@ export async function readAgenda(port: number): Promise<AgendaItem[]> {
 }
 
 /**
- * Writes incoming items to this host. Returns the hashes of those written in full. An item that belongs to
- * a Space is written only if that Space is open and public here: without its Space it would lose the
- * Space's privacy on this host.
+ * Writes incoming items to this host. Returns the hashes of those written in full. An item tied to Spaces,
+ * by assignment or by link, is written only if each of them is open and public here, and it keeps those
+ * ties: without them it would lose the Space's privacy on this host.
  */
 export async function applyAgenda(
   port: number,
@@ -153,15 +156,24 @@ export async function applyAgenda(
     const existing = current.get(item.sourceRef);
     const parent = item.parentRef ? current.get(item.parentRef) : undefined;
     if (
-      refusedSpace(item.spaceLabel) ||
+      !Array.isArray(item.linkedSpaceLabels) ||
+      [item.spaceLabel, ...item.linkedSpaceLabels].some(refusedSpace) ||
       (existing && untouchable(existing)) ||
       (item.parentRef && !(parent && !untouchable(parent)))
     ) {
       skipped++;
       continue;
     }
-    const linksChanged = JSON.stringify(portableLinks(existing?.links ?? [])) !== JSON.stringify(item.links);
-    const keptLinks = (existing?.links ?? []).filter((l) => l.kind === "file" || l.kind === "space");
+    const have = existing?.links ?? [];
+    const linked = new Set(have.filter((l) => l.kind === "space").map((l) => spaceKey(l.label)));
+    const spaceLinks = item.linkedSpaceLabels
+      .filter((label) => !linked.has(spaceKey(label)))
+      .map((label) => ({ kind: "space" as const, label, target: label }));
+    const linksChanged = spaceLinks.length > 0 || JSON.stringify(portableLinks(have)) !== JSON.stringify(item.links);
+    const keptLinks = have.filter((l) => l.kind === "file" || l.kind === "space");
+    const retie =
+      item.spaceLabel !== null &&
+      (!existing?.spaceLabel || spaceKey(existing.spaceLabel) !== spaceKey(item.spaceLabel));
     const res = await loopbackJson(port, "POST", "/api/agenda/items", {
       sourceRef: item.sourceRef,
       parent: item.parentRef,
@@ -173,8 +185,8 @@ export async function applyAgenda(
       priority: item.priority,
       rank: item.rank,
       curator: item.curator,
-      ...(linksChanged ? { links: [...keptLinks, ...item.links] } : {}),
-      ...(!existing && item.spaceLabel ? { space: item.spaceLabel } : {}),
+      ...(linksChanged ? { links: [...keptLinks, ...spaceLinks, ...item.links] } : {}),
+      ...(retie ? { space: item.spaceLabel } : {}),
       actor: item.byPerson ? "user" : "agent",
     });
     const j = res.json;

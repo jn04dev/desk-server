@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgendaItem } from "@desk-v2/schema";
 import { spaceKey } from "../packages/server/src/privacy.js";
@@ -9,7 +11,12 @@ import {
   shareableAgendaItems,
   type SharedAgendaItem,
 } from "../packages/server/src/companion/agendaSync.js";
-import { handlePeerRequest, type Peer, type PeerRequest } from "../packages/server/src/companion/peer.js";
+import {
+  handlePeerRequest,
+  readAgendaGate,
+  type Peer,
+  type PeerRequest,
+} from "../packages/server/src/companion/peer.js";
 import { runSync } from "../packages/server/src/companion/sync.js";
 import { startCompanionHost, type CompanionHost } from "./helpers/companionHost.js";
 
@@ -187,11 +194,62 @@ describe("companion agenda sync", () => {
       sourceRef: `in-${i}`,
       spaceLabel,
     }));
+    const linked = [["AURORA BOOKING"], ["DESK V2", "Not open on the pi"]].map((linkedSpaceLabels, i) => ({
+      ...template!,
+      sourceRef: `link-${i}`,
+      linkedSpaceLabels,
+    }));
+    const unstated = { ...template!, sourceRef: "no-list", linkedSpaceLabels: undefined as unknown as string[] };
     const spaces = pi.server.getSnapshot().spaces;
-    const result = await applyAgenda(pi.port, incoming, spaces, new Set([spaceKey("CORE API WORKER")]));
-    expect(result.skipped).toBe(3);
+    const withheld = new Set([spaceKey("CORE API WORKER")]);
+    const result = await applyAgenda(pi.port, [...incoming, ...linked, unstated], spaces, withheld);
+    expect(result.skipped).toBe(6);
     expect(Object.keys(result.written)).toEqual(["in-2"]);
     expect((await bySourceRef(pi, "in-2"))?.spaceLabel).toBe("DESK V2");
+  });
+
+  it("rebuilds Space links by label, so sealing that Space also hides the copy", async () => {
+    const { mac, pi, sync } = await pair();
+    await upsert(mac, { title: "Linked", sourceRef: "l-1", links: [{ kind: "space", target: "DESK V2" }] });
+    expect(await sync()).toEqual({ pulled: 0, pushed: 1, skipped: 0 });
+    const copy = (await bySourceRef(pi, "l-1"))!;
+    expect(copy.links.map((l) => [l.kind, l.label])).toEqual([["space", "DESK V2"]]);
+    pi.seal("DESK V2");
+    expect((await bySourceRef(pi, "l-1"))?.local).toBe(true);
+    expect(await sync()).toEqual({ pulled: 0, pushed: 0, skipped: 0 });
+  });
+
+  it("ties an item it already holds to the Space of the incoming version", async () => {
+    const { mac, pi, sync } = await pair();
+    await upsert(mac, { title: "Task", sourceRef: "t-1" });
+    await sync();
+    await tick();
+    await upsert(mac, { title: "Now in a Space", sourceRef: "t-1", space: "DESK V2" });
+    expect(await sync()).toEqual({ pulled: 0, pushed: 1, skipped: 0 });
+    expect(await bySourceRef(pi, "t-1")).toMatchObject({ title: "Now in a Space", spaceLabel: "DESK V2" });
+  });
+
+  it("withholds a closed Space whose newest record is private", async () => {
+    const { mac } = await pair();
+    const key = spaceKey("CLOSED PRIVATE");
+    const record = { id: "r1", text: "x", at: "2026-12-26T10:00:00.000Z", local: true };
+    fs.mkdirSync(path.join(mac.stateDir, "feeds"), { recursive: true });
+    fs.writeFileSync(path.join(mac.stateDir, "feeds", `${key}.jsonl`), `${JSON.stringify(record)}\n`);
+    const gate = await readAgendaGate({ stateDir: mac.stateDir, port: mac.port, excludeSpaces: [] });
+    expect([...gate.withheld]).toContain(key);
+  });
+
+  it("moves nothing when the other side does not say which Spaces are private", async () => {
+    const { mac, pi } = await pair();
+    await upsert(mac, { title: "Task", sourceRef: "t-1" });
+    const ctx = { stateDir: pi.stateDir, port: pi.port, excludeSpaces: [] };
+    const bare = { op: "agenda-export" } as unknown as PeerRequest;
+    await expect(handlePeerRequest(bare, ctx)).rejects.toThrow(/which Spaces are private/);
+    const silent: Peer = async () => ({ ok: true, v: 1 });
+    const here = { stateDir: mac.stateDir, port: mac.port, excludeSpaces: [], peer: silent, dryRun: false };
+    for (const feeds of [true, false]) {
+      await expect(runSync({ ...here, feeds, agenda: !feeds })).rejects.toThrow(/which Spaces are private/);
+    }
   });
 
   it("syncs no Agenda items while Herdr is offline on either host", async () => {
@@ -219,6 +277,7 @@ describe("companion agenda sync", () => {
       curator: null,
       links: [],
       spaceLabel: null,
+      linkedSpaceLabels: [],
       byPerson: false,
       updatedAt,
     });

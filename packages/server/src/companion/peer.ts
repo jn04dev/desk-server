@@ -92,16 +92,25 @@ export async function readFeedState(ctx: HostContext, callerPrivate: ReadonlyArr
  */
 export async function readAgendaGate(ctx: HostContext, callerPrivate: ReadonlyArray<string> = []) {
   const live = await readLiveSpaces(ctx.port);
-  const withheld = privateSpaceKeys(live, new Map(), ctx.excludeSpaces);
+  // The feed files too: they are how a closed Space is known to have been private.
+  const withheld = privateSpaceKeys(live, scanAllFeeds(ctx.stateDir), ctx.excludeSpaces);
   for (const key of callerPrivate) withheld.add(key);
   return { live, withheld };
 }
 
+/** A side that does not say which Spaces are private gets nothing: an absent list is not an empty one. */
+export function requirePrivateKeys(keys: unknown): ReadonlyArray<string> {
+  if (!Array.isArray(keys) || !keys.every((k) => typeof k === "string")) {
+    throw new Error("the other host did not say which Spaces are private; update both hosts to the same build");
+  }
+  return keys;
+}
+
 export async function handlePeerRequest(req: PeerRequest, ctx: HostContext): Promise<PeerResponse> {
   const ok = { ok: true, v: PEER_PROTOCOL } as const;
+  if (req.op === "ping") return ok;
+  requirePrivateKeys(req.privateKeys);
   switch (req.op) {
-    case "ping":
-      return ok;
     case "index": {
       const { scans, privateKeys } = await readFeedState(ctx, req.privateKeys);
       return { ...ok, privateKeys: [...privateKeys], index: indexFeeds(scans, privateKeys) };

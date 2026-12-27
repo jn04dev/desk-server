@@ -9,7 +9,7 @@ import {
   type AgendaHashes,
 } from "./agendaSync.js";
 import { appendFeedRecords, indexFeeds, pickRecords, planFeedSync } from "./feedSync.js";
-import { readAgendaGate, readFeedState, type HostContext, type Peer } from "./peer.js";
+import { readAgendaGate, readFeedState, requirePrivateKeys, type HostContext, type Peer } from "./peer.js";
 
 export interface SyncOptions extends HostContext {
   readonly peer: Peer;
@@ -31,7 +31,7 @@ const count = (plan: Readonly<Record<string, ReadonlyArray<string>>>) =>
 async function syncFeeds(opts: SyncOptions): Promise<NonNullable<SyncReport["feeds"]>> {
   const local = await readFeedState(opts);
   const remote = await opts.peer({ op: "index", privateKeys: [...local.privateKeys] });
-  const privateKeys = new Set([...local.privateKeys, ...(remote.privateKeys ?? [])]);
+  const privateKeys = new Set([...local.privateKeys, ...requirePrivateKeys(remote.privateKeys)]);
   const plan = planFeedSync(indexFeeds(local.scans, privateKeys), remote.index ?? {}, privateKeys);
   if (opts.dryRun) return { pulled: count(plan.pull), pushed: count(plan.push) };
 
@@ -67,7 +67,7 @@ async function syncAgenda(opts: SyncOptions): Promise<NonNullable<SyncReport["ag
   const last = readHashes(stateFile);
   const gate = await readAgendaGate(opts);
   const remote = await opts.peer({ op: "agenda-export", privateKeys: [...gate.withheld] });
-  const withheld = new Set([...gate.withheld, ...(remote.privateKeys ?? [])]);
+  const withheld = new Set([...gate.withheld, ...requirePrivateKeys(remote.privateKeys)]);
   const mine = shareableAgendaItems(await readAgenda(opts.port), withheld);
   const plan = planAgendaSync(mine, remote.items ?? [], last);
   if (opts.dryRun) return { pulled: plan.toMine.length, pushed: plan.toTheirs.length, skipped: 0 };
