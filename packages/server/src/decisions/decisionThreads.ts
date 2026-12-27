@@ -13,7 +13,7 @@ import {
 } from "@desk-v2/schema";
 import { resolveDecisionPane } from "../adapters/askJake.js";
 import { isLocalRecord } from "../privacy.js";
-import { isSpacePrivateForRemote } from "../remotePrivacy.js";
+import { isDecisionPrivateForRemote, isSpacePrivateForRemote } from "../remotePrivacy.js";
 import { createDocStore } from "../store/docStore.js";
 
 const FACTS_TTL_MS = 2 * 60 * 1000;
@@ -84,6 +84,10 @@ export interface DecisionThreads {
 /** What an agent wrote before it asked for a permission is not its answer yet. */
 const isBusy = (pane: Pane): boolean => pane.status === "working" || pane.status === "blocked";
 
+/** By the decision itself, or by the Space of the agent that hears about it. */
+const isPrivateTalk = (decision: DecisionCard, target: Space, spaces: ReadonlyArray<Space>): boolean =>
+  isSpacePrivateForRemote(target) || isDecisionPrivateForRemote(decision, spaces);
+
 function lastReply(space: Space, paneId: string): FeedItem | null {
   return space.feed.findLast((f) => f.role === "assistant" && f.paneId === paneId && f.text.trim() !== "") ?? null;
 }
@@ -94,7 +98,12 @@ const clip = (text: string): string =>
 export function createDecisionThreads(opts: {
   /** The shared `desk-v2.db`, or null to keep everything in memory. */
   readonly db: DatabaseSync | null;
-  readonly send: (paneId: string, text: string, req: SteerRequest, space: Space) => Promise<SendPromptResponse>;
+  readonly send: (
+    paneId: string,
+    text: string,
+    req: SteerRequest,
+    target: { readonly spaceKey: string; readonly isPrivate: boolean }
+  ) => Promise<SendPromptResponse>;
   /** Reads git and GitHub for a folder. Absent in demo mode. */
   readonly readFacts?: (cwd: string) => Promise<ReadonlyArray<DecisionFact>>;
   readonly isPrivatePath: (cwd: string) => boolean;
@@ -141,7 +150,7 @@ export function createDecisionThreads(opts: {
       return;
     }
     candidates.delete(row.decisionId);
-    const local = isLocalRecord(reply) || isLocalRecord(decision) || isSpacePrivateForRemote(space);
+    const local = isLocalRecord(reply) || isPrivateTalk(decision, space, spaces);
     const message: DecisionMessage = { id: reply.id, from: "agent", text: clip(reply.text), at: reply.at, local };
     save({ ...row, awaiting: null, messages: withMessage(row, message) });
   };
@@ -188,18 +197,18 @@ export function createDecisionThreads(opts: {
     const words = req.text.replace(/\s*[\r\n]+\s*/g, " ").trim();
     const lastReplyId = lastReply(space, pane.paneId)?.id ?? null;
     const sentAt = clock();
+    const local = isPrivateTalk(decision, space, spaces);
     const res = await opts.send(
       pane.paneId,
       `About decision ${decision.id} (it stays open, this is not the answer): ${words}`,
       req,
-      space
+      { spaceKey: space.spaceKey, isPrivate: local }
     );
     if (!res.delivered && res.uncertain !== true) {
       return { ok: false, status: 502, error: res.error ?? "Desk could not deliver this message." };
     }
     // Read the row only now: the draft may have changed while the message was on its way.
     const row = rowOf(decision.id);
-    const local = isLocalRecord(decision) || isSpacePrivateForRemote(space);
     const message: DecisionMessage = {
       id: requestId,
       from: "person",

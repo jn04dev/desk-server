@@ -87,6 +87,7 @@ async function pullRequestFacts(run: FactRunner, cwd: string, head: string): Pro
     headRefOid: string;
     statusCheckRollup: ReadonlyArray<CheckRow> | null;
   };
+  if (typeof pr.number !== "number" || typeof pr.state !== "string") return [];
   const state = pr.state === "OPEN" ? (pr.isDraft ? "draft" : "open") : String(pr.state).toLowerCase();
   const ci = ciFact(pr.statusCheckRollup ?? [], pr.headRefOid === head);
   return [

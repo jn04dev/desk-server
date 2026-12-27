@@ -151,19 +151,22 @@ export function createSpaceInbox(opts: {
       const now = clock();
       const nowIso = new Date(now).toISOString();
       const last = row.lastEntryId ? calendar.get(row.lastEntryId) : undefined;
-      const extended = last && (row.settled !== null || sameDay(last.endAt, now)) ? last : undefined;
+      const local = isSpacePrivateForRemote(space);
+      // A sealed entry is never changed through a Space that is public now: that one gets its own.
+      const sealed = !local && last?.local === true;
+      const extended = last && !sealed && (row.settled !== null || sameDay(last.endAt, now)) ? last : undefined;
+      const began = sealed && last.endAt > row.activeSince ? last.endAt : row.activeSince;
       const entry: CalendarEntry = {
         id: extended?.id ?? `cal-${crypto.randomBytes(6).toString("hex")}`,
         workspaceId: space.workspaceId,
         spaceKey: space.spaceKey,
         label: space.label,
         outcome,
-        startAt: extended?.startAt ?? row.activeSince,
+        startAt: extended?.startAt ?? began,
         // Changing the outcome of a Space that is settled already is not more work on it.
         endAt: row.settled && extended ? extended.endAt : nowIso,
         agendaItemId: opts.findAgendaItem?.(space) ?? null,
-        // A sealed entry stays sealed: its days belong to the private time too.
-        local: isSpacePrivateForRemote(space) || extended?.local === true,
+        local,
         updatedAt: nowIso,
       };
       calendar.put(entry.id, entry);

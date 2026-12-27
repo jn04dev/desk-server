@@ -2,7 +2,6 @@ import { Effect } from "effect";
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
 import type { DeskConfig } from "../config.js";
 import { isPrivatePath } from "../privacy.js";
-import { isSpacePrivateForRemote } from "../remotePrivacy.js";
 import type { EventStoreApi } from "../store/sqlite.js";
 import { readDecisionFacts } from "./decisionFacts.js";
 import { createDecisionThreads, type DecisionThreads } from "./decisionThreads.js";
@@ -19,13 +18,13 @@ export function startDecisionThreads(opts: {
   const { cfg, herdr, store, demo, onChanged } = opts;
   return createDecisionThreads({
     db: store.db ?? null,
-    send: (paneId, text, { decision, requestId, deviceId, portKind }, space) =>
+    send: (paneId, text, { decision, requestId, deviceId, portKind }, { spaceKey, isPrivate }) =>
       Effect.runPromise(
         herdr.sendPrompt(paneId, text, `steer-${decision.id}-${requestId}`, {
           deviceId,
           portKind,
-          spaceKey: space.spaceKey,
-          isPrivate: isSpacePrivateForRemote(space),
+          spaceKey,
+          isPrivate,
         })
       ),
     readFacts: demo ? undefined : (cwd) => readDecisionFacts(cwd),

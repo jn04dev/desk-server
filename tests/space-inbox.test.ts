@@ -196,14 +196,17 @@ describe("the calendar", () => {
     expect(k.inbox.getSummary().calendarRevision).toBe(after);
   });
 
-  it("keeps a sealed entry sealed when the Space is public again on the same day", () => {
+  it("leaves a sealed entry alone when the Space is public again, and starts a new one", () => {
     const k = makeInbox();
+    k.inbox.observe(fleet([space({ local: true })]));
+    k.tick(HOUR);
     k.inbox.settle(space({ local: true }), "paused", fleet([space({ local: true })]));
     k.tick(HOUR);
-    k.inbox.wake("w1");
     const { entry } = k.inbox.settle(space(), "finished", fleet([space()]));
-    expect(k.inbox.listCalendar(everything).entries).toHaveLength(1);
-    expect(entry.local).toBe(true);
+    expect(k.inbox.listCalendar(everything).entries).toMatchObject([{ outcome: "paused", local: true }, { id: entry.id, local: false }]);
+    // The new one does not tell when the private work began.
+    expect(entry.startAt).toBe(iso(T0 + HOUR));
+    expect(k.inbox.settle(space(), "dropped", fleet([space()])).entry).toMatchObject({ id: entry.id, outcome: "dropped" });
   });
 
   it("changes nothing when the entry cannot be saved", () => {

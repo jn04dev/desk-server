@@ -113,6 +113,18 @@ describe("the thread of a decision", () => {
     expect(saved("secret plan", false, true)).toBe(true);
   });
 
+  it("marks what is said about a private decision, also when its agent works in a public Space", async () => {
+    const k = makeThreads();
+    const old = row("a", T0 - 1000);
+    const named = space({ workspaceId: "w2", spaceKey: "key-w1", local: true });
+    const asked = (feed = [old]) => space({ spaceKey: "key-other", feed });
+    await k.steer("Why?", "r-1", [asked(), named]);
+    const done = fleet([asked([old, row("b", T0 + 2000)]), named], open);
+    k.threads.observe(done);
+    k.threads.observe(done);
+    expect(k.show().messages.map((m) => [m.from, m.local])).toEqual([["person", true], ["agent", true]]);
+  });
+
   it("goes to the lead pane when the pane that asked is retired, and nowhere when that one is blocked", async () => {
     const k = makeThreads();
     const lead = pane({ paneId: "w1:p2" });
