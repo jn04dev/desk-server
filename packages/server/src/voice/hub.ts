@@ -198,6 +198,12 @@ export function makeVoiceService(opts: {
     if (!entry) {
       return { ok: false, error: "confirmation expired or not found" };
     }
+    if (entry.dispatch) {
+      const card = { kind: "send", action: "dispatch_work" };
+      if (!approved) return { ok: true, ...card, cancelled: true };
+      const outcome = await entry.dispatch(entry.requestId);
+      return { ok: outcome.delivered, ...card, ...outcome };
+    }
     if (!approved) {
       return {
         ok: true,

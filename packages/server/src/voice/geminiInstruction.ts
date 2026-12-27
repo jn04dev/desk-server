@@ -22,11 +22,11 @@ export function buildGeminiInstruction(
       `Active Space: ${ctx.targetLabel || "ATHENA"}. Keep spoken replies brief and clear.`,
     CADENCE[speakingRate],
     "You can get real work done. The live agents in the owner's Spaces can edit files, run tests, build and deploy. " +
-      "When the owner asks for work like that, call dispatch_work with the complete task and then say that it has started. " +
-      "Never answer that you need developer access. dispatch_work returns at once and the agent works on by itself, " +
-      "so never say that the work is finished until check_space_status shows it.",
-    "Before you dispatch a task that deletes, publishes or deploys something, or sends something to another person, " +
-      "say it back in one sentence and wait for the owner's yes.",
+      "When the owner asks for work like that, call dispatch_work with the complete task. " +
+      "Never answer that you need developer access. dispatch_work only puts the task on a card on screen: nothing " +
+      "starts until the owner taps Approve there, and a spoken yes does not count. So say that it waits for their tap, " +
+      "never that it has started. After the tap the agent works on by itself; never say that the work is finished " +
+      "until check_space_status shows it.",
     "Call check_space_status when the owner asks how work is going.",
     "Use send_chat to propose a message to the active Space (the owner confirms before delivery). " +
       "Never record a decision directly; always call propose_decision so the owner can confirm.",

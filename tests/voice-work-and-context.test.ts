@@ -12,6 +12,7 @@ import {
   deskToolDeclarations,
   readSpaceFeed,
   VoiceTranscriptLog,
+  type DispatchProposal,
   type HerdrAdapterApi,
 } from "@desk-v2/server";
 import { feedItem, iso, NOW, pane, snapshot, space } from "./helpers/voiceSpaces.js";
@@ -89,39 +90,61 @@ function tools(spaces: Space[], sent: Partial<SendPromptResponse> = { delivered:
   const readTerminal = vi.fn((paneId: string) =>
     Effect.succeed({ ok: true, paneId, local: true, lines: "\nRunning tests\n\n12 passed\n" })
   );
+  const staged: DispatchProposal[] = [];
   const work = createVoiceWorkTools({
-    sessionId: "s1",
     portKind: "remote",
     getSnapshot: () => snapshot(state.spaces),
     herdr: { sendPrompt, readTerminal } as unknown as HerdrAdapterApi,
     clock: () => state.now,
     emit: (ev) => events.push(ev),
     feedStateDir: dir,
+    stage: (proposal) => {
+      staged.push(proposal);
+      const { space, paneId, text } = proposal;
+      return {
+        confirmId: `k${staged.length}`,
+        kind: "send",
+        space,
+        paneId,
+        decisionId: null,
+        question: null,
+        text,
+        yes: false,
+        boundary: "voice_dispatch",
+        expiresAt: state.now + 60_000,
+      };
+    },
   });
-  return { work, state, events, sendPrompt, readTerminal };
+  /** The owner taps Approve on the newest card. */
+  const approve = () => staged.at(-1)!.run(`vdsp-k${staged.length}`);
+  return { work, state, events, staged, approve, sendPrompt, readTerminal };
 }
 
 describe("dispatch_work", () => {
-  it("sends the task to the Space's agent, records it and returns", async () => {
+  it("puts the task on a card, and on approval sends it to the Space's agent and records it", async () => {
     const t = tools([space(), space({ spaceKey: "web", label: "WEB", panes: [pane({ paneId: "w2:p1" })] })]);
-    const res = await t.work.dispatchWork({ task: " fix the login test ", space: "web" }, "c1", "core");
-    expect(res).toMatchObject({ ok: true, dispatched: true, space: "WEB", agent: "claude" });
-    expect(t.sendPrompt).toHaveBeenCalledWith("w2:p1", "fix the login test", "vdsp-s1-c1", {
+    const res = await t.work.dispatchWork({ task: " fix the login test ", space: "web" }, "core");
+    expect(res).toMatchObject({ ok: true, dispatched: false, requiresConfirmation: true, space: "WEB", agent: "claude" });
+    expect(t.events).toMatchObject([{ type: "confirm_send", confirm: { text: "fix the login test", paneId: "w2:p1" } }]);
+    expect(t.sendPrompt).not.toHaveBeenCalled();
+    expect(rows("web")).toEqual([]);
+    expect(t.work.takeDispatched("w2:p1")).toBe(false);
+    expect(await t.approve()).toEqual({ delivered: true, label: "WEB" });
+    expect(t.sendPrompt).toHaveBeenCalledWith("w2:p1", "fix the login test", "vdsp-k1", {
       portKind: "remote",
       spaceKey: "web",
       isPrivate: false,
     });
     expect(rows("web")).toMatchObject([{ role: "activity", text: "Dispatched by voice: fix the login test", local: false }]);
-    expect(t.events).toEqual([{ type: "action_result", action: "dispatch_work", delivered: true, label: "WEB" }]);
     expect(t.work.takeDispatched("w2:p1")).toBe(true);
     expect(t.work.takeDispatched("w2:p1")).toBe(false);
   });
 
   it("uses the active Space when none is named, and a part of a name when it fits one Space only", async () => {
     const t = tools([space(), space({ spaceKey: "web", label: "WEB API", panes: [pane({ paneId: "w2:p1" })] })]);
-    expect(await t.work.dispatchWork({ task: "a" }, "1", "core")).toMatchObject({ space: "CORE API" });
-    expect(await t.work.dispatchWork({ task: "a", space: "web" }, "2", "core")).toMatchObject({ space: "WEB API" });
-    expect(await t.work.dispatchWork({ task: "a", space: "api" }, "3", "core")).toMatchObject({
+    expect(await t.work.dispatchWork({ task: "a" }, "core")).toMatchObject({ space: "CORE API" });
+    expect(await t.work.dispatchWork({ task: "a", space: "web" }, "core")).toMatchObject({ space: "WEB API" });
+    expect(await t.work.dispatchWork({ task: "a", space: "api" }, "core")).toMatchObject({
       ok: false,
       error: "More than one Space matches: CORE API, WEB API.",
     });
@@ -134,11 +157,12 @@ describe("dispatch_work", () => {
   ])("answers as if %s did not exist", async (_name, target, wanted) => {
     const t = tools([target]);
     for (const args of [{ task: "read it", space: wanted }, { task: "read it" }]) {
-      const res = await t.work.dispatchWork(args, "", target.spaceKey);
+      const res = await t.work.dispatchWork(args, target.spaceKey);
       expect(res.ok).toBe(false);
       expect(String(res.error)).not.toContain(target.label);
     }
     expect((await t.work.checkSpaceStatus({ space: wanted }, null)).ok).toBe(false);
+    expect(t.staged).toEqual([]);
     expect(t.sendPrompt).not.toHaveBeenCalled();
     expect(t.readTerminal).not.toHaveBeenCalled();
     expect(fs.existsSync(path.join(dir, "feeds"))).toBe(false);
@@ -153,38 +177,46 @@ describe("dispatch_work", () => {
     ["a blocked agent", { status: "blocked" }],
   ] as const)("does not send to %s", async (_name, over) => {
     const t = tools([space({ panes: [pane(over)] })]);
-    expect((await t.work.dispatchWork({ task: "go" }, "c", "core")).ok).toBe(false);
+    expect((await t.work.dispatchWork({ task: "go" }, "core")).ok).toBe(false);
+    expect(t.staged).toEqual([]);
     expect(t.sendPrompt).not.toHaveBeenCalled();
   });
 
   it("falls back to the coordinator, never to some other worker", async () => {
     const stopped = pane({ status: "stopped" });
     const worker = pane({ paneId: "w1:p2" });
-    expect((await tools([space({ panes: [stopped, worker] })]).work.dispatchWork({ task: "go" }, "c", "core")).ok).toBe(false);
+    expect((await tools([space({ panes: [stopped, worker] })]).work.dispatchWork({ task: "go" }, "core")).ok).toBe(false);
     const t = tools([space({ panes: [stopped, worker, pane({ paneId: "w1:p3", role: "coordinator" })] })]);
-    expect((await t.work.dispatchWork({ task: "go" }, "c", "core")).ok).toBe(true);
+    expect((await t.work.dispatchWork({ task: "go" }, "core")).ok).toBe(true);
+    await t.approve();
     expect(t.sendPrompt.mock.calls[0]![0]).toBe("w1:p3");
   });
 
-  it.each(["", "  ", "!rm -rf /", "fine\n !whoami", "bell \u0007", "x".repeat(4_001)])("refuses the task %j", async (task) => {
-    const t = tools([space()]);
-    expect((await t.work.dispatchWork({ task }, "c", "core")).ok).toBe(false);
-    expect(t.sendPrompt).not.toHaveBeenCalled();
-  });
+  it.each(["", "  ", "!rm -rf /", "fine\n !whoami", "\u202E!whoami", "bell \u0007", "x".repeat(4_001)])(
+    "refuses the task %j",
+    async (task) => {
+      const t = tools([space()]);
+      expect((await t.work.dispatchWork({ task }, "core")).ok).toBe(false);
+      expect(t.staged).toEqual([]);
+      expect(t.sendPrompt).not.toHaveBeenCalled();
+    }
+  );
 
   it("allows six tasks a minute", async () => {
     const t = tools([space()]);
-    for (let i = 0; i < 6; i++) expect((await t.work.dispatchWork({ task: "go" }, `c${i}`, "core")).ok).toBe(true);
-    expect((await t.work.dispatchWork({ task: "go" }, "c7", "core")).ok).toBe(false);
+    for (let i = 0; i < 6; i++) expect((await t.work.dispatchWork({ task: "go" }, "core")).ok).toBe(true);
+    expect((await t.work.dispatchWork({ task: "go" }, "core")).ok).toBe(false);
     t.state.now += 60_000;
-    expect((await t.work.dispatchWork({ task: "go" }, "c8", "core")).ok).toBe(true);
+    expect((await t.work.dispatchWork({ task: "go" }, "core")).ok).toBe(true);
   });
 
   it("records nothing when the agent did not take the task, and says when that is unsure", async () => {
     const failed = tools([space()], { delivered: false, error: "pane gone" });
-    expect(await failed.work.dispatchWork({ task: "go" }, "c", "core")).toEqual({ ok: false, error: "pane gone" });
+    await failed.work.dispatchWork({ task: "go" }, "core");
+    expect(await failed.approve()).toMatchObject({ delivered: false, error: "pane gone" });
     const unsure = tools([space()], { delivered: false, uncertain: true });
-    expect(String((await unsure.work.dispatchWork({ task: "go" }, "c", "core")).error)).toContain("check the status");
+    await unsure.work.dispatchWork({ task: "go" }, "core");
+    expect(String((await unsure.approve()).error)).toContain("check the status");
     expect(rows()).toEqual([]);
     expect(failed.work.takeDispatched("w1:p1")).toBe(false);
   });
@@ -195,7 +227,9 @@ describe("dispatch_work", () => {
       t.state.spaces = [space({ local: true })];
       return Effect.succeed({ paneId, delivered: true });
     });
-    await t.work.dispatchWork({ task: "go" }, "c", "core");
+    await t.work.dispatchWork({ task: "go" }, "core");
+    await t.approve();
+    expect(t.sendPrompt).toHaveBeenCalledTimes(1);
     expect(rows()).toEqual([]);
   });
 });

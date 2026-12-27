@@ -287,11 +287,29 @@ export function openDecisionsForVoiceModel(
     });
 }
 
+export interface DispatchOutcome {
+  readonly delivered: boolean;
+  readonly label?: string;
+  readonly uncertain?: boolean;
+  readonly error?: string;
+}
+
+/** A task for a Space's agent, waiting on a card. */
+export interface DispatchProposal {
+  readonly space: string;
+  readonly paneId: string;
+  /** Exactly what `run` sends: the card shows it in full. */
+  readonly text: string;
+  readonly run: (requestId: string) => Promise<DispatchOutcome>;
+}
+
 export interface PendingConfirmRecord {
   readonly origin: string;
   readonly sessionId: string | null;
   readonly requestId: string;
   readonly confirm: VoicePendingConfirm;
+  /** Set on a dispatched task: approving runs this, not a plain send. */
+  readonly dispatch?: DispatchProposal["run"];
 }
 
 export interface VoiceConfirmationBook {
@@ -313,7 +331,8 @@ export interface VoiceConfirmationBook {
     sessionId: string | null,
     blockLocal?: boolean
   ) => { ok: true; confirm: VoicePendingConfirm } | { ok: false; error: string };
-  readonly takeForOrigin: (confirmId: string, origin: string) => PendingConfirmRecord | null;
+  readonly proposeDispatch: (proposal: DispatchProposal, origin: string, sessionId: string | null) => VoicePendingConfirm;
+  readonly takeForOrigin:(confirmId: string, origin: string) => PendingConfirmRecord | null;
   readonly revokeOrigin: (origin: string) => void;
   readonly clear: () => void;
 }
@@ -461,6 +480,31 @@ export function createVoiceConfirmationBook(opts: {
         confirm,
       });
       return { ok: true, confirm };
+    },
+    proposeDispatch(proposal, origin, sessionId) {
+      prune();
+      const confirmId = crypto.randomBytes(8).toString("hex");
+      // A `send` card, so clients that already show one can answer it; `boundary` tells the two apart.
+      const confirm: VoicePendingConfirm = {
+        confirmId,
+        kind: "send",
+        space: proposal.space,
+        paneId: proposal.paneId,
+        decisionId: null,
+        question: null,
+        text: proposal.text,
+        yes: false,
+        boundary: "voice_dispatch",
+        expiresAt: opts.clock() + CONFIRM_TTL_MS,
+      };
+      confirmations.set(confirmId, {
+        origin,
+        sessionId,
+        requestId: `vdsp-${confirmId}`,
+        confirm,
+        dispatch: proposal.run,
+      });
+      return confirm;
     },
     takeForOrigin(confirmId, origin) {
       prune();

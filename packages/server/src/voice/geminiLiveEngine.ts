@@ -54,7 +54,7 @@ export function deskToolDeclarations() {
     {
       name: "dispatch_work",
       description:
-        "Hand a task the owner asked for to the live agent of a Space: edits, tests, builds, deploys, research. Returns at once; the agent works on by itself.",
+        "Propose a task the owner asked for to the live agent of a Space: edits, tests, builds, deploys, research. It starts only after the owner taps Approve on screen; then the agent works on by itself.",
       parameters: {
         type: "OBJECT",
         properties: {

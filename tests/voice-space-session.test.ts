@@ -132,6 +132,11 @@ describe("a Gemini Live call and its Space", () => {
     const c = await call(undefined, {}, [VOICE_COMPLETIONS_CAPABILITY]);
     c.say({ toolCall: { functionCalls: [{ id: "t1", name: "dispatch_work", args: { task: "fix it", space: "web" } }] } });
     await vi.waitFor(() => expect(c.upstream.json().some((m) => "toolResponse" in m)).toBe(true));
+    expect(c.sendPrompt).not.toHaveBeenCalled();
+    const card = c.phone.json().find((e) => e.type === "confirm_send")!.confirm as { confirmId: string };
+    const tap = JSON.stringify({ type: "confirm_send", confirmId: card.confirmId, approved: true });
+    c.phone.emit("message", Buffer.from(tap), false);
+    await vi.waitFor(() => expect(c.phone.json().some((e) => e.type === "action_result")).toBe(true));
     expect(c.sendPrompt).toHaveBeenCalledWith("w2:p1", "fix it", expect.any(String), expect.anything());
     const upstreamBefore = c.upstream.sent.length;
 
