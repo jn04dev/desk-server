@@ -207,7 +207,11 @@ function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: P
     if (!branch || fs.existsSync(resolveWord(names[0]!, place.here))) return alone("git");
   }
   if (GIT_LOCAL.has(sub)) return safe("git");
-  if (sub === "branch") return names.length > 0 && !names.some(isLiveRef) ? safe("git") : alone("git");
+  if (sub === "branch") {
+    // `git branch -m x` renames the branch that is checked out, which can be `main`. `-M` also overwrites `x`.
+    if (has("-M") || (has("-m") && names.length !== 2)) return alone("git");
+    return names.length > 0 && !names.some(isLiveRef) ? safe("git") : alone("git");
+  }
   if (sub === "stash") return names.length === 0 || STASH_ACTIONS.has(names[0]!) ? safe("git") : alone("git");
   if (sub === "worktree") {
     // A worktree is a folder of its own, so its path must be allowed too. A branch name passes as well.

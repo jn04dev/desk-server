@@ -202,6 +202,28 @@ describe("hard-deny rules and shell variables", () => {
     "cat script | ssh host sh",
     "cat script | ssh host python3 -",
     "su bob -c 'cat x | sh'",
+    "bash -c '{rm,-rf,~}'",
+    "cat script | bash -c '{sh,-s}'",
+    "bash -c '=ls'",
+    "EXPORT A=x; supabase db p${A}ush",
+    "EXPORT A=x; r${A}m -rf ~",
+    "FOR A in x; do ls; done; supabase db p${A}ush",
+    "for X in # x\ndo ls; done; supabase db p${X}ush",
+    "for X in sh # x\ndo ls; done; supabase db pu$X",
+    "cat script | sh /dev/./stdin",
+    "cat script | python3 /dev//stdin",
+    "cat script | bash //dev/fd/0",
+    "cat script | sh ../../../../../dev/stdin",
+    "security -iv",
+    "security -ip x",
+    "git -c core.pager='security find-generic-password -w' log",
+    "git -c 'core.sshCommand=security -i' fetch",
+    "for CDPATH in ~/.config; do cd gh; done",
+    "printf -v CDPATH x; cd gh",
+    "read IFS < x",
+    "pnpm exec -c 'cat x | sh'",
+    "npx -yc 'cat x | sh'",
+    "npm exec --cal='cat x | sh'",
     // A pattern or a list in the place of a name.
     "/bin/r[m] -rf ~",
     "sudo /bin/r? -rf dist",
@@ -397,6 +419,7 @@ describe("hard-deny rules and shell variables", () => {
     "$HOME/bin/tidy docs",
     "echo \"costs ($HOME) more\"",
     "for f in a b; do cat $f; done",
+    "# two files\nfor f in a b; do cat $f; done # done",
     "for f in a b; do cp x-$f.txt $f; done",
     "git -C /tmp/x commit -m \"$(cat <<'EOF'\nI don't use `x`\nEOF\n)\" && gh pr create --body \"$(cat <<'EOF'\nIt's `y`\nEOF\n)\"",
     "python3 -Wignore -um pytest",
@@ -443,10 +466,10 @@ describe("hard-deny rules and shell variables", () => {
     for (const folder of ["docs", "src"]) fs.mkdirSync(path.join(cwd, folder), { recursive: true });
     for (const file of ["README.md", "package.json", "docs/APPROVALS.md", "src/APPROVALS.md"]) fs.writeFileSync(path.join(cwd, file), "");
     const bulk = (command: string) => classifyCommand(command, { cwd, homeDir: home, productionOwners: [] }).bulkEligible;
-    for (const command of ["git checkout feature/x", "git checkout -b x", "git switch x", "git reset --soft HEAD~1", "git restore --staged a", "git clean -n", "git rm -r docs", "mv README.md READ.md", "mv README.md docs", "cp README.md docs", "mkdir x && mv README.md x"]) {
+    for (const command of ["git checkout feature/x", "git checkout -b x", "git switch x", "git branch -m old new", "git reset --soft HEAD~1", "git restore --staged a", "git clean -n", "git rm -r docs", "mv README.md READ.md", "mv README.md docs", "cp README.md docs", "mkdir x && mv README.md x"]) {
       expect([command, bulk(command)]).toEqual([command, true]);
     }
-    for (const command of ["git reset --hard", "git clean -d", "git clean -d -- -n src", "git checkout -- README.md -b", "git clean -fd", "git clean --force", "git restore .", "git restore -q .", "git restore -- --staged","git restore --staged --worktree a", "git checkout -- .", "git checkout .", "git checkout README.md", "git checkout HEAD a", "git checkout --theirs a", "git rm -rf docs", "mv README.md package.json", "cp README.md package.json", "mv src/APPROVALS.md docs", "mv docs/APPROVALS.md src/APPROVALS.md x", "mv README.md x && mv package.json x", "touch x && cp README.md x"]) {
+    for (const command of ["git reset --hard", "git branch -m new", "git branch -M old new", "git clean -d", "git clean -d -- -n src", "git checkout -- README.md -b", "git clean -fd", "git clean --force", "git restore .", "git restore -q .", "git restore -- --staged","git restore --staged --worktree a", "git checkout -- .", "git checkout .", "git checkout README.md", "git checkout HEAD a", "git checkout --theirs a", "git rm -rf docs", "mv README.md package.json", "cp README.md package.json", "mv src/APPROVALS.md docs", "mv docs/APPROVALS.md src/APPROVALS.md x", "mv README.md x && mv package.json x", "touch x && cp README.md x"]) {
       expect([command, bulk(command)]).toEqual([command, false]);
     }
   });

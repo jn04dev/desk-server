@@ -72,7 +72,7 @@ function brokenRule(text: string): string | null {
     const live = /--(?:linked|db-url)\b/i.test(part);
     if (live && inOrder(part, /\bsupabase\b/i, /\bdb\b/i, /\breset\b/i)) return "It resets the live database.";
     // The Keychain. With `-i` it takes its commands from what is piped into it.
-    if (inOrder(part, /(?:^|[\s/])security(?=\s)/i, /\s(?:(?:find|add|delete|set|dump|unlock|show)-[a-z]|export\b|-[a-z]*i\b)/i)) return SEALED_READ;
+    if (inOrder(part, /(?:^|[^\w.-])security(?=\s)/i, /\s(?:(?:find|add|delete|set|dump|unlock|show)-[a-z]|export\b|-[a-z]*i[a-z]*\b)/i)) return SEALED_READ;
     if (inOrder(part, /\bgit\b/i, /\s(?:-c|--config-env|config)\b/i, /(?:^|[\s=])alias\./i)) return GIT_ALIAS;
   }
   return null;
@@ -305,7 +305,8 @@ export function hardDenyReason(input: string, ctx: HardDenyContext): string | nu
     const reason = unreadReason(run, ctx);
     if (reason) return reason;
     if (run.words && fillVariables(run.text)?.every((text) => text === run.text)) continue;
-    const texts = fillVariables(run.words ? command : run.text);
+    // Without its comments and redirects. `isUnreadable` has made sure that there is such a text.
+    const texts = fillVariables(run.words ? command : readShell(run.text) ?? run.text);
     if (texts === null) return UNKNOWN_VARIABLE;
     for (const filled of texts) {
       if (hidesProgram(filled)) return "A variable hides which program it runs.";

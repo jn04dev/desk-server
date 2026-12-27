@@ -15,8 +15,8 @@ const BINDS_RE =
 
 /** `NAME=value` as a command of its own, at the place where the last one ended. */
 const FIRST_SET_RE =
-  /\s*(?:export\s+)?([a-z_]\w*)=((?:"[^"`\\]*"|'[^'$]*'|\$\{\w+\}|[^\s;|&<>(){}"'`\\])*)[ \t]*(?:;(?!;)|&&|\n)/iy;
-const FIRST_LOOP_RE = /\s*for\s+([a-z_]\w*)\s+in[ \t]+([^;\n]*)[;\n]\s*do\s/iy;
+  /\s*(?:export\s+)?([A-Za-z_]\w*)=((?:"[^"`\\]*"|'[^'$]*'|\$\{\w+\}|[^\s;|&<>(){}"'`\\])*)[ \t]*(?:;(?!;)|&&|\n)/y;
+const FIRST_LOOP_RE = /\s*for\s+([A-Za-z_]\w*)\s+in[ \t]+([^;\n]*)[;\n]\s*do\s/y;
 /** Every place that sets a variable, wherever it stands. */
 const ANY_SET_RE = /(?<![\w-])([a-z_]\w*)(?:\[[^\]]*\])?\+?=|\b(?:for|foreach|select)\s+([a-z_]\w*)/gi;
 /** Text in which the shell leaves `$NAME` (single quotes) or `\$NAME` as it is, for whoever reads it next. */
@@ -37,6 +37,7 @@ const isKnown = (name: string): boolean => name === "HOME" || (name === "PATH" &
  * The command with its variables filled in: `R=rm; $R -rf x` becomes `R=rm; rm -rf x`. A loop gives one text
  * for each word of its list. Only what the command sets first of all counts, as plain text and only once, or
  * as the list of a loop. Anywhere else it may not run, or not in time: `true X=a`, `false && X=a`, `(X=a)`.
+ * The command must come without its comments: `for X in # a` is a loop over nothing.
  * Null when it uses any other variable. A queued command gets none of its Space's variables, so it would not
  * do what it says in any case.
  */
@@ -79,7 +80,7 @@ export function fillVariables(command: string): ReadonlyArray<string> | null {
   const loop = next(FIRST_LOOP_RE);
   const list = loop?.[2]!.trim().split(/\s+/) ?? [];
   if (list.length > MAX_LOOP) return null;
-  if (!loop || !list.every((word) => /^[^$`("'\\{}*?[\]]+$/.test(word))) {
+  if (!loop || !list.every((word) => /^[^$`("'\\{}*?[\]#]+$/.test(word))) {
     const filled = fill(command);
     return filled === null ? null : [filled];
   }

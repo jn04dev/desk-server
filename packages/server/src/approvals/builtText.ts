@@ -86,7 +86,7 @@ export function commandsIn({ text, words }: RunText): ReadonlyArray<ReadonlyArra
     const script = shell < 0 ? -1 : command.findIndex((w, i) => i > shell && /^-[a-z]*c[a-z]*$/.test(w));
     for (const [i, word] of command.entries()) {
       // `git rebase --exec='...'`
-      const own = word.replace(/^(?:--(?:ex\w*|call|command)=|-[a-z]*x(?=[^a-z]))/, "");
+      const own = word.replace(/^(?:--(?:ex\w*|ca\w*|comm\w*)=|-[a-z]*x(?=[^a-z]))/, "");
       // `bash -c sh`: a script can be a single word.
       if (/\s/.test(word) || own !== word || (script >= 0 && i > script && command.length > 1)) commands.push(...read(own));
     }
@@ -96,12 +96,15 @@ export function commandsIn({ text, words }: RunText): ReadonlyArray<ReadonlyArra
   return commands;
 }
 
+/** A word that can be a script. `{rm,-rf,x}` and `=rm` are scripts without a space in them. */
+const HAS_SYNTAX_RE = /[\s;|&<>()]|\{.*(?:,|\.\.)|^=/;
+
 /** Whether the text, or a script inside it, uses shell syntax that Desk does not know. */
 export function isUnreadable(run: RunText): boolean {
   if (!run.words && readShell(run.text) === null) return true;
   if (!RUNS_TEXT_RE.test(withoutQuotes(run.text))) return false;
   return commandsIn(run).some(
-    (words) => RUNS_TEXT_RE.test(words.join(" ")) && words.some((w) => /[\s;|&<>()]/.test(w) && readShell(w) === null)
+    (words) => RUNS_TEXT_RE.test(words.join(" ")) && words.some((w) => HAS_SYNTAX_RE.test(w) && readShell(w) === null)
   );
 }
 
@@ -128,7 +131,7 @@ const CHANGES_SHELL = new Set([
   "alias", "hash", "setopt", "unsetopt", "shopt", "emulate", "enable", "disable", "autoload", "zmodload", "functions",
 ]);
 /** The same through a variable of the shell itself: `commands[ls]=/bin/rm`, `IFS=x`. */
-const SHELL_TABLE_RE = /\b(?:commands|functions|[gs]?aliases|options|builtins|nameddirs)(?:\[|\+?=)|\bIFS\+?=|\bCDPATH(?:\[|\+?=)/i;
+const SHELL_TABLE_RE = /\b(?:commands|functions|[gs]?aliases|options|builtins|nameddirs)(?:\[|\+?=)|\b(?:IFS|CDPATH|cdpath)\b/;
 /** Settings that make a program run more than its own words say. */
 const PROGRAM_SETTING_RE =
   /\b(?:(?:BASH|DYLD|LD)_\w+|PERL5?(?:OPT|LIB|DB)|RUBY(?:OPT|LIB)|PYTHON(?!UNBUFFERED|DONTWRITEBYTECODE|PATH)\w+|NODE_(?!ENV\b)\w+|GIT_(?!TERMINAL_PROMPT\b|AUTHOR_|COMMITTER_)\w+|ZDOTDIR|EDITOR|VISUAL|PAGER)\+?=/;

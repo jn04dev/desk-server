@@ -542,7 +542,23 @@ export function createApprovalService(opts: {
       const after = check();
       if (after) return after;
       // No await from the last check to the last claim, so a double tap finds every item taken.
-      for (const id of ids) save(id, { queuedForRun: true });
+      const marked: string[] = [];
+      try {
+        for (const id of ids) {
+          save(id, { queuedForRun: true });
+          marked.push(id);
+        }
+      } catch (err) {
+        // Not one of them starts, so none may look as if it waits for its turn.
+        for (const id of marked) {
+          try {
+            save(id, { queuedForRun: false });
+          } catch {
+            // Still not possible to save. It can be approved all the same, and a restart clears the mark.
+          }
+        }
+        throw err;
+      }
       for (const id of ids) claimed.add(id);
       for (const id of ids) void enqueue(id, store.get(id)!.cwd, { force: false, bulk: true, caller });
       return { ok: true, status: 202, accepted: ids };

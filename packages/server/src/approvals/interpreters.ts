@@ -1,3 +1,4 @@
+import path from "node:path";
 import { commandName, SHELLS } from "./shellCommands.js";
 import { programPlaces } from "./shellVariables.js";
 
@@ -96,7 +97,8 @@ function takesCode(args: ReadonlyArray<string>, options: Options): boolean {
 
 /** Whether the command, or a program that it starts, runs code that Desk cannot read. */
 export function runsUnreadCode(words: ReadonlyArray<string>): boolean {
-  if (words.some((w) => /^\/dev\/(?:stdin|fd\/)/.test(w))) return true;
+  // Also as `/dev/./stdin`.
+  if (words.some((w) => /(?:^|\/)(?:dev\/(?:stdin|fd\/|tty)|proc\/\w+\/fd\/)/i.test(path.posix.normalize(w)))) return true;
   const nameAt = (at: number) => commandName(words[at]!) ?? words[at]!.split("/").pop()!.toLowerCase();
   const places = programPlaces(words);
   // `docker exec box sh`: only the wrapper knows which word is the program, so any later one can be.
