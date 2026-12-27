@@ -83,15 +83,17 @@ async function recheckStep(ctx: CycleContext) {
   if (!storeId) return { backlog: false, failures };
   for (const doc of ctx.store.listDocs()) {
     if (ctx.stopped() || !ctx.settings().enabled || readyStoreId(ctx) !== storeId) break;
-    if (!doc.unchecked || doc.sealed || doc.sourcePresent || !doc.coldPath || doc.coldStore !== storeId) continue;
+    if (doc.check !== "due" || doc.sealed || doc.sourcePresent || !doc.coldPath || doc.coldStore !== storeId) continue;
     if (spent >= ctx.byteBudget) return { backlog: true, failures };
     try {
       const file = path.join(ctx.settings().coldRoot!, doc.coldPath);
       const fileRoots = [ctx.env.homeDir, ctx.env.volumesDir];
       const checked = await checkArchive({ file, cwd: doc.cwd, privacy: ctx.privacy, fileRoots });
       spent += checked.bytes;
+      // A copy of another version says nothing about the text that was indexed.
+      const sameVersion = doc.coldSourceSize === doc.size && doc.coldSourceMtimeMs === doc.mtimeMs;
       if (checked.sealed) ctx.store.seal(doc.id);
-      else ctx.store.markChecked(doc.id);
+      else ctx.store.markRechecked(doc.id, sameVersion);
     } catch (err) {
       failures++;
       debugCatch("memory.recheck", err);

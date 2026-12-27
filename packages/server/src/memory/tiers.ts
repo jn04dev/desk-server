@@ -67,9 +67,12 @@ export function dueForArchive(
   storeId: string,
   clock: Clock
 ): MemoryDoc[] {
+  const session = (d: MemoryDoc) => `${d.provider}:${d.sessionId}`;
+  // One sealed or uncleared file holds back every file of its session.
+  const held = new Set(docs.filter((d) => d.sealed || d.check !== "done").map(session));
   return docs
     .filter((d) => {
-      if (!d.sourcePresent || d.sealed || hot.has(d.id) || isActive(d, clock)) return false;
+      if (!d.sourcePresent || held.has(session(d)) || hot.has(d.id) || isActive(d, clock)) return false;
       if (d.coldPruned && d.coldSourceSize === d.size && d.coldSourceMtimeMs === d.mtimeMs) return false;
       if (d.coldStore !== storeId) return true;
       // A transcript that got shorter was rewritten by its tool: keep the fuller copy.

@@ -35,8 +35,11 @@ export interface MemoryDoc {
   readonly coldSourceMtimeMs: number;
   /** Removed for the cold cap, so it is not archived again. */
   readonly coldPruned: boolean;
-  /** The privacy rules changed and this session has not been checked against the new ones. */
-  readonly unchecked: boolean;
+  /**
+   * Where this file stands against the privacy rules in force: `due` after they changed, and
+   * `unverifiable` when the only copy left cannot prove what was indexed.
+   */
+  readonly check: "done" | "due" | "unverifiable";
 }
 
 export interface MemoryMatch {
@@ -112,7 +115,7 @@ function toDoc(row: Row): MemoryDoc {
     coldSourceSize: Number(row.cold_source_size),
     coldSourceMtimeMs: Number(row.cold_source_mtime_ms),
     coldPruned: row.cold_pruned === 1,
-    unchecked: row.unchecked === 1,
+    check: row.unchecked === 1 ? "due" : row.unchecked === 2 ? "unverifiable" : "done",
   };
 }
 
@@ -252,9 +255,9 @@ export function createMemoryStore(dbPath: string) {
       });
     },
 
-    /** For a session with no original left, whose archived copy passed the check. */
-    markChecked(id: string): void {
-      sql("UPDATE docs SET unchecked = 0 WHERE id = ?").run(id);
+    /** For a file with no original left, after its archived copy showed nothing sealed. */
+    markRechecked(id: string, verified: boolean): void {
+      sql("UPDATE docs SET unchecked = ? WHERE id = ?").run(verified ? 0 : 2, id);
     },
 
     evictText(id: string): void {
@@ -318,7 +321,10 @@ export function createMemoryStore(dbPath: string) {
       db.exec("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);");
     },
 
-    /** Best match per session, best first. `match` is an FTS5 expression built by `ftsQuery`. */
+    /**
+     * Best match per session, best first. `match` is an FTS5 expression built by `ftsQuery`. A session
+     * is left out while any of its files is sealed or not cleared.
+     */
     search(match: string, provider: MemoryProvider | undefined, limit: number): MemoryMatch[] {
       // With MIN(), SQLite takes `chunk_id` from the row that has the best rank.
       const winners = sql(
@@ -326,7 +332,9 @@ export function createMemoryStore(dbPath: string) {
          FROM (SELECT rowid, rank FROM chunks_fts WHERE chunks_fts MATCH ?) m
          JOIN chunks c ON c.id = m.rowid
          JOIN docs d ON d.id = c.doc_id
-         WHERE d.sealed = 0 AND d.unchecked = 0 AND (? IS NULL OR d.provider = ?)
+         WHERE (d.provider, d.session_id) NOT IN
+           (SELECT provider, session_id FROM docs WHERE sealed = 1 OR unchecked != 0)
+           AND (? IS NULL OR d.provider = ?)
          GROUP BY c.doc_id ORDER BY best LIMIT ?`
       ).all(match, provider ?? null, provider ?? null, limit) as Row[];
       const snippet = sql(

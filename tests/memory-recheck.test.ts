@@ -58,6 +58,57 @@ describe("tiered memory: new privacy rules and sessions whose original is gone",
     expect(world.archives(world.coldRoot)).toHaveLength(1);
   });
 
+  it("does not clear a session from an archived copy older than its index", async () => {
+    const open = world.service();
+    open.updateSettings({ enabled: true, coldRoot: world.coldRoot });
+    const session = world.claude(turn("narwhal"), 40);
+    await open.runNow();
+    expect(world.archives(world.coldRoot)).toHaveLength(1);
+    // It grows while the drive is away, so only the index sees the new part.
+    world.state.mounted = false;
+    const file = path.join(world.home, "Code", "secretproject", "a.md");
+    const later = [
+      { type: "user", uuid: "later", message: { role: "user", content: "now the puffin part" } },
+      { type: "assistant", message: { content: [{ type: "tool_use", input: { file_path: file } }] } },
+    ];
+    world.write(session.path, session.body + later.map((line) => `${JSON.stringify(line)}\n`).join(""), 30);
+    await open.runNow();
+    expect(open.search("puffin").hits).toHaveLength(1);
+    fs.rmSync(session.path);
+    await open.runNow();
+    await open.stop();
+
+    world.state.mounted = true;
+    const sealed = world.service(NEW_RULES);
+    await sealed.runNow();
+    await sealed.runNow();
+    for (const word of ["narwhal", "puffin"]) expect(sealed.search(word).hits, word).toEqual([]);
+  });
+
+  it("keeps a session hidden while any one of its files cannot be checked", async () => {
+    const open = world.service();
+    open.updateSettings({ enabled: true, coldRoot: world.coldRoot });
+    const main = world.claude(turn("narwhal"), 40);
+    await open.runNow();
+    // The subagent's file appears while the drive is away, so Desk has no copy of it.
+    world.state.mounted = false;
+    const agent = path.join(path.dirname(main.path), main.sid, "subagents", "agent-1.jsonl");
+    const file = path.join(world.home, "Code", "secretproject", "a.md");
+    const toolUse = { type: "assistant", message: { content: [{ type: "tool_use", input: { file_path: file } }] } };
+    world.write(agent, `${JSON.stringify(toolUse)}\n`, 40);
+    await open.runNow();
+    fs.rmSync(main.path);
+    fs.rmSync(agent);
+    await open.runNow();
+    expect(open.search("narwhal").hits).toHaveLength(1);
+    await open.stop();
+
+    world.state.mounted = true;
+    const sealed = world.service(NEW_RULES);
+    await sealed.runNow();
+    expect(sealed.search("narwhal").hits).toEqual([]);
+  });
+
   it("still checks after the first attempt to adopt the new rules failed", async () => {
     openedSecretFile("narwhal", 1);
     const open = world.service();
