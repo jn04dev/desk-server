@@ -1,5 +1,5 @@
 import path from "node:path";
-import { commandName, SHELLS } from "./shellCommands.js";
+import { programName, SHELLS } from "./shellCommands.js";
 import { programPlaces } from "./shellVariables.js";
 
 /**
@@ -71,6 +71,10 @@ const WRAPPERS = new Set([
   "env", "ssh", "sudo", "doas", "nice", "nohup", "time", "command", "timeout", "gtimeout", "setsid", "stdbuf", "arch", "chroot", "npx", "pnpx", "bunx", "uv", "uvx", "poetry", "pipx", "docker",
   "podman", "kubectl", "exec", "dlx", "script", "watch", "caffeinate", "flock", "su", "runuser", "unshare", "nsenter", "ionice", "taskset",
 ]);
+/** They can start a program too, by its name: `bun x tsx`, `yarn workspace a tsx`. */
+const TASK_RUNNERS = new Set(["bun", "npm", "pnpm", "yarn"]);
+/** After these, `tsx` is the name of a package: `pnpm add tsx -D`. */
+const INSTALLS = new Set(["install", "i", "add", "remove", "uninstall", "rm", "update", "up", "why", "info", "view"]);
 const languageOf = (name: string): string => name.replace(/[\d.]+$/, "");
 const SHORT_NAMES = new Set(["at", "ed", "ex", "batch"]);
 const isInterpreter = (name: string): boolean =>
@@ -95,14 +99,28 @@ function takesCode(args: ReadonlyArray<string>, options: Options): boolean {
   return !enough;
 }
 
+/** `env -S 'python3 -c ...'` makes a whole command out of one word. */
+function splitsWord(args: ReadonlyArray<string>): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i]!;
+    if (/^-[0iv]*S|^--s/.test(word)) return true;
+    // The next word is the value of the option.
+    if (/^-[0iv]*[uPCa]$|^--(?:u|c|a)[a-z-]*$/.test(word)) i++;
+    else if (!word.startsWith("-") && !/^\w+=/.test(word)) return false;
+  }
+  return false;
+}
+
 /** Whether the command, or a program that it starts, runs code that Desk cannot read. */
 export function runsUnreadCode(words: ReadonlyArray<string>): boolean {
   // Also as `/dev/./stdin`.
   if (words.some((w) => /(?:^|\/)(?:dev\/(?:stdin|fd\/|tty)|proc\/\w+\/fd\/)/i.test(path.posix.normalize(w)))) return true;
-  const nameAt = (at: number) => commandName(words[at]!) ?? words[at]!.split("/").pop()!.toLowerCase();
+  const nameAt = (at: number) => programName(words[at]!);
+  if (words.some((_, at) => nameAt(at) === "env" && splitsWord(words.slice(at + 1)))) return true;
   const places = programPlaces(words);
   // `docker exec box sh`: only the wrapper knows which word is the program, so any later one can be.
-  const wrapper = places.find((at) => WRAPPERS.has(nameAt(at)));
+  const startsAny = (at: number) => TASK_RUNNERS.has(nameAt(at)) && !words.slice(at + 1).some((w) => INSTALLS.has(w));
+  const wrapper = places.find((at) => WRAPPERS.has(nameAt(at)) || startsAny(at));
   const later = wrapper === undefined ? [] : words.flatMap((_, at) => (at > wrapper && isInterpreter(nameAt(at)) ? [at] : []));
   return [...places, ...later].some((at) => {
     const name = nameAt(at);

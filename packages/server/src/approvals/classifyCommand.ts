@@ -49,7 +49,7 @@ const alone = (category: DeferredApprovalCategory): CommandClass => ({ category,
 const PRODUCTION_WORD_RE = /(?:^|[^a-z])(?:prod|production|deploy(?:ment|s)?|promote|publish|release|live)(?:$|[^a-z])/i;
 /** Tools that act on live services. Matched on the raw text, so an unreadable command is still labelled. */
 const PRODUCTION_TEXT_RE =
-  /\bgit\b[^;|&\n]*\bpush\b|\bgh\b[^;|&\n]*\b(?:pr\s+merge|release|workflow|api)\b|\b(?:vercel|netlify|wrangler|flyctl|fly|heroku|firebase|gcloud|aws|terraform|pulumi|kubectl|helm|supabase|psql|pg_restore|mysql|mariadb|sqlite3|mongosh|redis-cli|railway|alembic|flyway|liquibase|dbmate|pg_\w+|createdb|dropdb|vacuumdb|reindexdb|clusterdb|drizzle-kit|mysqldump|mysqlimport|pgloader|mongodump|mongorestore)\b|\b(?:mysqladmin|mysqlsh|sqlcmd|sqlplus|duckdb|cqlsh|clickhouse(?:-client)?|snowsql|cockroach|pgcli|mycli|litecli|usql|turso|neonctl|mongo|knex|typeorm|sequelize)\b|\bdotnet[\s-]+ef\b|\b(?:sqlx|diesel|sea-orm-cli|az|doctl|cdk|serverless|sls|ansible(?:-playbook)?|kamal|gsutil|rclone)\b|\b(?:rails|rake)\s+db:|\bprisma\s+db\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bdocker\s+push\b|\bmigrat(?:e|ion)\b/i;
+  /\bgit\b[^;|&\n]*\bpush\b|\bgh\b[^;|&\n]*\b(?:pr\s+merge|release|workflow|api)\b|\b(?:vercel|netlify|wrangler|flyctl|fly|heroku|firebase|gcloud|aws|terraform|pulumi|kubectl|helm|supabase|psql|pg_restore|mysql|mariadb|sqlite3|mongosh|redis-cli|railway|alembic|flyway|liquibase|dbmate|pg_\w+|createdb|dropdb|vacuumdb|reindexdb|clusterdb|drizzle-kit|mysqldump|mysqlimport|pgloader|mongodump|mongorestore)\b|\b(?:dbt|pgbench|mysqladmin|mysqlsh|sqlcmd|sqlplus|duckdb|cqlsh|clickhouse(?:-client)?|snowsql|cockroach|pgcli|mycli|litecli|usql|turso|neonctl|mongo|knex|typeorm|sequelize)\b|\bdotnet[\s-]+ef\b|\b(?:sqlx|diesel|sea-orm-cli|az|doctl|cdk|serverless|sls|ansible(?:-playbook)?|kamal|gsutil|rclone)\b|\b(?:rails|rake)\s+db:|\bprisma\s+db\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bdocker\s+push\b|\bmigrat(?:e|ion)\b/i;
 const LIVE_REFS = new Set(["main", "master", "production", "prod", "live", "release", "releases", "deploy", "head", "gh-pages", "trunk"]);
 const REF_RE = /^\w[\w./-]*(?::\w[\w./-]*)?$/;
 const REMOTE_NAME_RE = /^\w[\w.-]*$/;
@@ -68,6 +68,8 @@ const FILE_ACTION_OPTIONS = new Set(["-p", "-v", "-n", "-f"]);
 const LOCAL_TOOLS = new Set(["tsc", "vitest", "jest", "eslint", "prettier", "pytest", "ruff"]);
 const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 const INSTALL_ACTIONS = new Set(["install", "i", "add", "ci", "remove", "uninstall", "rm", "update", "up", "dedupe", "prune"]);
+/** Not from the registry: `file:../x`, `github:owner/repo`, `x@git+ssh:...`. */
+const PACKAGE_ADDRESS_RE = /^git[+@]|(?:^|@)(?:file|link|portal|patch|github|gitlab|bitbucket|gist|git|ssh|https?)(?:\+\w+)?:/i;
 /** A package script can be anything, so only the three names whose meaning everybody shares are in. */
 const SAFE_SCRIPTS = new Set(["build", "test", "lint"]);
 const GIT_READ_ONLY = new Set(["status", "log", "diff", "show", "fetch", "rev-parse"]);
@@ -152,12 +154,13 @@ function classifySimple(words: ReadonlyArray<string>, place: Place, ctx: Classif
 
   // From here on the words themselves say what is reached, so any hint of live work decides.
   if (words.some((w) => PRODUCTION_WORD_RE.test(w))) return PRODUCTION;
-  if (args.some((a) => a.includes("://") || a.startsWith("git+") || a.startsWith("git@"))) return OTHER;
+  if (args.some((a) => a.includes("://") || PACKAGE_ADDRESS_RE.test(a))) return OTHER;
   // `npm test -- --x` hands `--x` on to the script, so every word that looks like an option counts as one.
   if (!place.inProject || !knownToolOptions(args.filter((a) => a.startsWith("-"))) || targets.some((t) => path.isAbsolute(t) || stepsUp(t))) return OTHER;
   const action = args[0] ?? "";
   if (PACKAGE_MANAGERS.has(name)) {
-    if (INSTALL_ACTIONS.has(action)) return safe("install");
+    // `npm install owner/repo` takes the package from GitHub.
+    if (INSTALL_ACTIONS.has(action)) return targets.some((t) => /^[^@./][^/]*\//.test(t)) ? OTHER : safe("install");
     return SAFE_SCRIPTS.has(action === "run" ? args[1] ?? "" : action) ? safe("local") : OTHER;
   }
   if (name === "brew") return ["install", "upgrade", "uninstall"].includes(action) ? safe("install") : OTHER;
@@ -183,6 +186,8 @@ function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: P
     const url = remote && place.inWorkFolder ? ctx.pushRemotes?.get(remote) : undefined;
     if (!known || !url || refs.length === 0) return PRODUCTION;
     if (refs.some((r) => !REF_RE.test(r) || isLiveRef(r) || namesNoBranch(r))) return PRODUCTION;
+    // `--delete x` also deletes a tag named `x`, when the server has no branch of that name.
+    if (options.some((o) => o === "--delete" || o === "-d") && !refs.every((r) => r.startsWith("refs/heads/"))) return PRODUCTION;
     const isBranch = (name: string) => ctx.branches?.has(name.replace(/^refs\/heads\//, "")) ?? true;
     if (!refs.every((r) => r.split(":").every(isBranch))) return PRODUCTION;
     const owned = ctx.productionOwners.some((o) => url.toLowerCase().split(/[/:@]/).includes(o.toLowerCase()));
@@ -192,6 +197,8 @@ function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: P
   if (!known || names.some((n) => n.startsWith(":(") || n.split(":").some((part) => PRIVATE_FILE_RE.test(part)))) return alone("git");
   // An address instead of the name of a remote can make git run a program.
   if ((sub === "fetch" || sub === "pull") && names[0] !== undefined && !REMOTE_NAME_RE.test(names[0])) return alone("git");
+  // `git fetch origin +x:main` overwrites the local branch `main`.
+  if ((sub === "fetch" || sub === "pull") && names.slice(1).some((n) => /[:+]/.test(n))) return alone("git");
   // Even `git status` can run a program that the settings of that folder name.
   if (!place.inWorkFolder) return alone("git");
   if (GIT_READ_ONLY.has(sub)) return "neutral";
@@ -210,7 +217,9 @@ function classifyGit(args: ReadonlyArray<string>, ctx: ClassifyContext, place: P
   if (sub === "branch") {
     // `git branch -m x` renames the branch that is checked out, which can be `main`. `-M` also overwrites `x`.
     if (has("-M") || (has("-m") && names.length !== 2)) return alone("git");
-    return names.length > 0 && !names.some(isLiveRef) ? safe("git") : alone("git");
+    // `@{-1}` is the branch from before, whatever its name is.
+    const named = names.length > 0 && !options.includes("-") && names.every((n) => REF_RE.test(n) && !isLiveRef(n));
+    return named ? safe("git") : alone("git");
   }
   if (sub === "stash") return names.length === 0 || STASH_ACTIONS.has(names[0]!) ? safe("git") : alone("git");
   if (sub === "worktree") {

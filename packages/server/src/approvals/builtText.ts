@@ -1,6 +1,6 @@
 import { runsUnreadCode } from "./interpreters.js";
 import { looseCommands } from "./looseShell.js";
-import { commandName, parseShell, RUNS_TEXT_RE, SHELLS, withoutMessages } from "./shellCommands.js";
+import { commandName, parseShell, programName, RUNS_TEXT_RE, SHELLS, withoutMessages } from "./shellCommands.js";
 import { endsInTheOpen, readShell } from "./readShell.js";
 import { programPlaces } from "./shellVariables.js";
 
@@ -82,7 +82,7 @@ export function commandsIn({ text, words }: RunText): ReadonlyArray<ReadonlyArra
   commands.push(...splitBoth(bare));
   // `bash -c '...'`: the script is one word here. This also visits the commands that it adds.
   for (const command of commands) {
-    const shell = command.findIndex((w) => SHELLS.has(commandName(w) ?? ""));
+    const shell = command.findIndex((w) => SHELLS.has(programName(w)));
     const script = shell < 0 ? -1 : command.findIndex((w, i) => i > shell && /^-[a-z]*c[a-z]*$/.test(w));
     for (const [i, word] of command.entries()) {
       // `git rebase --exec='...'`
@@ -115,7 +115,7 @@ export function hidesNameInPattern(run: RunText): boolean {
   return commandsIn(run).some((words) => {
     if (programPlaces(words).some((at) => pattern(words[at]!))) return true;
     return words.some((word, i) => {
-      const name = commandName(word);
+      const name = programName(word);
       const args = words.slice(i + 1);
       if (name === "supabase" || name === "security") return args.some(pattern);
       if (name !== "git") return false;
@@ -162,7 +162,7 @@ export function buildsText(run: RunText): boolean {
   // `\$(` and an escaped backtick are only text, unless another shell reads them once more.
   if (SUBSTITUTION_RE.test(words || runsText ? text : text.replace(/\\[\s\S]/g, "__"))) return true;
   return commandsIn(run).some((command) => {
-    const awk = command.findIndex((word) => AWK_RE.test(commandName(word) ?? ""));
+    const awk = command.findIndex((word) => AWK_RE.test(programName(word)));
     return runsUnreadCode(command) || (awk >= 0 && awkRuns(command.slice(awk + 1)));
   });
 }

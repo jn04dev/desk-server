@@ -197,7 +197,7 @@ export function splitArgs(args: ReadonlyArray<string>): {
 
 export const SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish"]);
 /** Programs that run the text they are given. */
-export const RUNS_TEXT_RE = new RegExp(String.raw`(?<!\.)\b(?:eval|ssh|xargs|su|flock|watch|tmux|screen|(?:npx|pnpx|bunx|npm|pnpm|yarn|script)\b[^\n]*\s(?:-[a-z]*c[a-z]*|--ca\w*|--comm\w*)|submodule\b[^\n]*\sforeach|rebase\b[^\n]*\s(?:--ex\w*|-[a-z]*x\S*)|${[...SHELLS].join("|")})\b`, "i");
+export const RUNS_TEXT_RE = new RegExp(String.raw`(?<!\.)\b(?:eval|ssh|xargs|su|flock|watch|tmux|screen|(?:npx|pnpx|bunx|npm|pnpm|yarn|script)\b[^\n]*\s(?:-[a-z]*c[a-z]*|--ca\w*|--comm\w*|--sh\w*)|submodule\b[^\n]*\sforeach|rebase\b[^\n]*\s(?:--ex\w*|-[a-z]*x\S*)|${[...SHELLS].join("|")})\b`, "i");
 
 const MESSAGE_OPTIONS: Readonly<Record<string, RegExp>> = {
   git: /^(?:-a?m|--message)$/,
@@ -228,6 +228,10 @@ export function isInside(target: string, root: string): boolean {
  */
 export function commandName(word: string): string | null {
   if (!word.includes("/")) return word.toLowerCase();
-  const m = /^(?:\/usr)?(?:\/local)?\/s?bin\/([^/]+)$|^\/opt\/homebrew\/bin\/([^/]+)$/.exec(word.toLowerCase());
+  // `/bin//rm` and `/usr/bin/./rm` are the same file.
+  const m = /^(?:\/usr)?(?:\/local)?\/s?bin\/([^/]+)$|^\/opt\/homebrew\/bin\/([^/]+)$/.exec(path.posix.normalize(word).toLowerCase());
   return m ? m[1] ?? m[2] ?? null : null;
 }
+
+/** The same for a program in any folder. For checks that refuse: `/opt/x/bash` is most likely a shell too. */
+export const programName = (word: string): string => commandName(word) ?? path.posix.basename(word).toLowerCase();

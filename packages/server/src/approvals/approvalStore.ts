@@ -126,8 +126,26 @@ export function createApprovalStore(opts: { readonly stateDir?: string; readonly
     return all.filter((a) => !isFinished(a) || keep.has(a.id));
   };
 
+  /** A number far above every one that was counted up, for when nobody knows the last one. It grows every second. */
+  const unusedNumber = (): number => Math.max(1, Math.floor(clock() / 1000) - 1_700_000_000);
+  const save = (): void => {
+    try {
+      write(items, nextNumber);
+    } catch (err) {
+      // The queue in memory is fine. It is corrected again at the next start.
+      console.warn(`[desk-server] The approvals queue could not be saved at startup: ${String(err)}`);
+    }
+  };
+
   const load = (): void => {
-    if (!file || !fs.existsSync(file)) return;
+    if (!file) return;
+    if (!fs.existsSync(file)) {
+      // Moved aside earlier, and nothing could be saved since.
+      const folder = path.dirname(file);
+      const lost = fs.existsSync(folder) && fs.readdirSync(folder).some((f) => f.startsWith(`${APPROVALS_FILE}.unreadable-`));
+      if (lost) nextNumber = unusedNumber();
+      return;
+    }
     let text = "";
     try {
       const st = fs.lstatSync(file);
@@ -138,24 +156,19 @@ export function createApprovalStore(opts: { readonly stateDir?: string; readonly
       const loaded = raw.items.map((item) => Schema.decodeUnknownSync(StoredApproval)(item));
       items = prune(loaded.map((a) => afterRestart(a, clock())));
       const highest = Math.max(0, ...loaded.map((a) => Number(ID_RE.exec(a.id)?.[1] ?? 0)));
-      const saved = Number.isSafeInteger(raw.nextNumber) ? Number(raw.nextNumber) : 1;
+      const saved = Number.isSafeInteger(raw.nextNumber) ? Number(raw.nextNumber) : unusedNumber();
       nextNumber = Math.max(saved, highest + 1);
     } catch (err) {
       // Keep the unreadable file for a person, and never hand out an id it may already have used.
       const aside = `${file}.unreadable-${clock()}`;
       fs.renameSync(file, aside);
       const used = [...text.matchAll(/DA-(\d{3,9})/g)].map((m) => Number(m[1]));
-      const saved = Number(/"nextNumber"\s*:\s*(\d{1,9})/.exec(text)?.[1] ?? 1);
+      const counter = /"nextNumber"\s*:\s*(\d{1,9})\s*,/.exec(text);
+      const saved = counter ? Number(counter[1]) : unusedNumber();
       nextNumber = used.reduce((highest, n) => Math.max(highest, n + 1), Math.max(saved, 1));
       console.warn(`[desk-server] The approvals queue could not be read and was moved to ${aside}: ${String(err)}`);
-      return;
     }
-    try {
-      write(items, nextNumber);
-    } catch (err) {
-      // The queue itself was fine. It is corrected again at the next start.
-      console.warn(`[desk-server] The approvals queue could not be saved at startup: ${String(err)}`);
-    }
+    save();
   };
   load();
 

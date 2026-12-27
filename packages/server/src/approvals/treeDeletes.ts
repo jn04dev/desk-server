@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createLinkReader } from "./followLinks.js";
 import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
-import { commandName, GLOB_RE, parseShell, resolveWord, SHELLS, splitArgs, withoutMessages } from "./shellCommands.js";
+import { GLOB_RE, parseShell, programName, resolveWord, SHELLS, splitArgs, withoutMessages } from "./shellCommands.js";
 
 /**
  * Finds commands that would delete a whole protected folder (the home folder, the vault, `/`, or any
@@ -43,8 +43,6 @@ export interface TreeDeleteContext {
 
 /** Every folder the shell may be in, or null when that is unknown. */
 type Folders = ReadonlyArray<string> | null;
-
-const nameOf = (word: string): string => commandName(word) ?? path.basename(word);
 
 /** Lower case, because macOS treats `/users` and `/Users` as one folder. */
 function segmentsOf(folder: string): ReadonlyArray<string> {
@@ -169,7 +167,7 @@ interface Reading {
  * `find -exec`, behind `ssh host`, or inside a quoted script. So no list of such starters has to be complete.
  */
 function commandReason(words: ReadonlyArray<string>, how: Reading, ctx: TreeDeleteContext): string | null {
-  const names = words.map(nameOf);
+  const names = words.map(programName);
   const count = (set: ReadonlySet<string>) => names.filter((name) => set.has(name)).length;
   if (count(DELETERS) > MAX_DELETES || count(SCRIPT_RUNNERS) > MAX_SCRIPTS) return UNKNOWN_TARGET;
   for (let i = 0; i < words.length; i++) {
@@ -241,7 +239,7 @@ function afterMove(name: string, args: ReadonlyArray<string>, folders: Folders, 
 /** Whether the shell can be in another folder after this command, as after `builtin -- cd x` or `source x`. */
 function mayMove(words: ReadonlyArray<string>): boolean {
   // A `.` further on is only a folder, as in `git add .`.
-  const command = words.find((word) => !STARTERS.has(nameOf(word)) && !word.startsWith("-") && !/^\w+=/.test(word));
+  const command = words.find((word) => !STARTERS.has(programName(word)) && !word.startsWith("-") && !/^\w+=/.test(word));
   return (command !== undefined && RUNS_HERE.has(command)) || words.some((word) => FOLDER_CHANGES.has(word));
 }
 
@@ -265,7 +263,7 @@ function scriptReason(command: string, how: Reading, ctx: TreeDeleteContext): st
   const parsed = parseShell(command, ctx.home);
   if (!parsed.ok) return unreadableReason(command, how, ctx);
   // `echo '...' | sh` runs text that another command writes.
-  const readsScript = parsed.commands.some(({ words }) => SHELLS.has(nameOf(words[0]!)) && words.slice(1).every((w) => w.startsWith("-")));
+  const readsScript = parsed.commands.some(({ words }) => SHELLS.has(programName(words[0]!)) && words.slice(1).every((w) => w.startsWith("-")));
   if (readsScript && mentionsDelete(command)) return UNKNOWN_TARGET;
   // After `cd x && ...` the shell is in `x`. With any other join the `cd` may have failed or been skipped.
   const certain = parsed.joins.every((join) => join === "&&");
@@ -273,7 +271,7 @@ function scriptReason(command: string, how: Reading, ctx: TreeDeleteContext): st
   for (const { words } of parsed.commands) {
     const reason = commandReason(withoutMessages(words), { ...how, folders: here }, ctx);
     if (reason) return reason;
-    const move = words.findIndex((word) => !STARTERS.has(nameOf(word)));
+    const move = words.findIndex((word) => !STARTERS.has(programName(word)));
     const name = move < 0 ? "" : words[move]!;
     if (FOLDER_CHANGES.has(name)) {
       const next = afterMove(name, words.slice(move + 1), here, ctx.home);

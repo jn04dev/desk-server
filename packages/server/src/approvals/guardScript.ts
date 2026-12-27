@@ -65,16 +65,18 @@ function readVerdict(out: string): GuardVerdict {
     return { kind: "unavailable" };
   }
   if (!isRecord(answer)) return { kind: "unavailable" };
-  const details = isRecord(answer.hookSpecificOutput) ? answer.hookSpecificOutput : {};
+  // `"continue": "false"` can only be a mistake, so it is no answer.
+  const { continue: goesOn = true, hookSpecificOutput = {} } = answer;
+  if (typeof goesOn !== "boolean" || !isRecord(hookSpecificOutput)) return { kind: "unavailable" };
   const denied = (reason: unknown): GuardVerdict => ({
     kind: "denied",
     reason: (typeof reason === "string" && reason ? reason : "The safety guard forbids it.").slice(0, 400),
   });
-  if (answer.continue === false || answer.decision === "block" || answer.decision === "deny") {
+  if (!goesOn || answer.decision === "block" || answer.decision === "deny") {
     return denied(answer.reason ?? answer.stopReason);
   }
-  const decision = details.permissionDecision;
+  const decision = hookSpecificOutput.permissionDecision;
   if (decision === "ask" || decision === "allow") return { kind: "ok" };
-  if (decision !== undefined) return denied(details.permissionDecisionReason);
+  if (decision !== undefined) return denied(hookSpecificOutput.permissionDecisionReason);
   return Object.keys(answer).every((key) => QUIET_FIELDS.has(key)) ? { kind: "ok" } : { kind: "unavailable" };
 }

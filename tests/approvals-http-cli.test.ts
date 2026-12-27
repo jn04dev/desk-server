@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { Effect, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
@@ -19,7 +20,7 @@ import {
   type DeskServerHandle,
 } from "@desk-v2/server";
 import type { AutoDeferral, VisibleHookPrompt } from "../packages/server/src/approvals/autoDeferral.js";
-import { runDeskDeferApproval } from "../packages/server/src/cli/deskDeferApproval.js";
+import { postDirect, runDeskDeferApproval } from "../packages/server/src/cli/deskDeferApproval.js";
 import { makeQueue } from "./support/approvalsKit.js";
 import { listen, until, type Cleanup } from "./support/deskOverHerdr.js";
 
@@ -258,7 +259,7 @@ describe("desk-defer-approval", () => {
     const out: string[] = [];
     const err: string[] = [];
     const code = await runDeskDeferApproval(argv, {
-      fetch: over.fetch ?? fetch,
+      fetch: over.fetch ?? postDirect,
       env: over.env ?? {},
       cwd: () => over.cwd ?? "/tmp",
       out: (l) => out.push(l),
@@ -278,6 +279,29 @@ describe("desk-defer-approval", () => {
     expect((await run(["git push origin main"], { env, cwd: p.q.repo })).out).toMatch(/needs its own approval/);
     expect(await run(["rm -rf ~"], { env, cwd: p.q.repo })).toMatchObject({ code: 1, err: expect.stringMatching(/can never be queued/) });
     expect(JSON.parse((await run(["--json", "ls"], { env, cwd: p.q.repo })).out)).toMatchObject({ ok: true });
+  });
+
+  it("sends the command to this Mac only, whatever proxy or redirect is in the way", async () => {
+    let asked = 0;
+    const server = http.createServer((_, answer) => {
+      asked += 1;
+      answer.writeHead(307, { Location: "/elsewhere" }).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanup.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    // A proxy from the environment works through this agent.
+    const before = http.globalAgent;
+    http.globalAgent = new http.Agent();
+    http.globalAgent.createConnection = () => {
+      throw new Error("the shared agent was used");
+    };
+    try {
+      const env = { DESK_PORT: String((server.address() as { port: number }).port) };
+      expect(await run(["ls"], { env })).toMatchObject({ code: 1, err: expect.stringMatching(/answered 307/) });
+    } finally {
+      http.globalAgent = before;
+    }
+    expect(asked).toBe(1);
   });
 
   it("explains wrong usage and an unreachable server", async () => {

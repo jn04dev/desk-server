@@ -4,7 +4,7 @@ import { expandGroups, plainAddresses } from "./addresses.js";
 import { buildsText, changesShell, commandsIn, hidesNameInPattern, isUnreadable, runText, type RunText } from "./builtText.js";
 import { createLinkReader } from "./followLinks.js";
 import { FOLDER_CHANGES, looseCommands } from "./looseShell.js";
-import { commandName, joinLines, parseShell, withoutMessages } from "./shellCommands.js";
+import { joinLines, parseShell, programName, withoutMessages } from "./shellCommands.js";
 import { readShell } from "./readShell.js";
 import { fillVariables, hidesProgram, readCodes } from "./shellVariables.js";
 import { treeDeleteReason } from "./treeDeletes.js";
@@ -207,7 +207,7 @@ function namesSealedPath(
     for (const target of linked) {
       if ([...named].some((p) => endsOf(p)?.some((end) => sealed(target, end)) ?? true)) return true;
     }
-    if (words.some((w) => commandName(w) === "ln")) {
+    if (words.some((w) => programName(w) === "ln")) {
       const beside = folders.map((folder) => path.dirname(path.resolve(folder, paths[paths.length - 1] ?? ".")));
       for (const folder of [...folders, ...beside]) for (const p of named) linked.add(path.resolve(folder, p));
       if (linked.size > MAX_LINKED) return true;
@@ -273,7 +273,7 @@ function forcePushes(command: string, home: string, nested = 0): boolean {
       if (!expanded) return true;
       words.push(...expanded);
     }
-    const git = words.findIndex((w) => commandName(w) === "git");
+    const git = words.findIndex((w) => programName(w) === "git");
     const push = git < 0 ? -1 : words.indexOf("push", git);
     if (push >= 0 && words.slice(push + 1).some((w) => FORCE_WORD_RE.test(w) || GENERATED_RE.test(w))) return true;
     const text = words.join(" ");
@@ -305,11 +305,12 @@ export function hardDenyReason(input: string, ctx: HardDenyContext): string | nu
     const reason = unreadReason(run, ctx);
     if (reason) return reason;
     if (run.words && fillVariables(run.text)?.every((text) => text === run.text)) continue;
-    // Without its comments and redirects. `isUnreadable` has made sure that there is such a text.
-    const texts = fillVariables(run.words ? command : readShell(run.text) ?? run.text);
+    // Without its comments, but with its redirects: `cat < ~/$X` reads a file too. `isUnreadable` has made sure
+    // that there is such a text.
+    const texts = fillVariables(run.words ? command : readShell(run.text, true) ?? run.text);
     if (texts === null) return UNKNOWN_VARIABLE;
     for (const filled of texts) {
-      if (hidesProgram(filled)) return "A variable hides which program it runs.";
+      if (hidesProgram(filled) || hidesProgram(readShell(filled) ?? filled)) return "A variable hides which program it runs.";
       if (filled === command) continue;
       const now = reasonFor(filled, ctx) ?? unreadReason(runText(filled, home), ctx);
       if (now) return now;

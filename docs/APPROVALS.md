@@ -12,7 +12,7 @@ A Space that asks for permission used to stop until somebody answered. Now Desk 
    - Somebody answered first, or the prompt changed: the item is removed and no key is sent.
    - Unclear: the item becomes `stale` and asks for a look in Terminal first.
 
-A hard-denied command is cancelled too, but never queued. When the guard does not answer, or the queue cannot be saved, the prompt stays as it is.
+A hard-denied command is cancelled too, but never queued. When the guard script crashes, takes too long or gives an answer that Desk cannot read, or when the queue cannot be saved, the prompt stays as it is. A guard that ends well and says nothing has no objection.
 
 Hard-denied are: force pushes, `supabase db push`, resets of the linked database, calls to `api.supabase.com`, reads of sign-in tokens and keys, calls to Desk's own approval routes, and deletes of a whole protected folder (home, vault, `/`). A recursive delete is also refused when Desk cannot tell what it would hit, for example `rm -rf "$DIR"`, `rm -rf {a,b}`, `cd "$DIR" && rm -rf *`, or a delete that follows `ln` in the same command. The Space is told to name each path in full.
 
@@ -62,7 +62,7 @@ On both listeners, behind the usual `/api/*` checks. A locked remote device neit
 | `commandTimeoutMs` | `600000` | How long an approved command may run |
 | `productionOwners` | `["flora-farms"]` | GitHub owners whose repositories are always production |
 
-The queue is `~/.desk-v2/deferred-approvals.json` (`0600`, written to a temporary file and renamed). An unreadable file is moved aside, not deleted, and ids are never used again.
+The queue is `~/.desk-v2/deferred-approvals.json` (`0600`, written to a temporary file and renamed). An unreadable file is moved aside, not deleted, and ids are never used again. When the last id cannot be read either, the next one is a much higher number.
 
 ## Known limits
 

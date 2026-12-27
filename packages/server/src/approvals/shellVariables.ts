@@ -80,7 +80,7 @@ export function fillVariables(command: string): ReadonlyArray<string> | null {
   const loop = next(FIRST_LOOP_RE);
   const list = loop?.[2]!.trim().split(/\s+/) ?? [];
   if (list.length > MAX_LOOP) return null;
-  if (!loop || !list.every((word) => /^[^$`("'\\{}*?[\]#]+$/.test(word))) {
+  if (!loop || !list.every((word) => /^[^$`("'\\{}*?[\]#<>&|]+$/.test(word))) {
     const filled = fill(command);
     return filled === null ? null : [filled];
   }

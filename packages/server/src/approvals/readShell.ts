@@ -16,8 +16,8 @@ const BEFORE_COMMAND = new Set(["then", "do", "else", "elif", "if", "while", "un
 /** Characters that look like a space or like nothing. The shell takes them as a part of the word. */
 const ODD_CHAR_RE = /[\x00-\x08\x0b-\x1f\x7f\u0085\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f\u3000\ufeff]/;
 
-/** The text without its redirects and comments. Null when it holds anything that is not in the list. */
-export function readShell(text: string): string | null {
+/** The text without its comments and redirects. Null when it holds anything that is not in the list. */
+export function readShell(text: string, keepRedirects = false): string | null {
   /** The words so far of the command that is being read. */
   let words: string[] = [];
   let plain = "";
@@ -39,8 +39,8 @@ export function readShell(text: string): string | null {
   };
   const endWord = () => {
     if (word === null) return;
-    if (target) plain = plain.slice(0, wordAt);
-    else words.push(word);
+    if (!target) words.push(word);
+    else if (!keepRedirects) plain = plain.slice(0, wordAt);
     target = quoted = false;
     word = null;
   };
@@ -104,11 +104,11 @@ export function readShell(text: string): string | null {
       // In `cd 3>x` the 3 belongs to the redirect. Shells do not agree on longer numbers.
       if (word !== null && !quoted && /^\d+$/.test(word) && ch !== "&") {
         if ((word as string).length > 1) return null;
-        plain = plain.slice(0, wordAt);
+        if (!keepRedirects) plain = plain.slice(0, wordAt);
         word = null;
       }
       endWord();
-      plain += " ";
+      plain += keepRedirects ? sign : " ";
       target = true;
       i += sign.length - 1;
     } else if (ch === "(") {

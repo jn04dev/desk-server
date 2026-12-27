@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { classifyCommand, describeCommand, hardDenyReason } from "@desk-v2/server";
+import { classifyCommand, createGuardScript, describeCommand, hardDenyReason } from "@desk-v2/server";
 
 // Not in the system's temporary folder: that is `/tmp` on Linux, where everything may be deleted in bulk.
 let root = "";
@@ -13,6 +13,17 @@ afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 const home = "/Users/alice";
 const vault = `${home}/Documents/Vault`;
 const deny = (command: string) => hardDenyReason(command, { cwd: `${home}/Code/acme`, homeDir: home, protectedRoots: [vault] });
+
+describe("guard script", () => {
+  it.each(['{"continue":"false"}', '{"continue":0}', '{"continue":null}', '{"hookSpecificOutput":"deny"}', '{"hookSpecificOutput":null}'])(
+    "does not take %s for an answer",
+    async (answer) => {
+      const file = path.join(root, "guard.py");
+      fs.writeFileSync(file, `print('${answer}')`);
+      expect(await createGuardScript(file, 3000)("ls", "/tmp")).toEqual({ kind: "unavailable" });
+    }
+  );
+});
 
 describe("hard-deny rules and shell variables", () => {
   it.each([
@@ -449,6 +460,45 @@ describe("hard-deny rules and shell variables", () => {
     expect(deny(command)).toEqual(expect.any(String));
   });
 
+  it.each([
+    "X=h; cat < ~/.ss$X/config",
+    "X=h; cat 0< ~/.ss$X/config",
+    "X=h; echo k >> ~/.ss$X/authorized_keys",
+    "X=h; echo k &> ~/.ss$X/authorized_keys",
+    "X=h; (cat < ~/.ss$X/config) # note",
+    "for X in a h; do cat < ~/.ss$X/config; done",
+    "ls > $FOO",
+    "ls 2> \"$FOO\"",
+    "pnpm exec --shell-mode 'cat x | python3 -'",
+    "A=.e; B=nv; cat < $A$B",
+    "A=deferred-approvals; B=.json; echo '{}' > $A$B",
+    "/usr/bin/./FIND ~ -delete",
+    "cd ~ && /bin//RM -rf .",
+    "/usr/bin/./awk 'BEGIN { system(\"r\" \"m -rf ~\") }'",
+    "/usr/bin/./git p[u]sh --force",
+    "/usr/bin/./security f[i]nd-generic-password",
+    "printf 'r%s -rf ~\\n' m | /bin//bash -c sh",
+    "printf 'r%s -rf ~\\n' m | /opt/x/bash -c sh",
+    "env -S 'node -e \"console.log(1)\"'",
+    "env -i -u X -S'python3 -c x'",
+    "/usr/bin/env -iS 'python3 tidy.py'",
+    "sudo env A=b --split-string='node -e x'",
+    "bun x tsx -e 'console.log(1)'",
+    "bun run tsx -e 'console.log(1)'",
+    "yarn workspace a tsx -e 'console.log(1)'",
+    "npm --prefix a run b node -e 'console.log(1)'",
+    "pnpm --shell-mode exec 'cat x | python3 -'",
+  ])("refuses %s, also when a redirect or a tool's own shell is in the way", (command) => {
+    expect(deny(command)).toEqual(expect.any(String));
+  });
+
+  it.each(["X=a; ls > $X.txt 2>&1", "X=a; sort < $X.txt # note", "for X in a b; do ls > $X.txt; done", "pnpm exec --shell-mode 'ls && pwd'", "env -u X A=b curl -sS localhost:3000", "pnpm add tsx -D", "npm install tsx --save-dev", "bun x vitest run", "yarn workspace a tsx tidy.ts"])(
+    "still lets %s through to a person",
+    (command) => {
+      expect(deny(command)).toBeNull();
+    }
+  );
+
   it("follows a link behind a glob to a protected folder", () => {
     const inner = path.join(root, "home");
     fs.mkdirSync(path.join(root, "links"), { recursive: true });
@@ -469,19 +519,33 @@ describe("hard-deny rules and shell variables", () => {
     for (const command of ["git checkout feature/x", "git checkout -b x", "git switch x", "git branch -m old new", "git reset --soft HEAD~1", "git restore --staged a", "git clean -n", "git rm -r docs", "mv README.md READ.md", "mv README.md docs", "cp README.md docs", "mkdir x && mv README.md x"]) {
       expect([command, bulk(command)]).toEqual([command, true]);
     }
-    for (const command of ["git reset --hard", "git branch -m new", "git branch -M old new", "git clean -d", "git clean -d -- -n src", "git checkout -- README.md -b", "git clean -fd", "git clean --force", "git restore .", "git restore -q .", "git restore -- --staged","git restore --staged --worktree a", "git checkout -- .", "git checkout .", "git checkout README.md", "git checkout HEAD a", "git checkout --theirs a", "git rm -rf docs", "mv README.md package.json", "cp README.md package.json", "mv src/APPROVALS.md docs", "mv docs/APPROVALS.md src/APPROVALS.md x", "mv README.md x && mv package.json x", "touch x && cp README.md x"]) {
+    for (const command of ["git reset --hard", "git branch -m new", "git branch -M old new", "git branch -m '@{-1}' x", "git branch -D '@{-1}'", "git branch -D x '@{-1}'", "git clean -d", "git clean -d -- -n src", "git checkout -- README.md -b", "git clean -fd", "git clean --force", "git restore .", "git restore -q .", "git restore -- --staged","git restore --staged --worktree a", "git checkout -- .", "git checkout .", "git checkout README.md", "git checkout HEAD a", "git checkout --theirs a", "git rm -rf docs", "mv README.md package.json", "cp README.md package.json", "mv src/APPROVALS.md docs", "mv docs/APPROVALS.md src/APPROVALS.md x", "mv README.md x && mv package.json x", "touch x && cp README.md x"]) {
       expect([command, bulk(command)]).toEqual([command, false]);
     }
   });
 
   it("calls database tools production, and says what a push of everything pushes", () => {
-    for (const command of ["dotnet ef database update", "mysqladmin create reporting", "sqlcmd -Q x", "duckdb a.duckdb x", "mysqlsh --sql -e x", "sqlx database create", "az webapp up", "mysqlimport sales orders.txt", "pgloader load.conf", "npx knex migrate:latest", "rails db:drop"]) {
+    for (const command of ["dotnet ef database update", "dbt run", "pgbench -i benchdb", "mysqladmin create reporting", "sqlcmd -Q x", "duckdb a.duckdb x", "mysqlsh --sql -e x", "sqlx database create", "az webapp up", "mysqlimport sales orders.txt", "pgloader load.conf", "npx knex migrate:latest", "rails db:drop"]) {
       expect([command, classifyCommand(command, { cwd: home, homeDir: home, productionOwners: [] }).category]).toEqual([command, "production"]);
     }
     const say = (command: string) => describeCommand(command, { cwd: home, homeDir: home, category: "production" }).plainSummary;
     expect(say("git push --all origin")).toMatch(/^Pushes every local branch to origin\./);
     expect(say("git push --tags origin")).toMatch(/^Pushes every tag to origin\./);
     expect(say("git push origin :topic")).toMatch(/^Deletes topic on origin\./);
+  });
+
+  it("needs an approval of its own for tags, local branches and packages from elsewhere", () => {
+    const cwd = path.join(root, "elsewhere");
+    fs.mkdirSync(cwd, { recursive: true });
+    const pushRemotes = new Map([["origin", "https://github.com/alice/acme.git"]]);
+    const bulk = (command: string) =>
+      classifyCommand(command, { cwd, homeDir: home, productionOwners: [], pushRemotes, branches: new Set(["topic"]) }).bulkEligible;
+    for (const command of ["git push origin topic", "git push --delete origin refs/heads/topic", "git fetch origin", "git fetch origin topic", "npm install left-pad", "pnpm add @scope/pkg@^1.2 x", "npm install"]) {
+      expect([command, bulk(command)]).toEqual([command, true]);
+    }
+    for (const command of ["git push --delete origin topic", "git push -d origin topic", "git push origin -d refs/heads/topic topic", "git fetch origin +topic:main", "git fetch origin topic:topic", "git pull origin topic:main", "npm install file:../x", "npm install x@file:/etc/pkg", "pnpm add github:a/b", "npm install a/b", "yarn add x@git+ssh://git@example.com/a", "pnpm add link:../x"]) {
+      expect([command, bulk(command)]).toEqual([command, false]);
+    }
   });
 
   it("answers quickly on hostile input", () => {

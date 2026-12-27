@@ -479,7 +479,7 @@ describe("bulk eligibility", () => {
     ["git branch -D old-feature", "git"],
     ["git worktree add -b feature trees/feature", "git"],
     ["git push -u origin feature", "git"],
-    ["git push origin --delete old-feature", "git"],
+    ["git push origin --delete refs/heads/old", "git"],
     ["pnpm install", "install"],
     ["brew install jq", "install"],
     ["npm run build && npm test", "local"],

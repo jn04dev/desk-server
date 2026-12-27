@@ -451,6 +451,21 @@ describe("the queue file", () => {
     expect(await queueAfterRestart()).toMatchObject({ status: 201, item: { id: "DA-077" } });
   });
 
+  it("uses no id twice when a damaged file does not say which was the last", async () => {
+    const q = makeQueue(cleanup);
+    const queueAfterRestart = async () => {
+      const { item } = await q.restart().service.defer({ command: "ls", cwd: q.repo }, q.spaces);
+      return Number(item!.id.slice(3));
+    };
+    fs.mkdirSync(q.stateDir, { recursive: true });
+    for (const damaged of ["", "{", '{"version":1,"nextNumber":12']) {
+      fs.writeFileSync(q.file, damaged);
+      expect(await queueAfterRestart()).toBeGreaterThan(1_000_000);
+      fs.rmSync(q.file);
+      expect(await queueAfterRestart()).toBeGreaterThan(1_000_000);
+    }
+  });
+
   it("keeps a good queue when it cannot be saved at startup", async () => {
     const q = makeQueue(cleanup);
     const item = await q.queue("touch a.txt");

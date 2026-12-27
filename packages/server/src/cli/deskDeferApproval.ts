@@ -4,13 +4,44 @@
  * Talks only to the local Desk Server at http://127.0.0.1:${DESK_PORT:-8765}. It can queue, never approve.
  */
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import type { ApprovalMutationResponse } from "@desk-v2/schema";
 
+interface Post {
+  readonly method: "POST";
+  readonly headers: Record<string, string>;
+  readonly body: string;
+}
+
+const ANSWER_TIMEOUT_MS = 120_000;
+
+/**
+ * Sends the command straight to this Mac. `fetch` would follow a redirect, and with NODE_USE_ENV_PROXY it would
+ * hand the command to whatever HTTP_PROXY names.
+ */
+export function postDirect(url: string, { method, headers, body }: Post): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const request = http.request(url, { method, headers, agent: false }, (answer) => {
+      const chunks: Buffer[] = [];
+      answer.on("data", (chunk: Buffer) => chunks.push(chunk));
+      answer.on("error", reject);
+      answer.on("end", () => {
+        const text = Buffer.concat(chunks);
+        const status = answer.statusCode ?? 500;
+        resolve(new Response([204, 205, 304].includes(status) ? null : text, { status }));
+      });
+    });
+    request.setTimeout(ANSWER_TIMEOUT_MS, () => request.destroy(new Error("Desk Server did not answer")));
+    request.on("error", reject);
+    request.end(body);
+  });
+}
+
 export interface DeskDeferApprovalIo {
-  readonly fetch: typeof fetch;
+  readonly fetch: (url: string, post: Post) => Promise<Response>;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly cwd: () => string;
   readonly out: (line: string) => void;
@@ -65,8 +96,6 @@ export async function runDeskDeferApproval(argv: ReadonlyArray<string>, io: Desk
     const res = await io
       .fetch(`${base}/api/approvals/defer`, {
         method: "POST",
-        // The command goes to this Mac only, whatever the answer says.
-        redirect: "error",
         headers: { Origin: base, Accept: "application/json", "Content-Type": "application/json" },
         body: JSON.stringify({
           command,
@@ -117,7 +146,7 @@ async function readAllStdin(): Promise<string> {
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
 if (invokedPath && fs.existsSync(invokedPath) && fs.realpathSync(invokedPath) === fileURLToPath(import.meta.url)) {
   void runDeskDeferApproval(process.argv.slice(2), {
-    fetch: globalThis.fetch,
+    fetch: postDirect,
     env: process.env,
     cwd: () => process.cwd(),
     out: (line) => process.stdout.write(`${line}\n`),
