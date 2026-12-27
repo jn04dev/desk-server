@@ -15,13 +15,13 @@ import {
  * A path is checked as written, with its `..` resolved as text (as most tools do), and as the system
  * would follow either through links. Any of these can seal; a path that cannot be followed does.
  *
- * An absolute "path" argument that leads nowhere under `fileRoots` is as likely a web route such as
- * `/api/health`, so it is not a file. The name `.env` alone seals nothing, or every coding session would
+ * An absolute argument called just "path" that leads nowhere under `fileRoots` is as likely a web route
+ * such as `/api/health`, so only the owner's own patterns can seal it. The name `.env` alone seals nothing, or every coding session would
  * be sealed: such a file counts as an ordinary file of its folder, and credential redaction does the rest.
  */
 
 /** Raise when what this module looks at changes, so stored sessions are checked again. */
-const SEAL_RULES_VERSION = 4;
+const SEAL_RULES_VERSION = 5;
 
 const ENV_FILE_RE = /^\.env(?:\.|$)/;
 
@@ -112,10 +112,10 @@ export function createSealCheck(
     const plainFollowed = followPath(plain);
     if (followed === null || plainFollowed === null) return true;
     const targets = [plain, followed, plainFollowed];
+    const forms = [value, ...targets];
+    if (forms.some(namedByOwner)) return true;
     if (kind === "file or web route" && !targets.some(underRoot)) return false;
-    return [value, ...targets].some(
-      (form) => namedByOwner(form) || isPrivatePath(kind === "folder" ? form : withoutEnvName(form), privacy)
-    );
+    return forms.some((form) => isPrivatePath(kind === "folder" ? form : withoutEnvName(form), privacy));
   };
   const isSealed = (value: string, kind: Kind): boolean => {
     const id = `${kind}:${value}`;
@@ -133,14 +133,13 @@ export function createSealCheck(
     if (value.length > 1 && value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
     if (!value || value.length > 4_096 || value.includes("\n")) return false;
     // Joined as text: `path.join` would drop a `..` that means something else after a link.
-    let kind: Kind = "file or web route";
+    let kind: Kind = "file";
+    if (FOLDER_KEYS.has(key)) kind = "folder";
+    else if (key === "path" && path.isAbsolute(value)) kind = "file or web route";
     if (value === "~" || value.startsWith("~/")) value = `${fileRoots[0]!}${value.slice(1)}`;
-    else if (!path.isAbsolute(value)) {
-      // With no folder on record it could be anywhere, so its own names decide.
-      if (!folder) kind = "file";
-      value = `${folder ?? fileRoots[0]!}${path.sep}${value}`;
-    }
-    return isSealed(value, FOLDER_KEYS.has(key) ? "folder" : kind);
+    // With no folder on record it could be anywhere, so its own names decide.
+    else if (!path.isAbsolute(value)) value = `${folder ?? fileRoots[0]!}${path.sep}${value}`;
+    return isSealed(value, kind);
   };
 
   const window = (text: string): boolean => {

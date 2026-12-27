@@ -157,6 +157,16 @@ describe("tiered memory: tool paths that are not in their plain form", () => {
     expect(await sealedAmong(inputs, { add: inAntigravity })).toEqual(inputs);
   });
 
+  it("checks files outside the home folder: only an absolute 'path' may be a web route", async () => {
+    const inputs = [...files("/srv/health/.env", "/srv/05 Health/a.md"), { TargetFile: "/srv/tax/a.md" }];
+    expect(await sealedAmong([...inputs, { path: "/srv/health/a.md" }])).toEqual(inputs);
+  });
+
+  it("applies the owner's patterns outside the home folder, to 'path' too", async () => {
+    const inputs = [{ path: "/srv/clients/a.md" }, { path: "/x/../srv/clients/.env" }, ...files("/srv/clients/a.md")];
+    expect(await sealedAmong(inputs, { patterns: ["^/srv/clients/"] })).toEqual(inputs);
+  });
+
   it("does not seal ordinary files or web routes", async () => {
     const inputs = [...files(`${app}/../other/a.ts`, "../other/./b.ts", `${app}/src//c.ts`), { path: "/api/health" }, { path: "/v1/../api/health" }];
     expect(await sealedAmong(inputs)).toEqual([]);
