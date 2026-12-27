@@ -2,7 +2,6 @@ import crypto from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { Schema } from "effect";
 import {
-  GROUP_NAME_MAX,
   SPACE_GROUPS_MAX,
   SpaceGroup,
   SpaceGroupAssignment,
@@ -10,12 +9,11 @@ import {
   type Space,
   type SpaceGroupsSummary,
 } from "@desk-v2/schema";
-import { refuseControlChars, stripBidi } from "../privacy.js";
 import { isSpacePrivateForRemote } from "../remotePrivacy.js";
 import { createDocStore } from "../store/docStore.js";
 import { redactSpaceGroupsForRemote } from "./redaction.js";
 import type { SpaceGroupsConfig } from "./spaceGroupsConfig.js";
-import { groupSlug, suggestGroup } from "./suggestGroup.js";
+import { cleanGroupName, groupSlug, suggestGroup } from "./suggestGroup.js";
 
 /** The place of a closed Space is kept this long, for when it is opened again under its name. */
 const FORGET_AFTER_MS = 90 * 24 * 60 * 60 * 1000;
@@ -60,9 +58,12 @@ export interface SpaceGroups {
   readonly getSummary: () => SpaceGroupsSummary;
   /** Makes a group for a person and, with `space`, puts that Space into it. */
   readonly create: (name: string, opts?: { readonly space?: Space; readonly lockedTo?: LockedTo }) => GroupResult;
-  readonly rename: (id: string, name: string, lockedTo?: LockedTo) => GroupResult;
-  /** Puts the group in front of `beforeId`, or at the end. False when one of them is missing. */
-  readonly move: (id: string, beforeId: string | null, lockedTo?: LockedTo) => boolean;
+  /** Renames the group, puts it in front of `beforeId` (null: at the end), or both. When refused, nothing changes. */
+  readonly update: (
+    id: string,
+    change: { readonly name?: string; readonly beforeId?: string | null },
+    lockedTo?: LockedTo
+  ) => GroupResult;
   /** Ungroups the Spaces of the group and removes it. A locked caller leaves its private Spaces where they are. */
   readonly remove: (id: string, lockedTo?: LockedTo) => boolean;
   readonly assign: (space: Space, groupId: string | null, by: GroupActor, lockedTo?: LockedTo) => GroupResult;
@@ -84,6 +85,9 @@ export function createSpaceGroups(opts: {
   const places = createDocStore(opts.db, "space_group_assignments", PlaceRow);
   const deletedNames = createDocStore(opts.db, "space_group_deleted_names", DeletedName);
 
+  /** The public workspaces of the last read. */
+  let publicIds: ReadonlySet<string> = new Set();
+
   const nowIso = () => new Date(clock()).toISOString();
   const refuse = (reason: GroupRefusal): GroupResult => ({ ok: false, reason });
   const inOrder = (): GroupRow[] =>
@@ -104,11 +108,6 @@ export function createSpaceGroups(opts: {
     if (!lockedTo) return inOrder();
     const ids = new Set(redactSpaceGroupsForRemote(getSummary(), lockedTo, false)!.groups.map((g) => g.id));
     return inOrder().filter((g) => ids.has(g.id));
-  };
-
-  const cleanName = (raw: string): string | null => {
-    const name = stripBidi(raw).replace(/\s+/g, " ").trim();
-    return name && [...name].length <= GROUP_NAME_MAX && !refuseControlChars(name) ? name : null;
   };
 
   const addGroup = (row: Pick<GroupRow, "name" | "createdBy" | "privacy" | "category" | "namedFor">): GroupRow => {
@@ -138,7 +137,12 @@ export function createSpaceGroups(opts: {
     if (!autoAssign || space.isAthena) return null;
     const isPrivate = isSpacePrivateForRemote(space);
     // A public Space never leads into a group that is hidden from a locked phone.
-    const open = inOrder().filter((g) => isPrivate || g.privacy !== "private");
+    // It may still make a group visible that holds none so far, and with it a name that a person typed over the
+    // name of the category. So such a group is found by its own name only.
+    const visible = new Set(visibleTo(publicIds).map((g) => g.id));
+    const open = inOrder()
+      .filter((g) => isPrivate || g.privacy !== "private")
+      .map((g) => (isPrivate || visible.has(g.id) ? g : { ...g, category: null }));
     const pane = space.panes.find((p) => p.paneId === space.primaryPaneId) ?? space.panes[0];
     const hit = suggestGroup({ label: space.label, folder: pane?.cwd ?? null }, open, categories);
     if (!hit) return null;
@@ -187,6 +191,7 @@ export function createSpaceGroups(opts: {
   return {
     observe(spaces) {
       if (spaces.length === 0) return;
+      publicIds = new Set(spaces.filter((s) => !isSpacePrivateForRemote(s)).map((s) => s.workspaceId));
       const liveKeys = new Set(spaces.map((s) => s.spaceKey));
       const seen = new Set<string>();
       for (const space of spaces) {
@@ -212,7 +217,7 @@ export function createSpaceGroups(opts: {
     getSummary,
 
     create(rawName, { space, lockedTo } = {}) {
-      const name = cleanName(rawName);
+      const name = cleanGroupName(rawName);
       if (!name) return refuse("invalid");
       const slug = groupSlug(name);
       if (visibleTo(lockedTo).some((g) => groupSlug(g.name) === slug)) return refuse("taken");
@@ -230,33 +235,31 @@ export function createSpaceGroups(opts: {
       return { ok: true, group: shown(group) };
     },
 
-    rename(id, rawName, lockedTo) {
+    update(id, { name: rawName, beforeId }, lockedTo) {
       const visible = visibleTo(lockedTo);
       const group = visible.find((g) => g.id === id);
-      if (!group) return refuse("missing");
-      const name = cleanName(rawName);
-      if (!name) return refuse("invalid");
-      const slug = groupSlug(name);
-      if (visible.some((g) => g.id !== id && groupSlug(g.name) === slug)) return refuse("taken");
-      // A name typed where private things are open is no longer the one that the locked phone typed.
-      const privacy = group.privacy === "public" && !lockedTo ? "members" : group.privacy;
-      const next: GroupRow = { ...group, name, privacy, updatedAt: nowIso() };
-      groups.put(id, next);
-      deletedNames.remove(slug);
+      // Everything is checked before anything is written.
+      if (!group || (typeof beforeId === "string" && !visible.some((g) => g.id === beforeId))) return refuse("missing");
+      let next = group;
+      if (rawName !== undefined) {
+        const name = cleanGroupName(rawName);
+        if (!name) return refuse("invalid");
+        const slug = groupSlug(name);
+        if (visible.some((g) => g.id !== id && groupSlug(g.name) === slug)) return refuse("taken");
+        // A name typed where private things are open is no longer the one that the locked phone typed.
+        const privacy = group.privacy === "public" && !lockedTo ? "members" : group.privacy;
+        next = { ...group, name, privacy, updatedAt: nowIso() };
+        groups.put(id, next);
+        deletedNames.remove(slug);
+      }
+      if (beforeId !== undefined && beforeId !== id) {
+        const rest = inOrder().filter((g) => g.id !== id);
+        const at = beforeId === null ? rest.length : rest.findIndex((g) => g.id === beforeId);
+        [...rest.slice(0, at), next, ...rest.slice(at)].forEach((g, sortOrder) => {
+          if (g.sortOrder !== sortOrder) groups.put(g.id, { ...g, sortOrder, updatedAt: nowIso() });
+        });
+      }
       return { ok: true, group: shown(next) };
-    },
-
-    move(id, beforeId, lockedTo) {
-      const visible = new Set(visibleTo(lockedTo).map((g) => g.id));
-      if (!visible.has(id) || (beforeId !== null && !visible.has(beforeId))) return false;
-      if (id === beforeId) return true;
-      const rest = inOrder().filter((g) => g.id !== id);
-      const at = beforeId === null ? rest.length : rest.findIndex((g) => g.id === beforeId);
-      const next = [...rest.slice(0, at), groups.get(id)!, ...rest.slice(at)];
-      next.forEach((g, sortOrder) => {
-        if (g.sortOrder !== sortOrder) groups.put(g.id, { ...g, sortOrder, updatedAt: nowIso() });
-      });
-      return true;
     },
 
     remove(id, lockedTo) {
@@ -287,14 +290,18 @@ export function createSpaceGroups(opts: {
 
     assignByName(space, rawName) {
       if (isKept(space, "agent")) return refuse("kept");
-      const name = cleanName(rawName);
+      const name = cleanGroupName(rawName);
       if (!name) return refuse("invalid");
       const slug = groupSlug(name);
-      let group = inOrder().find((g) => groupSlug(g.name) === slug);
+      const isPrivate = isSpacePrivateForRemote(space);
+      const sameName = inOrder().filter((g) => groupSlug(g.name) === slug);
+      // A public Space goes to the group a locked phone can see. A second one next to a hidden group would tell its name.
+      let group = isPrivate ? sameName[0] : (sameName.find((g) => g.privacy !== "private") ?? sameName[0]);
+      // Deleted on a locked phone: what is left of that group is only for the private Spaces in it.
+      if (deletedNames.get(slug) && (!group || (!isPrivate && group.privacy === "private"))) return refuse("deleted");
       if (!group) {
-        if (deletedNames.get(slug)) return refuse("deleted");
         if (groups.list().length >= SPACE_GROUPS_MAX) return refuse("full");
-        const privacy = isSpacePrivateForRemote(space) ? "private" : "members";
+        const privacy = isPrivate ? "private" : "members";
         group = addGroup({ name, createdBy: "agent", privacy, category: null, namedFor: space.spaceKey });
       }
       place(space, group.id, "agent");

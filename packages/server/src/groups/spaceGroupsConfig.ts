@@ -1,6 +1,7 @@
 import { Effect } from "effect";
+import { GROUP_NAME_MAX } from "@desk-v2/schema";
 import { ConfigError } from "../config.js";
-import type { GroupCategory } from "./suggestGroup.js";
+import { cleanGroupName, type GroupCategory } from "./suggestGroup.js";
 
 /** `spaceGroups` in `~/.desk-v2/config.json`. */
 export interface SpaceGroupsConfig {
@@ -32,11 +33,12 @@ export function resolveSpaceGroupsConfig(
   const parsed: GroupCategory[] = [];
   for (const item of categories as ReadonlyArray<unknown>) {
     const { name, match = [] } = (item ?? {}) as { name?: unknown; match?: unknown };
-    if (typeof name !== "string" || !name.trim()) return fail("spaceGroups.categories", "must have a name for each entry");
+    const cleaned = typeof name === "string" ? cleanGroupName(name) : null;
+    if (!cleaned) return fail("spaceGroups.categories", `must have a name with 1 to ${GROUP_NAME_MAX} characters for each entry`);
     if (!Array.isArray(match) || !match.every((word): word is string => typeof word === "string")) {
       return fail("spaceGroups.categories", "must have a list of words as 'match'");
     }
-    parsed.push({ name: name.trim(), match });
+    parsed.push({ name: cleaned, match });
   }
   return Effect.succeed({ autoAssign, categories: parsed });
 }

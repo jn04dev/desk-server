@@ -132,6 +132,15 @@ describe("a locked phone", () => {
     expect(await names("local")).toEqual(["Shared", "Clinic", "Clinic"]);
   });
 
+  it("changes nothing when one half of a change is refused", async () => {
+    const { desk, send, create, names } = await start();
+    const shared = (await create("local", "Shared", desk.key)).group!;
+    const route = `/api/space-groups/${shared.id}`;
+    expect((await send("remote", "PATCH", route, { name: "Other", beforeId: "nope" })).status).toBe(404);
+    expect(await names("local")).toEqual(["Shared"]);
+    expect(await send("remote", "PATCH", route, { name: "Other", beforeId: null })).toMatchObject({ ok: true, group: { name: "Other" } });
+  });
+
   it("cannot move a private Space, not even out of a group it can see and deletes", async () => {
     const { desk, fleet, send, create, names } = await start();
     const shared = (await create("local", "Shared", desk.key)).group!;
@@ -192,6 +201,15 @@ describe("desk-group", () => {
     expect(kept.code).toBe(3);
     expect(kept.err).toMatch(/person/);
     expect((await run(desk, ["list"])).out).toBe("Mine\n  ALPHA (person)\nUngrouped\n  BETA");
+  });
+
+  it("passes on what the server says when it does not get the Spaces", async () => {
+    const err: string[] = [];
+    const io = { env: {}, out: () => {}, err: (line: string) => err.push(line) };
+    const answer = (status: number, body: object) => async () => new Response(JSON.stringify(body), { status });
+    expect(await runDeskGroup(["list"], { ...io, fetch: answer(503, { error: "Not now." }) })).toBe(1);
+    expect(await runDeskGroup(["assign", "A", "--space", "x"], { ...io, fetch: answer(500, {}) })).toBe(1);
+    expect(err).toEqual(["desk-group: Not now.", "desk-group: the request failed (HTTP 500)"]);
   });
 
   it("explains wrong use", async () => {

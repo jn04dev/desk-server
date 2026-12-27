@@ -78,6 +78,12 @@ export async function runDeskGroup(argv: ReadonlyArray<string>, io: DeskGroupIo)
     }
   };
 
+  const getSnapshot = async (): Promise<DeskSnapshot> => {
+    const { status, json } = await call<Partial<DeskSnapshot> & { readonly error?: string }>("GET", "/api/snapshot");
+    if (status !== 200 || !json.spaces) throw new Error(json.error ?? `the request failed (HTTP ${status})`);
+    return json as DeskSnapshot;
+  };
+
   try {
     if (argv.includes("--help") || argv[0] === "help") {
       io.out(USAGE);
@@ -87,7 +93,7 @@ export async function runDeskGroup(argv: ReadonlyArray<string>, io: DeskGroupIo)
     const [command, name, ...extra] = words;
     if (extra.length > 0) throw new UsageError(`unexpected argument '${extra[0]}'. Put a name with spaces in quotes.`);
     if (command === "list" && name === undefined && wanted === undefined) {
-      for (const line of formatGroups((await call<DeskSnapshot>("GET", "/api/snapshot")).json)) io.out(line);
+      for (const line of formatGroups(await getSnapshot())) io.out(line);
       return 0;
     }
     if (command !== "assign") throw new UsageError(command ? `cannot do '${argv.join(" ")}'.` : "a command is needed.");
@@ -95,7 +101,7 @@ export async function runDeskGroup(argv: ReadonlyArray<string>, io: DeskGroupIo)
     const target = (wanted ?? io.env.HERDR_WORKSPACE_ID ?? "").trim();
     if (!target) throw new UsageError("this is not a Herdr Space, so --space is needed.");
 
-    const { spaces } = (await call<DeskSnapshot>("GET", "/api/snapshot")).json;
+    const { spaces } = await getSnapshot();
     const space =
       spaces.find((s) => s.workspaceId === target || s.spaceKey === target) ??
       spaces.find((s) => s.label.toLowerCase() === target.toLowerCase());

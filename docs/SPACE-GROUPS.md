@@ -63,7 +63,7 @@ On both listeners, behind the usual `/api/*` checks. None of these routes calls 
 | Route | Body | Purpose |
 | --- | --- | --- |
 | `POST /api/space-groups` | `{name, spaceKey?}` | Make a group and put that Space into it |
-| `PATCH /api/space-groups/:id` | `{name?, beforeId?}` | Rename it, or move it in front of another one, with `null` to the end |
+| `PATCH /api/space-groups/:id` | `{name?, beforeId?}` | Rename it, move it in front of another one (`null`: to the end), or both. When refused, nothing changes |
 | `DELETE /api/space-groups/:id` | | Delete it. Its Spaces stay open |
 | `POST /api/spaces/:key/group` | `{groupId, source}` | Put a Space into a group, or with `null` into none |
 | | `{groupName, source: "agent"}` | The same by name, and make the group when it is missing |
@@ -80,6 +80,6 @@ Only public Spaces, and the groups they stand in. For the rest a group does not 
 - `private`: nobody while locked. The name was made for a Space that is private, or that turned private later.
 - `public`: everybody. It was typed on a locked phone and not renamed elsewhere since.
 
-Desk never makes a group for a private Space by itself. When a locked phone deletes a group that also holds private Spaces, those stay in it, and the group is `private` from then on.
+Desk never makes a group for a private Space by itself, and it never makes the new name of a renamed group visible: while no public Space stands in that group, Desk finds it by its own name only. When a locked phone deletes a group that also holds private Spaces, those stay in it, and the group is `private` from then on.
 
 Everything is stored in `desk-v2.db`, in the tables `space_groups`, `space_group_assignments` and `space_group_deleted_names`.

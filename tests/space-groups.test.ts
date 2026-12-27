@@ -102,14 +102,24 @@ describe("groups", () => {
   it("creates, renames, moves and keeps them over a restart", () => {
     const k = kit();
     const [a, b, c] = [k.create("A"), k.create("B"), k.create("C")];
-    expect(k.groups.move(c.id, a.id)).toBe(true);
+    expect(k.groups.update(c.id, { beforeId: a.id }).ok).toBe(true);
     expect(k.names()).toEqual(["C", "A", "B"]);
-    expect(k.groups.move(c.id, null)).toBe(true);
-    expect(k.groups.move(b.id, a.id)).toBe(true);
-    expect(k.groups.move(b.id, "gone")).toBe(false);
-    expect(k.groups.rename(a.id, "Alpha")).toMatchObject({ ok: true, group: { name: "Alpha" } });
+    expect(k.groups.update(c.id, { beforeId: null }).ok).toBe(true);
+    expect(k.groups.update(b.id, { beforeId: a.id }).ok).toBe(true);
+    expect(k.groups.update(b.id, { beforeId: "gone" })).toEqual({ ok: false, reason: "missing" });
+    expect(k.groups.update(a.id, { name: "Alpha" })).toMatchObject({ ok: true, group: { name: "Alpha" } });
     expect(k.names()).toEqual(["B", "Alpha", "C"]);
     expect(k.restart().getSummary().groups).toEqual(k.groups.getSummary().groups);
+  });
+
+  it("renames and moves in one step, or does neither", () => {
+    const k = kit();
+    const [a, b] = [k.create("A"), k.create("B")];
+    expect(k.groups.update(b.id, { name: "Beta", beforeId: "gone" })).toEqual({ ok: false, reason: "missing" });
+    expect(k.groups.update(b.id, { name: "A", beforeId: a.id })).toEqual({ ok: false, reason: "taken" });
+    expect(k.names()).toEqual(["A", "B"]);
+    expect(k.groups.update(b.id, { name: "Beta", beforeId: a.id })).toMatchObject({ ok: true, group: { id: b.id, name: "Beta" } });
+    expect(k.names()).toEqual(["Beta", "A"]);
   });
 
   it("cleans a name, and refuses an empty one, a long one and one that is taken", () => {
@@ -120,8 +130,8 @@ describe("groups", () => {
       expect(k.groups.create(bad)).toEqual({ ok: false, reason: "invalid" });
     }
     const other = k.create("Other");
-    expect(k.groups.rename(other.id, "Two Words")).toEqual({ ok: false, reason: "taken" });
-    expect(k.groups.rename(other.id, "OTHER").ok).toBe(true);
+    expect(k.groups.update(other.id, { name: "Two Words" })).toEqual({ ok: false, reason: "taken" });
+    expect(k.groups.update(other.id, { name: "OTHER" }).ok).toBe(true);
     // Names without letters are names as well, and are not all the same one.
     k.create("🌳");
     expect(k.groups.create("🍎").ok).toBe(true);
@@ -151,7 +161,7 @@ describe("groups", () => {
     const a = named("w1", "ORC PICKING");
     k.groups.observe([a]);
     const [orchard] = k.groups.getSummary().groups;
-    k.groups.rename(orchard!.id, "Fruit");
+    k.groups.update(orchard!.id, { name: "Fruit" });
     const b = named("w2", "ORC PRUNING");
     k.groups.observe([a, b]);
     expect(k.groupOf(b)).toEqual({ group: "Fruit", by: "agent" });
@@ -273,7 +283,7 @@ describe("sorting Spaces by itself", () => {
     expect(read({ autoAssign: false, categories: [{ name: "Orchard", match: ["orc"] }, { name: "Desk" }] })).toMatchObject({
       value: { autoAssign: false, categories: [{ name: "Orchard", match: ["orc"] }, { name: "Desk", match: [] }] },
     });
-    for (const bad of [[], { autoAssign: 1 }, { categories: "x" }, { categories: [{ match: [] }] }, { categories: [{ name: "A", match: [1] }] }]) {
+    for (const bad of [[], { autoAssign: 1 }, { categories: "x" }, { categories: [{ match: [] }] }, { categories: [{ name: "A", match: [1] }] }, { categories: [{ name: "x".repeat(41) }] }, { categories: [{ name: "a\u001bb" }] }]) {
       expect(read(bad)._tag).toBe("Failure");
     }
   });
@@ -303,7 +313,7 @@ describe("what a locked phone sees", () => {
     const mine = k.create("From Phone", { lockedTo: new Set() });
     expect(view(k, []).groups.map((g) => g.name)).toEqual(["From Phone"]);
     // Renamed where private things are open: the new name was not typed on the phone.
-    k.groups.rename(mine.id, "Clinic B");
+    k.groups.update(mine.id, { name: "Clinic B" });
     expect(view(k, []).groups).toEqual([]);
   });
 
@@ -314,7 +324,7 @@ describe("what a locked phone sees", () => {
     k.groups.assign(open, made.id, "user");
     expect(k.groupOf(secret)).toEqual({ group: "Nightshade", by: "user" });
     expect(view(k, ["w2"])).toMatchObject({ groups: [], assignments: [] });
-    k.groups.rename(made.id, "Nightshade 2");
+    k.groups.update(made.id, { name: "Nightshade 2" });
     expect(view(k, ["w2"]).groups).toEqual([]);
   });
 
@@ -342,6 +352,38 @@ describe("what a locked phone sees", () => {
     expect(k.groupOf(secret)).toEqual({ group: "Orchard", by: "agent" });
   });
 
+  it("never shows the new name of a hidden group because Desk sorted a public Space into it", () => {
+    const k = kit();
+    const [secret, open] = [sealed("w1", "SECRET"), named("w2", "ORC OPEN")];
+    k.groups.observe([secret, open]);
+    const [orchard] = k.groups.getSummary().groups;
+    k.groups.assign(secret, orchard!.id, "user");
+    k.groups.assign(open, null, "user");
+    k.groups.update(orchard!.id, { name: "Nightshade" });
+    const late = named("w3", "ORC LATER");
+    k.groups.observe([secret, open, late]);
+    expect(k.groups.reset(open, "user").ok).toBe(true);
+    expect(view(k, ["w2", "w3"]).groups).toEqual([]);
+    expect(k.names()).toEqual(["Nightshade"]);
+    // Once a person puts a public Space there, the name is no secret and sorting goes on.
+    k.groups.assign(open, orchard!.id, "user");
+    k.groups.observe([secret, open, late]);
+    expect(k.groupOf(late)).toEqual({ group: "Nightshade", by: "agent" });
+  });
+
+  it("takes the group a locked phone can see when an agent names one of two, and never opens the hidden one", () => {
+    const k = kit();
+    const [secret, a, b] = [sealed("w1", "SECRET"), named("w2", "A"), named("w3", "B")];
+    k.create("Clinic", { space: secret });
+    // Only the hidden one is there: the Space goes there, and the phone learns nothing of it.
+    expect(k.groups.assignByName(a, "Clinic")).toMatchObject({ ok: true, group: { privacy: "private" } });
+    expect(k.names()).toEqual(["Clinic"]);
+    expect(view(k, ["w2", "w3"])).toMatchObject({ groups: [], assignments: [] });
+    k.create("Clinic", { lockedTo: new Set(["w2", "w3"]) });
+    expect(k.groups.assignByName(b, "Clinic")).toMatchObject({ ok: true, group: { privacy: "public" } });
+    expect(view(k, ["w2", "w3"]).assignments.map((p) => p.workspaceId)).toEqual(["w3"]);
+  });
+
   it("lets a locked phone delete a group without touching the private Spaces in it", () => {
     const k = kit();
     const [open, secret] = [named("w1", "ORC OPEN"), sealed("w2", "SECRET")];
@@ -352,6 +394,7 @@ describe("what a locked phone sees", () => {
     expect(k.groupOf(open)).toEqual({ group: null, by: "agent" });
     expect(k.groupOf(secret)).toEqual({ group: "Orchard", by: "user" });
     expect(view(k, ["w1"])).toMatchObject({ groups: [] });
+    expect(k.groups.assignByName(open, "Orchard")).toEqual({ ok: false, reason: "deleted" });
     // What is new and public does not fall into the group the phone deleted.
     k.groups.observe([open, secret, named("w3", "ORC LATER")]);
     expect(k.groupOf(named("w3", "ORC LATER"))).toBeUndefined();

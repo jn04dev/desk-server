@@ -1,3 +1,6 @@
+import { GROUP_NAME_MAX } from "@desk-v2/schema";
+import { refuseControlChars, stripBidi } from "../privacy.js";
+
 /** A group that Desk may make by itself, and the words that lead to it besides its name. */
 export interface GroupCategory {
   readonly name: string;
@@ -23,6 +26,12 @@ export function wordsOf(text: string): string[] {
     .replace(/(\p{L})(\p{N})/gu, "$1 $2")
     .replace(/(\p{N})(\p{L})/gu, "$1 $2");
   return spaced.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+/** The name as it is stored, or null when it cannot be one. */
+export function cleanGroupName(raw: string): string | null {
+  const name = stripBidi(raw).replace(/\s+/g, " ").trim();
+  return name && [...name].length <= GROUP_NAME_MAX && !refuseControlChars(name) ? name : null;
 }
 
 /** Two names with the same slug are the same name. */

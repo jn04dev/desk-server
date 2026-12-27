@@ -73,8 +73,6 @@ export function registerSpaceGroupRoutes(
     }
   };
 
-  const orMissing = (done: boolean): GroupResult => (done ? { ok: true, group: null } : { ok: false, reason: "missing" });
-
   app.post("/api/space-groups", async (c) => {
     const body = await readBody(c, CreateSpaceGroupRequest);
     if (!body.ok) return refuse(c, body.refusal);
@@ -91,19 +89,15 @@ export function registerSpaceGroupRoutes(
     if (!body.ok) return refuse(c, body.refusal);
     const { lockedTo, refusal } = access(c);
     if (refusal) return refuse(c, refusal);
-    const { name, beforeId } = body.value;
-    const id = c.req.param("id");
-    return change(c, () => {
-      const renamed = name === undefined ? null : groups.rename(id, name, lockedTo);
-      if (renamed && !renamed.ok) return renamed;
-      return beforeId === undefined ? renamed! : orMissing(groups.move(id, beforeId, lockedTo));
-    });
+    return change(c, () => groups.update(c.req.param("id"), body.value, lockedTo));
   });
 
   app.delete("/api/space-groups/:id", (c) => {
     const { lockedTo, refusal } = access(c);
     if (refusal) return refuse(c, refusal);
-    return change(c, () => orMissing(groups.remove(c.req.param("id"), lockedTo)));
+    return change(c, () =>
+      groups.remove(c.req.param("id"), lockedTo) ? { ok: true, group: null } : { ok: false, reason: "missing" }
+    );
   });
 
   app.post("/api/spaces/:spaceKey/group", async (c) => {
