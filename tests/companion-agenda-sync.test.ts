@@ -219,14 +219,35 @@ describe("companion agenda sync", () => {
     expect(await sync()).toEqual({ pulled: 0, pushed: 0, skipped: 0 });
   });
 
-  it("ties an item it already holds to the Space of the incoming version", async () => {
+  it.each([
+    ["an assignment", { space: "DESK V2" }],
+    ["a link", { links: [{ kind: "space", target: "DESK V2" }] }],
+  ])("syncs a change that only adds %s, so sealing the Space hides both copies", async (_name, tie) => {
     const { mac, pi, sync } = await pair();
     await upsert(mac, { title: "Task", sourceRef: "t-1" });
     await sync();
     await tick();
-    await upsert(mac, { title: "Now in a Space", sourceRef: "t-1", space: "DESK V2" });
+    await upsert(mac, { title: "Task", sourceRef: "t-1", ...tie });
     expect(await sync()).toEqual({ pulled: 0, pushed: 1, skipped: 0 });
-    expect(await bySourceRef(pi, "t-1")).toMatchObject({ title: "Now in a Space", spaceLabel: "DESK V2" });
+    expect(await sync()).toEqual({ pulled: 0, pushed: 0, skipped: 0 });
+    mac.seal("DESK V2");
+    pi.seal("DESK V2");
+    expect((await bySourceRef(mac, "t-1"))?.local).toBe(true);
+    expect((await bySourceRef(pi, "t-1"))?.local).toBe(true);
+  });
+
+  it("settles on keeping a Space tie that one host removed", async () => {
+    const { mac, pi, sync } = await pair();
+    await upsert(mac, { title: "Task", sourceRef: "t-1", space: "DESK V2" });
+    await sync();
+    await tick();
+    expect((await call(mac, "PATCH", "/api/agenda/items/t-1", { space: null })).status).toBe(200);
+    expect((await bySourceRef(mac, "t-1"))?.spaceLabel).toBeNull();
+    expect(await sync()).toEqual({ pulled: 0, pushed: 1, skipped: 0 });
+    expect(await sync()).toEqual({ pulled: 1, pushed: 0, skipped: 0 });
+    expect(await sync()).toEqual({ pulled: 0, pushed: 0, skipped: 0 });
+    expect((await bySourceRef(mac, "t-1"))?.spaceLabel).toBe("DESK V2");
+    expect((await bySourceRef(pi, "t-1"))?.spaceLabel).toBe("DESK V2");
   });
 
   it("withholds a closed Space whose newest record is private", async () => {

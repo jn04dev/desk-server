@@ -80,10 +80,16 @@ export function shareableAgendaItems(
   return out.sort((a, b) => Number(a.parentRef !== null) - Number(b.parentRef !== null));
 }
 
+/**
+ * Space ties are part of the content: a new one must reach the other host, or its copy would miss the
+ * Space's privacy. Ties are only ever added or moved there, so a removed one comes back on the next run.
+ */
 export function contentHash(i: SharedAgendaItem): string {
   const fields = [
     i.title, i.subtitle, i.detailsMarkdown, i.status, i.horizon, i.priority, i.rank, i.parentRef, i.curator,
     i.links.map((l) => [l.kind, l.label, l.target]),
+    i.spaceLabel === null ? null : spaceKey(i.spaceLabel),
+    [...new Set(i.linkedSpaceLabels.map(spaceKey))].sort(),
   ];
   return crypto.createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 }
