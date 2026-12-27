@@ -460,11 +460,11 @@ export function createApprovalService(opts: {
         // Without a known Space nobody can say it is safe to show on a locked remote device.
         local: !space || !pane || space.local || pane.local,
       });
-      const same = store.findPending(command, cwd);
-      if (same) return { ok: true, status: 200, item: toPublic(same) };
       if (prepared.kind === "denied") {
         return refuse(403, `This command can never be queued: ${prepared.reason}`, { reason: "hard_denied" });
       }
+      const same = store.findPending(command, cwd);
+      if (same) return { ok: true, status: 200, item: toPublic(same) };
       if (prepared.kind !== "ready") return refuse(prepared.kind === "invalid" ? 400 : 503, prepared.reason);
       if (store.isFull()) return refuse(503, QUEUE_FULL);
       const item = toPublic(store.insert(prepared.item));

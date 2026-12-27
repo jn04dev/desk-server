@@ -17,7 +17,8 @@ export interface HardDenyContext {
 
 const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/api\.supabase\.com/i, "It talks to the live database service directly."],
-  [/\bsupabase\b.*\bdb\s+push\b/i, "It changes the live database."],
+  // Options, with or without a value, may stand between the words.
+  [/\bsupabase\b.*\bdb\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*push\b/i, "It changes the live database."],
   [
     /[.-][^\s/]*m365|\bKeychains\b|\.keychain\b|\bsecurity\s+(?:-\S+\s+)*(?:find|dump|unlock|delete|set|add|show)-[a-z]|\bdb-password\b/i,
     "It touches sealed sign-in tokens, keys or passwords.",
@@ -36,7 +37,8 @@ function withParents(folder: string): string[] {
 
 function forcePushes(part: string): boolean {
   const options = /\bgit\b.*?\bpush\b(.*)/i.exec(part)?.[1] ?? "";
-  return /\s(?:--force|--mirror\b|-[a-z]*f|\+\S)/i.test(options);
+  // Git accepts a long option as soon as its first letters are clear.
+  return /\s(?:--for|--m|-[a-z0-9]*f|\+\S)/i.test(options);
 }
 
 function deletesTree(part: string, target: RegExp): boolean {
@@ -49,16 +51,19 @@ export function hardDenyReason(command: string, ctx: HardDenyContext): string | 
   const home = path.resolve(ctx.homeDir ?? os.homedir());
   // Lines joined, quotes and backslashes dropped, the home folder written out.
   const text = command
-    .replace(/\\\r?\n/g, " ")
+    .replace(/\\\n/g, "")
     .replace(/["'\\]/g, "")
     .replace(/\$HOME\b|\$\{HOME\}|(?<=^|\s)~(?=\/|\s|$|[;|&)}>`])/g, () => home);
 
   for (const [rule, reason] of RULES) if (rule.test(text) || rule.test(ctx.cwd)) return reason;
 
   const folders = [home, ...(ctx.protectedRoots ?? []).map((root) => path.resolve(root))].flatMap(withParents);
-  const inside = folders.includes(ctx.cwd) || ctx.cwd === "/" ? String.raw`|[.*][/.*]*` : "";
+  const names = folders.map(escapeRe).join("|");
+  // `cd ~ && rm -rf *`, and a plain `cd`, which goes to the home folder.
+  const goesThere = new RegExp(String.raw`\bcd(?:\s+(?:/|(?:${names})/?))?\s*(?:[;|&\n]|$)`, "i").test(text);
+  const inside = goesThere || folders.includes(ctx.cwd) || ctx.cwd === "/" ? String.raw`|[.*][/.*]*` : "";
   // The folder itself, or everything in it: `x`, `x/`, `x/*`.
-  const target = new RegExp(String.raw`\s(?:/[/.*]*|(?:${folders.map(escapeRe).join("|")})(?:/[/.*]*)?${inside})(?=\s|$|[)}>${"`"}])`, "i");
+  const target = new RegExp(String.raw`\s(?:/[/.*]*|(?:${names})(?:/[/.*]*)?${inside})(?=\s|$|[)}>${"`"}])`, "i");
   for (const part of text.split(/[;|&\n]/)) {
     if (forcePushes(part)) return "It force-pushes, which can erase work on the server.";
     if (deletesTree(part, target)) return "It would delete a whole protected folder.";

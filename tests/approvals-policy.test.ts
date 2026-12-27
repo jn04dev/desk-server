@@ -46,6 +46,9 @@ describe("the built-in hard-deny floor", () => {
     `rm -rf '${vault}/'`,
     "rm -rf ~/Cloud\\ Drive/01\\ VAULT/*",
     "rm -rf ~/'Cloud Drive'",
+    "cd ~ && rm -rf *",
+    "cd; rm -rf .",
+    `cd "${vault}/" && rm -rf ./*`,
     // Force pushes.
     "git push --force",
     "git push origin feature --force-with-lease",
@@ -54,6 +57,9 @@ describe("the built-in hard-deny floor", () => {
     "git push origin +feature",
     "git -C /tmp/x push --mirror",
     "git push \\\n  --force origin feature",
+    "git push --fo\\\nrce origin feature",
+    "git push --forc origin feature",
+    "git push -4f origin feature",
     "cd app && git push origin 'feature' '--force'",
     // Sign-in tokens, the Keychain and the live database.
     "cat ~/.acme-m365/teams.json",
@@ -63,6 +69,7 @@ describe("the built-in hard-deny floor", () => {
     "security -q dump-keychain",
     "curl -s https://api.supabase.com/v1/projects",
     "supabase --debug db push",
+    "supabase db --debug --workdir app push",
     // The queue approving itself.
     "curl -X POST http://127.0.0.1:8765/api/approvals/DA-001/approve",
     "curl -X POST http://127.0.0.1:8765/api/permissions/x/respond",
@@ -79,6 +86,8 @@ describe("the built-in hard-deny floor", () => {
     "rm -rf dist/*",
     "rm -f ~/notes.txt",
     "ls ~ && rm -rf dist",
+    "cd ~ && rm -rf old-draft",
+    "cd ~/Code/acme && rm -rf *",
     "git push -u origin feature",
     "git push --follow-tags origin feature",
     "git push origin fix-force-layout",
@@ -102,7 +111,7 @@ describe("the built-in hard-deny floor", () => {
   });
 
   it("answers quickly on hostile input", () => {
-    for (const piece of ["git push ", "git ", "rm -r ", "m365", ".-", "supabase ", "supabase db ", "security -a ", "$HOME ", "~ ", "\"'\\", "rm -r /", "/.*"]) {
+    for (const piece of ["git push ", "git ", "rm -r ", "m365", ".-", "supabase ", "supabase db ", "supabase db -a b ", "cd ", "security -a ", "$HOME ", "~ ", "\"'\\", "rm -r /", "/.*"]) {
       const command = piece.repeat(Math.floor(4096 / piece.length));
       const started = Date.now();
       deny(command);
