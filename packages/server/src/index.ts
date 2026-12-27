@@ -16,6 +16,7 @@ import { makeLinearWriteAdapter } from "./adapters/linearWrite.js";
 import { createPromptQueueService } from "./adapters/promptQueue.js";
 import { createQuotaBurnService } from "./adapters/quotaBurn.js";
 import { createMasterFileIndexService, defaultMasterFileRoots } from "./adapters/masterFileIndex.js";
+import { createMemoryService } from "./memory/service.js";
 import { createReviewQueueService } from "./adapters/reviewQueue.js";
 import { createAgendaService } from "./adapters/agendaService.js";
 import { createAgendaStore } from "./adapters/agendaStore.js";
@@ -144,6 +145,9 @@ export * from "./voice/voiceErrors.js";
 export * from "./voice/hub.js";
 export * from "./releases/macRelease.js";
 export * from "./memoryGuard.js";
+export * from "./memory/service.js";
+export * from "./memory/settings.js";
+export * from "./memory/store.js";
 export * from "./app.js";
 export * from "./fixtures.js";
 
@@ -292,6 +296,8 @@ export async function startDeskV2(
     previewRoots: cfg.privacy?.previewRoots,
     privatePathPatterns: cfg.privacy?.privatePathPatterns,
   });
+  // Tiered agent history (JND-149). Off until the owner turns it on in Settings.
+  const memory = useDemo ? undefined : createMemoryService({ stateDir: cfg.stateDir, privacy: cfg.privacy });
   const askJake = makeAskJakeAdapter({
     deskV1StateDir: cfg.deskV1StateDir,
     store,
@@ -435,6 +441,7 @@ export async function startDeskV2(
       quotaBurn,
       reviewQueue,
       masterFileIndex,
+      memory,
       agenda,
       approvals,
       autoDeferral,
@@ -472,6 +479,7 @@ export async function startDeskV2(
     licensePool?.start();
     tokenLedger30d?.start();
     athenaIndex?.start();
+    memory?.start();
     linearRoadmap?.start();
   }
   // S8: Vault backup hook is opt-in via config.features.vaultBackup (default false)
@@ -528,6 +536,7 @@ export async function startDeskV2(
         quotaBurn,
         reviewQueue,
         masterFileIndex,
+        memory,
         agenda,
         approvals,
         linearRoadmap,

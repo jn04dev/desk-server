@@ -46,6 +46,7 @@ import { registerDeviceAuthRoutes } from "./http/deviceAuthRoutes.js";
 import { registerFilePreviewRoutes } from "./http/filePreviewRoutes.js";
 import { registerLinearRoutes } from "./http/linearRoutes.js";
 import { registerMasterFileIndexRoutes } from "./http/masterFileIndexRoutes.js";
+import { registerMemoryRoutes } from "./http/memoryRoutes.js";
 import { registerPermissionRoutes } from "./http/permissionRoutes.js";
 import { registerQueueRoutes } from "./http/queueRoutes.js";
 import { registerReviewQueueRoutes } from "./http/reviewQueueRoutes.js";
@@ -62,6 +63,7 @@ import { registerTerminalRoutes } from "./http/terminalRoutes.js";
 import { registerVoiceSpeakerGateRoutes } from "./http/voiceSpeakerGateRoutes.js";
 import { attachDeskWebSockets, type DeskWebSocketsApi } from "./http/wsUpgrade.js";
 import { withoutHeldSpaces } from "./heldSpaces.js";
+import type { MemoryServiceApi } from "./memory/service.js";
 import { createMemoryMonitor, readProcessMemoryStats } from "./memoryGuard.js";
 import {
   createMacReleaseService,
@@ -116,6 +118,8 @@ export interface DeskServerDeps {
   readonly macReleases?: MacReleaseServiceApi;
   readonly filePreview?: FilePreviewServiceApi;
   readonly masterFileIndex?: MasterFileIndexApi;
+  /** Tiered agent history. Both listeners get the same one; the local one stops it. */
+  readonly memory?: MemoryServiceApi;
   readonly reviewQueue?: ReviewQueueServiceApi;
   readonly agenda?: AgendaServiceApi;
   readonly approvals?: ApprovalService;
@@ -355,6 +359,7 @@ export function createDeskServer(
       if (stopping) return latestSnapshot;
       const snap = publish(builder.build(read, latestSnapshot));
       if (portKind === "local") {
+        if (read.herdr.online) deps.memory?.noteLiveSessions(read.herdr.paneSessionIds?.values() ?? []);
         try {
           deps.athenaIndex?.syncLiveState(liveSnapshot());
         } catch {
@@ -467,6 +472,16 @@ export function createDeskServer(
     registerMasterFileIndexRoutes(app, {
       portKind,
       masterFileIndex: deps.masterFileIndex,
+      localUnlock,
+      isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
+        deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
+    });
+  }
+
+  if (deps.memory) {
+    registerMemoryRoutes(app, {
+      portKind,
+      memory: deps.memory,
       localUnlock,
       isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
         deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
@@ -758,6 +773,7 @@ export function createDeskServer(
         deps.licensePool?.stop();
         deps.tokenLedger30d?.stop();
         deps.athenaIndex?.stop();
+        await deps.memory?.stop();
         deps.linearRoadmap?.stop();
       }
       await promptQueue.flushPendingDrains();
