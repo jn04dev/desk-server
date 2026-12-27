@@ -11,7 +11,7 @@ import { DEFAULT_PRIVATE_PATH_PATTERN_SOURCES, isPrivatePath, type PrivacyPathPo
  */
 
 /** Raise when what this module looks at changes, so stored sessions are checked again. */
-const SEAL_RULES_VERSION = 2;
+const SEAL_RULES_VERSION = 3;
 
 const FOLDER_KEYS = new Set(["cwd", "workdir", "working_directory"]);
 const PATH_KEYS = new Set([
@@ -33,7 +33,7 @@ const MAX_DEPTH = 16;
 const KEY_NAMES = [...FOLDER_KEYS, ...PATH_KEYS].join("|");
 /** Lines without one of these have nothing to check, and are not parsed a second time. */
 const MENTIONS_RE = new RegExp(`(?:${KEY_NAMES})\\\\*"`, "i");
-/** For a line too long to parse: any such key and value, however deeply its quotes are escaped. */
+/** For text that cannot be parsed or walked: any such key and value, however deeply its quotes are escaped. */
 const LOOSE_RE = new RegExp(`"(${KEY_NAMES})\\\\*"\\s*:\\s*(?:\\\\*")+([^"\\\\]+)`, "gi");
 
 export function privacyFingerprint(privacy: PrivacyPathPolicy | undefined): string {
@@ -80,8 +80,20 @@ export function createSealCheck(
     return onDisk && !path.basename(value).startsWith(".env") && isSealed(value);
   };
 
+  const window = (text: string): boolean => {
+    let sealed = false;
+    for (const match of text.matchAll(LOOSE_RE)) sealed = check(match[1]!.toLowerCase(), match[2]!) || sealed;
+    return sealed;
+  };
+
+  /** Set when `walk` stops short of the bottom, so the line needs the loose scan too. */
+  let tooDeep = false;
   const walk = (node: unknown, depth: number): boolean => {
-    if (depth > MAX_DEPTH || !node || typeof node !== "object") return false;
+    if (!node || typeof node !== "object") return false;
+    if (depth > MAX_DEPTH) {
+      tooDeep = true;
+      return false;
+    }
     let sealed = false;
     for (const [name, value] of Object.entries(node)) {
       const key = name.toLowerCase();
@@ -93,7 +105,7 @@ export function createSealCheck(
         try {
           sealed = walk(JSON.parse(value), depth + 1) || sealed;
         } catch {
-          // not JSON after all
+          sealed = window(value) || sealed;
         }
       }
     }
@@ -113,16 +125,14 @@ export function createSealCheck(
       try {
         entry = JSON.parse(text);
       } catch {
-        return { cwd: null, sealed: false };
+        return { cwd: null, sealed: window(text) };
       }
       const here = recordedFolder(entry);
       folder = here ?? folder;
-      return { cwd: here, sealed: walk(entry, 0) };
+      tooDeep = false;
+      const sealed = walk(entry, 0);
+      return { cwd: here, sealed: sealed || (tooDeep && window(text)) };
     },
-    window: (text) => {
-      let sealed = false;
-      for (const match of text.matchAll(LOOSE_RE)) sealed = check(match[1]!.toLowerCase(), match[2]!) || sealed;
-      return sealed;
-    },
+    window,
   };
 }

@@ -35,6 +35,8 @@ export interface MemoryDoc {
   readonly coldSourceMtimeMs: number;
   /** Removed for the cold cap, so it is not archived again. */
   readonly coldPruned: boolean;
+  /** The privacy rules changed and this session has not been checked against the new ones. */
+  readonly unchecked: boolean;
 }
 
 export interface MemoryMatch {
@@ -75,6 +77,7 @@ const DDL = `
 
 type Row = Record<string, unknown>;
 
+const PRIVACY_META = "privacy_rules";
 const MERGE_PAGES = 200;
 
 function toDoc(row: Row): MemoryDoc {
@@ -109,6 +112,7 @@ function toDoc(row: Row): MemoryDoc {
     coldSourceSize: Number(row.cold_source_size),
     coldSourceMtimeMs: Number(row.cold_source_mtime_ms),
     coldPruned: row.cold_pruned === 1,
+    unchecked: row.unchecked === 1,
   };
 }
 
@@ -233,14 +237,24 @@ export function createMemoryStore(dbPath: string) {
     },
 
     /**
-     * The privacy rules changed: every session with a source is read again from the start, and is left
-     * out of search and the archive until it has been.
+     * Records the privacy rules in force. When they changed, every session is left out of search and
+     * the archive until it has been checked again, from its original or from Desk's copy.
      */
-    uncheckAll(): void {
-      sql(
-        `UPDATE docs SET read_offset = 0, read_size = 0, read_inode = '',
-           unchecked = source_present WHERE sealed = 0`
-      ).run();
+    adoptPrivacyRules(fingerprint: string): void {
+      transaction(() => {
+        const row = sql("SELECT value FROM meta WHERE key = ?").get(PRIVACY_META) as Row | undefined;
+        if (row && String(row.value) === fingerprint) return;
+        sql("UPDATE docs SET read_size = 0, read_inode = '', unchecked = 1 WHERE sealed = 0").run();
+        sql("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(
+          PRIVACY_META,
+          fingerprint
+        );
+      });
+    },
+
+    /** For a session with no original left, whose archived copy passed the check. */
+    markChecked(id: string): void {
+      sql("UPDATE docs SET unchecked = 0 WHERE id = ?").run(id);
     },
 
     evictText(id: string): void {

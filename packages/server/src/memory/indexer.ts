@@ -26,6 +26,34 @@ export interface ReadResult {
 
 const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
+/** Runs the seal check over one of Desk's archived copies, for a session whose original is gone. */
+export async function checkArchive(req: {
+  readonly file: string;
+  readonly cwd: string;
+  readonly privacy: PrivacyPathPolicy | undefined;
+  readonly fileRoots: ReadonlyArray<string>;
+}): Promise<ReadResult> {
+  const seal = createSealCheck(req.privacy, req.fileRoots, req.cwd || null);
+  let sealed = false;
+  let bytes = 0;
+  let lines = 0;
+  const reader = readTranscriptLines(req.file, {
+    start: 0,
+    zstd: true,
+    settled: true,
+    onOversized: (window) => {
+      sealed ||= seal.window(window);
+    },
+  });
+  for await (const line of reader) {
+    bytes = line.end;
+    if (line.text !== null) sealed ||= seal.line(line.text).sealed;
+    if (sealed) break;
+    if (++lines % YIELD_EVERY_LINES === 0) await nextTurn();
+  }
+  return { bytes, sealed };
+}
+
 /**
  * Reads what is new in one transcript: checks every line for sealed paths and, except for subagents,
  * puts what the person and the model said into the warm index. A transcript that only grew is read from

@@ -4,7 +4,7 @@ import type { MemorySettings } from "@desk-v2/schema";
 import { debugCatch, isPrivatePath, type PrivacyPathPolicy } from "../privacy.js";
 import { archiveRelPath, removeArchive, writeArchive } from "./archive.js";
 import { coldRootStatus, type ColdRootEnv } from "./coldRoot.js";
-import { readIntoIndex } from "./indexer.js";
+import { checkArchive, readIntoIndex } from "./indexer.js";
 import { MEGABYTE } from "./settings.js";
 import { discoverTranscripts, type TranscriptSource } from "./sources.js";
 import type { MemoryDoc, MemoryStore } from "./store.js";
@@ -70,6 +70,34 @@ async function indexStep(ctx: CycleContext, sources: ReadonlyArray<TranscriptSou
     }
   }
   return { backlog, failures };
+}
+
+/**
+ * After a change of privacy rules, a session whose original is gone can only be checked from Desk's
+ * copy. Without a copy it stays out of search.
+ */
+async function recheckStep(ctx: CycleContext) {
+  let spent = 0;
+  let failures = 0;
+  const storeId = readyStoreId(ctx);
+  if (!storeId) return { backlog: false, failures };
+  for (const doc of ctx.store.listDocs()) {
+    if (ctx.stopped() || !ctx.settings().enabled || readyStoreId(ctx) !== storeId) break;
+    if (!doc.unchecked || doc.sealed || doc.sourcePresent || !doc.coldPath || doc.coldStore !== storeId) continue;
+    if (spent >= ctx.byteBudget) return { backlog: true, failures };
+    try {
+      const file = path.join(ctx.settings().coldRoot!, doc.coldPath);
+      const fileRoots = [ctx.env.homeDir, ctx.env.volumesDir];
+      const checked = await checkArchive({ file, cwd: doc.cwd, privacy: ctx.privacy, fileRoots });
+      spent += checked.bytes;
+      if (checked.sealed) ctx.store.seal(doc.id);
+      else ctx.store.markChecked(doc.id);
+    } catch (err) {
+      failures++;
+      debugCatch("memory.recheck", err);
+    }
+  }
+  return { backlog: false, failures };
 }
 
 /** A session sealed through any of its files is sealed in all of them, and loses any copy Desk made. */
@@ -185,13 +213,14 @@ export async function runCycle(ctx: CycleContext): Promise<CycleReport> {
   if (ctx.stopped()) return { backlog: false, failures: 0 };
   ctx.store.recordSources(sources);
   const indexed = await indexStep(ctx, sources);
+  const rechecked = await recheckStep(ctx);
   sealStep(ctx);
   const hot = hotTier(sources, ctx.settings(), ctx.clock()).ids;
   const archived = await archiveStep(ctx, hot);
   coldCapStep(ctx);
   await warmCapStep(ctx);
   return {
-    backlog: indexed.backlog || archived.backlog,
-    failures: indexed.failures + archived.failures,
+    backlog: indexed.backlog || rechecked.backlog || archived.backlog,
+    failures: indexed.failures + rechecked.failures + archived.failures,
   };
 }

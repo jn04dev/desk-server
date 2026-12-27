@@ -53,7 +53,6 @@ export interface MemoryServiceApi {
 }
 
 const DISCOVERY_CACHE_MS = 30_000;
-const PRIVACY_META = "privacy_rules";
 const BACKLOG_DELAY_MS = 30_000;
 
 export function createMemoryService(opts: MemoryServiceOptions): MemoryServiceApi {
@@ -84,13 +83,16 @@ export function createMemoryService(opts: MemoryServiceOptions): MemoryServiceAp
   /** Opened on first need: an engine that was never turned on leaves no database behind. */
   const openStore = (): MemoryStore => {
     if (db) return db;
-    db = createMemoryStore(dbPath);
-    // Checked on opening, not on a run, so it holds while the engine is off too.
-    const rules = privacyFingerprint(opts.privacy);
-    if (db.getMeta(PRIVACY_META) !== rules) {
-      db.uncheckAll();
-      db.setMeta(PRIVACY_META, rules);
+    const opened = createMemoryStore(dbPath);
+    // Checked on opening, not on a run, so it holds while the engine is off too. The store is kept
+    // only once this has worked, so a failure is retried instead of skipped.
+    try {
+      opened.adoptPrivacyRules(privacyFingerprint(opts.privacy));
+    } catch (err) {
+      opened.close();
+      throw err;
     }
+    db = opened;
     return db;
   };
   const existingStore = (): MemoryStore | null => (db || fs.existsSync(dbPath) ? openStore() : null);
