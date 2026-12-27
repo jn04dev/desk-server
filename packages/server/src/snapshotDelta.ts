@@ -501,6 +501,10 @@ export function computeSnapshotDelta(
     delta.agenda = next.agenda ?? null;
     hasChanges = true;
   }
+  if (!jsonValueEqual(prev.approvals ?? null, next.approvals ?? null)) {
+    delta.approvals = next.approvals ?? null;
+    hasChanges = true;
+  }
   if (!jsonValueEqual(prev.security ?? null, next.security ?? null)) {
     hasChanges = true;
     if (next.security === undefined) {
@@ -739,6 +743,11 @@ export function applySnapshotDelta(base: DeskSnapshot, delta: WsSnapshotDeltaMes
       ? { agenda: delta.agenda }
       : base.agenda !== undefined
       ? { agenda: base.agenda }
+      : {}),
+    ...(delta.approvals !== undefined
+      ? { approvals: delta.approvals }
+      : base.approvals !== undefined
+      ? { approvals: base.approvals }
       : {}),
     ...(delta.security !== undefined
       ? { security: delta.security }

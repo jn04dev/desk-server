@@ -51,6 +51,9 @@ import { registerQueueRoutes } from "./http/queueRoutes.js";
 import { registerReviewQueueRoutes } from "./http/reviewQueueRoutes.js";
 import { registerAgendaRoutes } from "./http/agendaRoutes.js";
 import type { AgendaServiceApi } from "./adapters/agendaService.js";
+import type { ApprovalService } from "./approvals/approvalService.js";
+import type { AutoDeferral } from "./approvals/autoDeferral.js";
+import { registerApprovalRoutes } from "./http/approvalRoutes.js";
 import { registerRolloverRoutes } from "./http/rolloverRoutes.js";
 import { registerSecuritySettingsRoutes } from "./http/securitySettingsRoutes.js";
 import { makeSendRefresh } from "./http/sendRefresh.js";
@@ -115,6 +118,8 @@ export interface DeskServerDeps {
   readonly masterFileIndex?: MasterFileIndexApi;
   readonly reviewQueue?: ReviewQueueServiceApi;
   readonly agenda?: AgendaServiceApi;
+  readonly approvals?: ApprovalService;
+  readonly autoDeferral?: AutoDeferral;
   readonly athenaIndex?: AthenaIndexServiceApi;
   readonly liveVoiceTailer?: LiveVoicePaneTailerApi;
   readonly linearRoadmap?: LinearRoadmapAdapterApi;
@@ -130,6 +135,8 @@ export interface DeskServerHandle {
   readonly app: Hono;
   readonly refreshSnapshot: () => Promise<DeskSnapshot>;
   readonly refreshFeedForSpaces?: (spaceKeys: ReadonlyArray<string>) => boolean;
+  /** Sends the stored queues (agenda, review queue, approvals) again on the current Spaces, without reading Herdr. */
+  readonly publishQueues: () => void;
   readonly pushExternalSnapshot: (snap: DeskSnapshot) => void;
   readonly sweepRevokedSessions: (revokedDeviceId?: string) => void;
   readonly getWsClientCount: () => number;
@@ -371,6 +378,13 @@ export function createDeskServer(
     wsRef?.broadcastSnapshot(latestSnapshot);
   };
 
+  const publishQueues = () => {
+    if (stopping) return;
+    const snap = { ...latestSnapshot, generatedAt: Date.now(), ...builder.projectQueues(latestSnapshot) };
+    pushExternalSnapshot(snap);
+    deps.onSnapshot?.(snap);
+  };
+
   const app = new Hono();
 
   // RFC 9110 HTTP gzip/deflate compression across API and HTML routes
@@ -476,11 +490,18 @@ export function createDeskServer(
       agenda,
       getSnapshot: liveSnapshot,
       localUnlock,
-      publish: () => {
-        const snap = { ...latestSnapshot, generatedAt: Date.now(), ...builder.projectQueues(latestSnapshot) };
-        pushExternalSnapshot(snap);
-        deps.onSnapshot?.(snap);
-      },
+      publish: publishQueues,
+    });
+  }
+
+  if (deps.approvals) {
+    registerApprovalRoutes(app, {
+      portKind,
+      approvals: deps.approvals,
+      getSnapshot: liveSnapshot,
+      localUnlock,
+      isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
+        deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
     });
   }
 
@@ -711,6 +732,7 @@ export function createDeskServer(
     app,
     refreshSnapshot,
     refreshFeedForSpaces,
+    publishQueues,
     pushExternalSnapshot,
     sweepRevokedSessions: (revokedDeviceId?: string) => {
       if (revokedDeviceId) {

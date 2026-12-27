@@ -26,6 +26,7 @@ import {
   spaceKey,
   type PrivacyPathPolicy,
 } from "../privacy.js";
+import type { VisibleHookPrompt } from "../approvals/autoDeferral.js";
 import type { EventStoreApi } from "../store/sqlite.js";
 import type { FeedReaderApi, LivePaneSessionRef } from "./feedReader.js";
 import type { LiveVoicePaneCandidate, LiveVoicePaneTailerApi } from "./liveVoicePaneTailer.js";
@@ -95,6 +96,7 @@ export interface HerdrSnapshotResult {
   readonly error: string | null;
   readonly spaces: ReadonlyArray<Space>;
   readonly permissions: ReadonlyArray<PermissionPrompt>;
+  readonly hookPrompts?: ReadonlyArray<VisibleHookPrompt>;
   readonly paneSessionIds?: ReadonlyMap<string, string | null>;
   /** Set on a failed read while the last good one is still recent enough to keep on screen. */
   readonly keepLastGood?: boolean;
@@ -113,6 +115,8 @@ export interface HerdrAdapterApi {
       readonly portKind?: "local" | "remote";
       readonly spaceKey?: string | null;
       readonly isPrivate?: boolean;
+      /** Desk itself writes this message, not the user. */
+      readonly automatic?: boolean;
     }
   ) => Effect.Effect<SendPromptResponse>;
   /** Resolves once the agent works or blocks, after 5 s without that, or at once if Herdr cannot tell. */
@@ -136,6 +140,7 @@ export interface HerdrAdapterApi {
       isPrivate?: boolean;
       requireBiometricForAlways?: boolean;
       biometricVerified?: boolean;
+      cancelOnlyConfirmTag?: string;
     }
   ) => Effect.Effect<SendPromptResponse>;
   /** Longest time `respondPermission` gives a pane to move on after an answer. */
@@ -409,6 +414,7 @@ export function makeHerdrAdapter(opts: {
         const activePermissionPaneIds = new Set<string>();
         const probedPromptPaneIds = new Set<string>();
         const permissions: PermissionPrompt[] = [];
+        const hookPrompts: VisibleHookPrompt[] = [];
 
         interface RawPreparedPane {
           readonly paneId: string;
@@ -628,6 +634,7 @@ export function makeHerdrAdapter(opts: {
             catch: () => ({
               effectiveActivePanes: activePanes,
               permissions: [] as ReadonlyArray<PermissionPrompt>,
+              hookPrompts: [] as ReadonlyArray<VisibleHookPrompt>,
               blockedCount: 0,
               activePermissionPaneIds: [] as ReadonlyArray<string>,
               probedPaneIds: [] as ReadonlyArray<string>,
@@ -642,6 +649,7 @@ export function makeHerdrAdapter(opts: {
           for (const pid of probeRes.probedPaneIds) probedPromptPaneIds.add(pid);
           for (const pid of probeRes.seenHookHintPaneIds) seenHookHintPaneIds.add(pid);
           for (const perm of probeRes.permissions) permissions.push(perm);
+          hookPrompts.push(...probeRes.hookPrompts);
           if (probeRes.needsQuickHookRetry) needsQuickHookRetry = true;
 
           // Discover seat briefs/handovers + workspace root artifacts safely
@@ -747,7 +755,7 @@ export function makeHerdrAdapter(opts: {
         runtimeState.paneStateSeqs = paneStateSeqs;
         runtimeState.lastLiveSnapshotAt = Date.now();
         runtimeState.lastDisplaySnapshotAt = runtimeState.lastLiveSnapshotAt;
-        return { online: true, error: null, spaces, permissions, paneSessionIds };
+        return { online: true, error: null, spaces, permissions, hookPrompts, paneSessionIds };
       });
     },
 

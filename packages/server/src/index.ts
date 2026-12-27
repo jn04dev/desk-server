@@ -25,6 +25,7 @@ import { resolveServerGitSha } from "./adapters/techStats.js";
 import { makeFleetTelemetryAdapter } from "./adapters/telemetry.js";
 import { makeTokenLedger30dAdapter } from "./adapters/tokenLedger30d.js";
 import { startVaultBackupTimer } from "./adapters/vaultBackup.js";
+import { startApprovals } from "./approvals/startApprovals.js";
 import { createAthenaIndexService } from "./athena/service.js";
 import { createDeskServer, type DeskServerHandle } from "./app.js";
 import { createCompletionWatcher } from "./events/completionWatcher.js";
@@ -67,6 +68,7 @@ export * from "./adapters/herdr.js";
 export * from "./adapters/herdrArtifacts.js";
 export * from "./adapters/herdrEvents.js";
 export * from "./adapters/herdrStability.js";
+export * from "./adapters/exactHookCommand.js";
 export * from "./adapters/hookApprovals.js";
 export * from "./adapters/filePreview.js";
 export * from "./adapters/sessionMetadata.js";
@@ -98,6 +100,7 @@ export * from "./adapters/techStats.js";
 export * from "./adapters/telemetry.js";
 export * from "./adapters/vaultBackup.js";
 export * from "./adapters/checklist.js";
+export * from "./approvals/index.js";
 export * from "./athena/queryPlanner.js";
 export * from "./athena/service.js";
 export * from "./http/adminPage.js";
@@ -263,6 +266,13 @@ export async function startDeskV2(
     store: createAgendaStore(store.db ?? null),
     privatePathPatterns: cfg.privacy?.privatePathPatterns,
   });
+  const { approvals, autoDeferral, ...approvalsRuntime } = startApprovals({
+    cfg,
+    herdr,
+    events: store,
+    demo: useDemo,
+    onChanged: () => handleRef?.publishQueues(),
+  });
   const reviewQueue = createReviewQueueService({
     agenda,
     autoScanScratchArtifacts: cfg.features?.autoScanScratchArtifacts === true,
@@ -426,6 +436,8 @@ export async function startDeskV2(
       reviewQueue,
       masterFileIndex,
       agenda,
+      approvals,
+      autoDeferral,
       athenaIndex,
       linearRoadmap,
       linearWrite,
@@ -517,6 +529,7 @@ export async function startDeskV2(
         reviewQueue,
         masterFileIndex,
         agenda,
+        approvals,
         linearRoadmap,
         linearWrite,
         serverStartedAtMs,
@@ -566,6 +579,7 @@ export async function startDeskV2(
     hookApprovalWatcher?.stop();
     herdrEvents?.stop();
     vaultBackupTimer.stop();
+    await approvalsRuntime.close();
     if (remoteHandle) {
       await remoteHandle.close();
     }
