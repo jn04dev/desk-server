@@ -1,14 +1,19 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { DEFAULT_PRIVATE_PATH_PATTERN_SOURCES, isPrivatePath, type PrivacyPathPolicy } from "../privacy.js";
+import {
+  compilePrivatePathPatterns,
+  DEFAULT_PRIVATE_PATH_PATTERN_SOURCES,
+  isPrivatePath,
+  type PrivacyPathPolicy,
+} from "../privacy.js";
 
 /**
  * Decides whether a transcript touched a sealed folder. Sealed means: the session worked in one, or a
  * tool was given a path inside one. Shell command text is not parsed for paths.
  *
  * A path is checked as written, with its `..` resolved as text (as most tools do), and as the system
- * would follow it through links. Any of the three can seal; a path that cannot be followed does.
+ * would follow either through links. Any of these can seal; a path that cannot be followed does.
  *
  * An absolute "path" argument that leads nowhere under `fileRoots` is as likely a web route such as
  * `/api/health`, so it is not a file. The name `.env` alone seals nothing, or every coding session would
@@ -96,15 +101,20 @@ export function createSealCheck(
   let folder = cwd;
   const roots = fileRoots.flatMap((root) => [root, followPath(root) ?? root]);
   const underRoot = (file: string) => roots.some((root) => file.startsWith(`${root}${path.sep}`));
+  /** The owner's patterns see a `.env` file's real name: only the built-in rule for that name is set aside. */
+  const owner = compilePrivatePathPatterns(privacy?.privatePathPatterns);
+  const namedByOwner = (file: string) => !owner.ok || owner.regexes.some((pattern) => pattern.test(file));
 
   type Kind = "folder" | "file" | "file or web route";
   const leadsToSealed = (value: string, kind: Kind): boolean => {
-    const followed = followPath(value);
-    if (followed === null) return true;
     const plain = path.resolve(value);
-    if (kind === "file or web route" && !underRoot(plain) && !underRoot(followed)) return false;
-    return [value, plain, followed].some((form) =>
-      isPrivatePath(kind === "folder" ? form : withoutEnvName(form), privacy)
+    const followed = followPath(value);
+    const plainFollowed = followPath(plain);
+    if (followed === null || plainFollowed === null) return true;
+    const targets = [plain, followed, plainFollowed];
+    if (kind === "file or web route" && !targets.some(underRoot)) return false;
+    return [value, ...targets].some(
+      (form) => namedByOwner(form) || isPrivatePath(kind === "folder" ? form : withoutEnvName(form), privacy)
     );
   };
   const isSealed = (value: string, kind: Kind): boolean => {

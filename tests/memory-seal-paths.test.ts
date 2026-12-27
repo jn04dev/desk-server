@@ -79,6 +79,11 @@ describe("tiered memory: a .env file in a sealed folder", () => {
     expect(await sealedAmong(inputs)).toEqual(inputs);
   });
 
+  it("applies an owner's pattern that names a .env file, in any folder", async () => {
+    const inputs = files(`${app}/.env.production`, ".env.production", ".env.local");
+    expect(await sealedAmong(inputs, { patterns: ["\\.env\\.production$"] })).toEqual(inputs.slice(0, 2));
+  });
+
   it("leaves an ordinary project's .env files alone", async () => {
     fs.mkdirSync(path.join(world.home, "Code", "shared"));
     fs.writeFileSync(path.join(world.home, "Code", "shared", ".env"), "");
@@ -112,6 +117,15 @@ describe("tiered memory: tool paths that are not in their plain form", () => {
     fs.mkdirSync(path.join(world.home, "a", "b"), { recursive: true });
     fs.symlinkSync(path.join(world.home, "a", "b"), path.join(world.home, "hop"));
     const inputs = files("deep/../a.md", `${app}/deep/../.env`, "~/hop/../05 Health/a.md");
+    expect(await sealedAmong(inputs)).toEqual(inputs);
+  });
+
+  it("follows links in the path that is left once '..' is resolved as text", async () => {
+    fs.symlinkSync(path.join(health, "sub"), path.join(app, ".env"));
+    fs.mkdirSync(path.join(world.home, "a", "b"), { recursive: true });
+    fs.symlinkSync(path.join(world.home, "a", "b"), path.join(app, "hop"));
+    fs.symlinkSync(health, path.join(world.tmp, "alias"));
+    const inputs = files("gone/../.env", "hop/../.env", `${world.tmp}/gone/../alias/a.md`);
     expect(await sealedAmong(inputs)).toEqual(inputs);
   });
 
