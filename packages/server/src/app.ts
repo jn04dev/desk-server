@@ -25,6 +25,7 @@ import { createSpaceStateTracker, type SpaceStateTrackerApi } from "./adapters/s
 import type { FleetTelemetryAdapterApi } from "./adapters/telemetry.js";
 import type { TokenLedger30dAdapterApi } from "./adapters/tokenLedger30d.js";
 import type { AthenaIndexServiceApi } from "./athena/service.js";
+import type { Attendance } from "./attendance/attendance.js";
 import { createClientSnapshotView } from "./clientSnapshot.js";
 import {
   createSecuritySettingsController,
@@ -37,6 +38,7 @@ import { registerActionRoutes } from "./http/actionRoutes.js";
 import { registerAdminPageRoutes } from "./http/adminPage.js";
 import { registerArtifactRoutes } from "./http/artifactRoutes.js";
 import { registerAthenaRoutes } from "./http/athenaRoutes.js";
+import { registerAttendanceRoutes } from "./http/attendanceRoutes.js";
 import { registerAuditRoutes } from "./http/auditRoutes.js";
 import { registerAuthHandshakeRoutes } from "./http/authHandshakeRoutes.js";
 import type { CompletionWatcherApi } from "./events/completionWatcher.js";
@@ -125,6 +127,7 @@ export interface DeskServerDeps {
   readonly approvals?: ApprovalService;
   readonly autoDeferral?: AutoDeferral;
   /** Both listeners get the same one of each. */
+  readonly attendance?: Attendance;
   readonly inbox?: SpaceInbox;
   readonly decisionThreads?: DecisionThreads;
   readonly athenaIndex?: AthenaIndexServiceApi;
@@ -142,7 +145,7 @@ export interface DeskServerHandle {
   readonly app: Hono;
   readonly refreshSnapshot: () => Promise<DeskSnapshot>;
   readonly refreshFeedForSpaces?: (spaceKeys: ReadonlyArray<string>) => boolean;
-  /** Sends the stored queues (agenda, review queue, approvals, inbox, decision threads) again on the current Spaces, without reading Herdr. */
+  /** Sends the stored queues (agenda, review queue, approvals, attendance, inbox, decision threads) again on the current Spaces, without reading Herdr. */
   readonly publishQueues: () => void;
   readonly pushExternalSnapshot: (snap: DeskSnapshot) => void;
   readonly sweepRevokedSessions: (revokedDeviceId?: string) => void;
@@ -506,6 +509,16 @@ export function createDeskServer(
       portKind,
       approvals: deps.approvals,
       getSnapshot: liveSnapshot,
+      localUnlock,
+      isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
+        deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
+    });
+  }
+
+  if (deps.attendance) {
+    registerAttendanceRoutes(app, {
+      portKind,
+      attendance: deps.attendance,
       localUnlock,
       isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
         deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),

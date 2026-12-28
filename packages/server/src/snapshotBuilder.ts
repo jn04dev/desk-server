@@ -35,7 +35,7 @@ export interface SnapshotBuilder {
    */
   readonly projectQueues: (snap: DeskSnapshot) => Pick<
     DeskSnapshot,
-    "reviewQueue" | "agenda" | "approvals" | "inbox" | "decisionThreads"
+    "reviewQueue" | "agenda" | "approvals" | "attendance" | "inbox" | "decisionThreads"
   >;
 }
 
@@ -76,6 +76,7 @@ export function createSnapshotBuilder(
       }),
       ...(deps.agenda ? { agenda: deps.agenda.getSummary({ spaces }, { compact: true }) } : {}),
       ...(deps.approvals ? { approvals: deps.approvals.getSummary() } : {}),
+      ...(deps.attendance ? { attendance: deps.attendance.getSummary() } : {}),
       ...(deps.inbox ? { inbox: deps.inbox.getSummary() } : {}),
       ...(deps.decisionThreads ? { decisionThreads: deps.decisionThreads.getThreads(decisions) } : {}),
     };

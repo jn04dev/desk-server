@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 import { AgendaSummary } from "./agenda.js";
 import { ApprovalsSummary } from "./approvals.js";
+import { AttendanceSummary } from "./attendance.js";
 import { DecisionThread } from "./decisionThreads.js";
 import { SpaceInboxSummary } from "./inbox.js";
 
@@ -596,6 +597,7 @@ export const DeskSnapshot = Schema.Struct({
   reviewQueue: Schema.optional(Schema.NullOr(ReviewQueueSummary)),
   agenda: Schema.optional(Schema.NullOr(AgendaSummary)),
   approvals: Schema.optional(Schema.NullOr(ApprovalsSummary)),
+  attendance: Schema.optional(Schema.NullOr(AttendanceSummary)),
   inbox: Schema.optional(Schema.NullOr(SpaceInboxSummary)),
   decisionThreads: Schema.optional(Schema.NullOr(Schema.Array(DecisionThread))),
   security: Schema.optional(SnapshotSecurityState),

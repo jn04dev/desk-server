@@ -505,6 +505,10 @@ export function computeSnapshotDelta(
     delta.approvals = next.approvals ?? null;
     hasChanges = true;
   }
+  if (!jsonValueEqual(prev.attendance ?? null, next.attendance ?? null)) {
+    delta.attendance = next.attendance ?? null;
+    hasChanges = true;
+  }
   if (!jsonValueEqual(prev.inbox ?? null, next.inbox ?? null)) {
     delta.inbox = next.inbox ?? null;
     hasChanges = true;
@@ -756,6 +760,11 @@ export function applySnapshotDelta(base: DeskSnapshot, delta: WsSnapshotDeltaMes
       ? { approvals: delta.approvals }
       : base.approvals !== undefined
       ? { approvals: base.approvals }
+      : {}),
+    ...(delta.attendance !== undefined
+      ? { attendance: delta.attendance }
+      : base.attendance !== undefined
+      ? { attendance: base.attendance }
       : {}),
     ...(delta.inbox !== undefined
       ? { inbox: delta.inbox }
