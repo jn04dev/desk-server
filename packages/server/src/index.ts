@@ -29,6 +29,7 @@ import { startVaultBackupTimer } from "./adapters/vaultBackup.js";
 import { startApprovals } from "./approvals/startApprovals.js";
 import { createAthenaIndexService } from "./athena/service.js";
 import { startDecisionThreads } from "./decisions/startDecisionThreads.js";
+import { createAttendance } from "./attendance/attendance.js";
 import { createSpaceGroups } from "./groups/spaceGroups.js";
 import { DEFAULT_SPACE_GROUPS_CONFIG } from "./groups/spaceGroupsConfig.js";
 import { createSpaceInbox } from "./inbox/spaceInbox.js";
@@ -106,6 +107,7 @@ export * from "./adapters/telemetry.js";
 export * from "./adapters/vaultBackup.js";
 export * from "./adapters/checklist.js";
 export * from "./approvals/index.js";
+export * from "./attendance/attendance.js";
 export * from "./decisions/index.js";
 export * from "./inbox/index.js";
 export * from "./groups/index.js";
@@ -284,6 +286,7 @@ export async function startDeskV2(
     demo: useDemo,
     onChanged: () => handleRef?.publishQueues(),
   });
+  const attendance = createAttendance({ onChanged: () => handleRef?.publishQueues() });
   const inbox = createSpaceInbox({
     db: store.db ?? null,
     findAgendaItem: ({ workspaceId }) =>
@@ -468,6 +471,7 @@ export async function startDeskV2(
       agenda,
       approvals,
       autoDeferral,
+      attendance,
       inbox,
       spaceGroups,
       decisionThreads,
@@ -565,6 +569,7 @@ export async function startDeskV2(
         memory,
         agenda,
         approvals,
+        attendance,
         inbox,
         spaceGroups,
         decisionThreads,
@@ -619,6 +624,7 @@ export async function startDeskV2(
     vaultBackupTimer.stop();
     await approvalsRuntime.close();
     await decisionThreads.close();
+    attendance.close();
     if (remoteHandle) {
       await remoteHandle.close();
     }

@@ -616,6 +616,7 @@ export function redactSnapshotForRemote(
     ...(snap.approvals !== undefined
       ? { approvals: redactApprovalsForRemote(snap.approvals, publicWorkspaceIds(snap), allowLocalSpaces) }
       : {}),
+    ...(snap.attendance !== undefined ? { attendance: snap.attendance } : {}),
     ...(snap.inbox !== undefined
       ? { inbox: redactInboxForRemote(snap.inbox, shownWorkspaceIds, allowLocalSpaces) }
       : {}),

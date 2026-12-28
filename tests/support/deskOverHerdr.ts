@@ -7,6 +7,7 @@ import type { DecisionCard, DeskSnapshot } from "@desk-v2/schema";
 import {
   createAgendaService,
   createAgendaStore,
+  createAttendance,
   createDeskServer,
   createFleetRefresh,
   createPromptQueueService,
@@ -135,6 +136,7 @@ esac
   const fleetRefresh = createFleetRefresh();
   const spaceState = createSpaceStateTracker({ store, stateDir: dir });
   const promptQueue = createPromptQueueService({ store, herdr, onDrained: () => void local.refreshSnapshot() });
+  const attendance = createAttendance({ onChanged: () => local.publishQueues() });
   const inbox = createSpaceInbox({ db: store.db ?? null });
   const spaceGroups = createSpaceGroups({ db: store.db ?? null, config: opts.spaceGroups ?? { autoAssign: false, categories: [] } });
   // Demo: these folders are no repositories, and no test may start `gh`.
@@ -149,7 +151,7 @@ esac
     herdr,
     askJake,
   });
-  const deps = { cfg, guard, store, herdr, askJake, rollover, voice, agenda, reviewQueue, inbox, spaceGroups, decisionThreads, fleetRefresh, spaceState, promptQueue };
+  const deps = { cfg, guard, store, herdr, askJake, rollover, voice, agenda, reviewQueue, attendance, inbox, spaceGroups, decisionThreads, fleetRefresh, spaceState, promptQueue };
   local = createDeskServer(
     { ...deps, onSnapshot: (s) => remote.pushExternalSnapshot(s) },
     { portKind: "local", pollMs: 0, wsHeartbeatMs: 0 }
@@ -162,6 +164,7 @@ esac
   store.upsertDevice("dev-1", "Phone", token, Date.now() + 86_400_000);
   cleanup.push(async () => {
     if (fs.existsSync(dir)) fs.writeFileSync(file("reacted"), "");
+    attendance.close();
     await remote.close();
     await local.close();
     await promptQueue.flushPendingDrains();
