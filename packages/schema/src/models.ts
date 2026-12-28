@@ -4,6 +4,7 @@ import { ApprovalsSummary } from "./approvals.js";
 import { AttendanceSummary } from "./attendance.js";
 import { DecisionThread } from "./decisionThreads.js";
 import { SpaceInboxSummary } from "./inbox.js";
+import { SpaceGroupsSummary } from "./spaceGroups.js";
 
 export const AgentKind = Schema.Literal("agy", "claude", "codex", "shell", "unknown");
 export type AgentKind = typeof AgentKind.Type;
@@ -599,6 +600,7 @@ export const DeskSnapshot = Schema.Struct({
   approvals: Schema.optional(Schema.NullOr(ApprovalsSummary)),
   attendance: Schema.optional(Schema.NullOr(AttendanceSummary)),
   inbox: Schema.optional(Schema.NullOr(SpaceInboxSummary)),
+  spaceGroups: Schema.optional(Schema.NullOr(SpaceGroupsSummary)),
   decisionThreads: Schema.optional(Schema.NullOr(Schema.Array(DecisionThread))),
   security: Schema.optional(SnapshotSecurityState),
 });

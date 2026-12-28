@@ -16,6 +16,7 @@ import { makeLinearWriteAdapter } from "./adapters/linearWrite.js";
 import { createPromptQueueService } from "./adapters/promptQueue.js";
 import { createQuotaBurnService } from "./adapters/quotaBurn.js";
 import { createMasterFileIndexService, defaultMasterFileRoots } from "./adapters/masterFileIndex.js";
+import { createMemoryService } from "./memory/service.js";
 import { createReviewQueueService } from "./adapters/reviewQueue.js";
 import { createAgendaService } from "./adapters/agendaService.js";
 import { createAgendaStore } from "./adapters/agendaStore.js";
@@ -29,6 +30,8 @@ import { startApprovals } from "./approvals/startApprovals.js";
 import { createAthenaIndexService } from "./athena/service.js";
 import { startDecisionThreads } from "./decisions/startDecisionThreads.js";
 import { createAttendance } from "./attendance/attendance.js";
+import { createSpaceGroups } from "./groups/spaceGroups.js";
+import { DEFAULT_SPACE_GROUPS_CONFIG } from "./groups/spaceGroupsConfig.js";
 import { createSpaceInbox } from "./inbox/spaceInbox.js";
 import { createDeskServer, type DeskServerHandle } from "./app.js";
 import { createCompletionWatcher } from "./events/completionWatcher.js";
@@ -107,6 +110,7 @@ export * from "./approvals/index.js";
 export * from "./attendance/attendance.js";
 export * from "./decisions/index.js";
 export * from "./inbox/index.js";
+export * from "./groups/index.js";
 export * from "./athena/queryPlanner.js";
 export * from "./athena/service.js";
 export * from "./http/adminPage.js";
@@ -150,6 +154,9 @@ export * from "./voice/voiceErrors.js";
 export * from "./voice/hub.js";
 export * from "./releases/macRelease.js";
 export * from "./memoryGuard.js";
+export * from "./memory/service.js";
+export * from "./memory/settings.js";
+export * from "./memory/store.js";
 export * from "./app.js";
 export * from "./fixtures.js";
 
@@ -285,6 +292,10 @@ export async function startDeskV2(
     findAgendaItem: ({ workspaceId }) =>
       agenda.getSummary({ spaces: [] }).items.find((i) => i.kind === "objective" && i.spaceId === workspaceId)?.id ?? null,
   });
+  const spaceGroups = createSpaceGroups({
+    db: store.db ?? null,
+    config: cfg.spaceGroups ?? DEFAULT_SPACE_GROUPS_CONFIG,
+  });
   const decisionThreads = startDecisionThreads({
     cfg,
     herdr,
@@ -311,6 +322,8 @@ export async function startDeskV2(
     previewRoots: cfg.privacy?.previewRoots,
     privatePathPatterns: cfg.privacy?.privatePathPatterns,
   });
+  // Tiered agent history (JND-149). Off until the owner turns it on in Settings.
+  const memory = useDemo ? undefined : createMemoryService({ stateDir: cfg.stateDir, privacy: cfg.privacy });
   const askJake = makeAskJakeAdapter({
     deskV1StateDir: cfg.deskV1StateDir,
     store,
@@ -454,11 +467,13 @@ export async function startDeskV2(
       quotaBurn,
       reviewQueue,
       masterFileIndex,
+      memory,
       agenda,
       approvals,
       autoDeferral,
       attendance,
       inbox,
+      spaceGroups,
       decisionThreads,
       athenaIndex,
       linearRoadmap,
@@ -494,6 +509,7 @@ export async function startDeskV2(
     licensePool?.start();
     tokenLedger30d?.start();
     athenaIndex?.start();
+    memory?.start();
     linearRoadmap?.start();
   }
   // S8: Vault backup hook is opt-in via config.features.vaultBackup (default false)
@@ -550,10 +566,12 @@ export async function startDeskV2(
         quotaBurn,
         reviewQueue,
         masterFileIndex,
+        memory,
         agenda,
         approvals,
         attendance,
         inbox,
+        spaceGroups,
         decisionThreads,
         linearRoadmap,
         linearWrite,

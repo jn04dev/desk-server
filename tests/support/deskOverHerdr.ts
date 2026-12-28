@@ -12,6 +12,7 @@ import {
   createFleetRefresh,
   createPromptQueueService,
   createReviewQueueService,
+  createSpaceGroups,
   createSpaceInbox,
   createSpaceStateTracker,
   createSqliteEventStore,
@@ -24,6 +25,7 @@ import {
   spaceKey,
   startDecisionThreads,
   type DeskServerHandle,
+  type SpaceGroupsConfig,
   type VoiceConfig,
 } from "@desk-v2/server";
 
@@ -48,7 +50,7 @@ export async function until(check: () => boolean, timeoutMs = 3000): Promise<boo
 }
 
 /** Both listeners over the real Herdr adapter, wired as in index.ts, with a stand-in `herdr` that can fail. */
-export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; down?: boolean } = {}) {
+export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; down?: boolean; spaceGroups?: SpaceGroupsConfig } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-over-herdr-"));
   cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = (name: string) => path.join(dir, name);
@@ -58,17 +60,28 @@ export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; d
   fs.mkdirSync(sealed);
   fs.mkdirSync(file("feeds"));
 
-  const writeFleet = (o: { status?: string; cwd?: string } = {}) => {
+  /** ALPHA with one agent, and beside it the idle Spaces of `others`, as `w2A`, `w3A` and so on. */
+  const writeFleet = (o: { status?: string; cwd?: string; others?: ReadonlyArray<{ label: string; cwd?: string }> } = {}) => {
+    const others = (o.others ?? []).map((other, i) => {
+      const id = `w${i + 2}A`;
+      const agent = { pane_id: `${id}:p1`, workspace_id: id, agent: "claude", agent_status: "idle" };
+      return {
+        workspace: { workspace_id: id, number: i + 2, label: other.label, focused: false, tab_count: 1 },
+        tab: { tab_id: `${id}:t1`, workspace_id: id },
+        pane: { ...agent, tab_id: `${id}:t1`, title: other.label, cwd: other.cwd ?? cwd, focused: false },
+        agent,
+      };
+    });
     const pane = { pane_id: "w1A:p1", workspace_id: "w1A", agent: "claude", agent_status: o.status ?? "working" };
     fs.writeFileSync(
       file("snap.json"),
       JSON.stringify({
         result: {
           snapshot: {
-            workspaces: [{ workspace_id: "w1A", number: 1, label: "ALPHA", focused: true, tab_count: 1 }],
-            tabs: [{ tab_id: "w1A:t1", workspace_id: "w1A" }],
-            panes: [{ ...pane, tab_id: "w1A:t1", title: "Alpha lead", cwd: o.cwd ?? cwd, focused: true }],
-            agents: [pane],
+            workspaces: [{ workspace_id: "w1A", number: 1, label: "ALPHA", focused: true, tab_count: 1 }, ...others.map((x) => x.workspace)],
+            tabs: [{ tab_id: "w1A:t1", workspace_id: "w1A" }, ...others.map((x) => x.tab)],
+            panes: [{ ...pane, tab_id: "w1A:t1", title: "Alpha lead", cwd: o.cwd ?? cwd, focused: true }, ...others.map((x) => x.pane)],
+            agents: [pane, ...others.map((x) => x.agent)],
           },
         },
       })
@@ -125,6 +138,7 @@ esac
   const promptQueue = createPromptQueueService({ store, herdr, onDrained: () => void local.refreshSnapshot() });
   const attendance = createAttendance({ onChanged: () => local.publishQueues() });
   const inbox = createSpaceInbox({ db: store.db ?? null });
+  const spaceGroups = createSpaceGroups({ db: store.db ?? null, config: opts.spaceGroups ?? { autoAssign: false, categories: [] } });
   // Demo: these folders are no repositories, and no test may start `gh`.
   const decisionThreads = startDecisionThreads({ cfg, herdr, store, demo: true, onChanged: () => local.publishQueues() });
   let local!: DeskServerHandle;
@@ -137,7 +151,7 @@ esac
     herdr,
     askJake,
   });
-  const deps = { cfg, guard, store, herdr, askJake, rollover, voice, agenda, reviewQueue, attendance, inbox, decisionThreads, fleetRefresh, spaceState, promptQueue };
+  const deps = { cfg, guard, store, herdr, askJake, rollover, voice, agenda, reviewQueue, attendance, inbox, spaceGroups, decisionThreads, fleetRefresh, spaceState, promptQueue };
   local = createDeskServer(
     { ...deps, onSnapshot: (s) => remote.pushExternalSnapshot(s) },
     { portKind: "local", pollMs: 0, wsHeartbeatMs: 0 }

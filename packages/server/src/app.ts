@@ -48,6 +48,7 @@ import { registerDeviceAuthRoutes } from "./http/deviceAuthRoutes.js";
 import { registerFilePreviewRoutes } from "./http/filePreviewRoutes.js";
 import { registerLinearRoutes } from "./http/linearRoutes.js";
 import { registerMasterFileIndexRoutes } from "./http/masterFileIndexRoutes.js";
+import { registerMemoryRoutes } from "./http/memoryRoutes.js";
 import { registerPermissionRoutes } from "./http/permissionRoutes.js";
 import { registerQueueRoutes } from "./http/queueRoutes.js";
 import { registerReviewQueueRoutes } from "./http/reviewQueueRoutes.js";
@@ -60,6 +61,8 @@ import type { DecisionThreads } from "./decisions/decisionThreads.js";
 import { registerDecisionThreadRoutes } from "./http/decisionThreadRoutes.js";
 import { registerInboxRoutes } from "./http/inboxRoutes.js";
 import type { SpaceInbox } from "./inbox/spaceInbox.js";
+import type { SpaceGroups } from "./groups/spaceGroups.js";
+import { registerSpaceGroupRoutes } from "./http/spaceGroupRoutes.js";
 import { registerRolloverRoutes } from "./http/rolloverRoutes.js";
 import { registerSecuritySettingsRoutes } from "./http/securitySettingsRoutes.js";
 import { makeSendRefresh } from "./http/sendRefresh.js";
@@ -68,6 +71,7 @@ import { registerTerminalRoutes } from "./http/terminalRoutes.js";
 import { registerVoiceSpeakerGateRoutes } from "./http/voiceSpeakerGateRoutes.js";
 import { attachDeskWebSockets, type DeskWebSocketsApi } from "./http/wsUpgrade.js";
 import { withoutHeldSpaces } from "./heldSpaces.js";
+import type { MemoryServiceApi } from "./memory/service.js";
 import { createMemoryMonitor, readProcessMemoryStats } from "./memoryGuard.js";
 import {
   createMacReleaseService,
@@ -122,6 +126,8 @@ export interface DeskServerDeps {
   readonly macReleases?: MacReleaseServiceApi;
   readonly filePreview?: FilePreviewServiceApi;
   readonly masterFileIndex?: MasterFileIndexApi;
+  /** Tiered agent history. Both listeners get the same one; the local one stops it. */
+  readonly memory?: MemoryServiceApi;
   readonly reviewQueue?: ReviewQueueServiceApi;
   readonly agenda?: AgendaServiceApi;
   readonly approvals?: ApprovalService;
@@ -129,6 +135,7 @@ export interface DeskServerDeps {
   /** Both listeners get the same one of each. */
   readonly attendance?: Attendance;
   readonly inbox?: SpaceInbox;
+  readonly spaceGroups?: SpaceGroups;
   readonly decisionThreads?: DecisionThreads;
   readonly athenaIndex?: AthenaIndexServiceApi;
   readonly liveVoiceTailer?: LiveVoicePaneTailerApi;
@@ -145,7 +152,7 @@ export interface DeskServerHandle {
   readonly app: Hono;
   readonly refreshSnapshot: () => Promise<DeskSnapshot>;
   readonly refreshFeedForSpaces?: (spaceKeys: ReadonlyArray<string>) => boolean;
-  /** Sends the stored queues (agenda, review queue, approvals, attendance, inbox, decision threads) again on the current Spaces, without reading Herdr. */
+  /** Sends the stored queues (agenda, review queue, approvals, attendance, inbox, groups, decision threads) again on the current Spaces, without reading Herdr. */
   readonly publishQueues: () => void;
   readonly pushExternalSnapshot: (snap: DeskSnapshot) => void;
   readonly sweepRevokedSessions: (revokedDeviceId?: string) => void;
@@ -365,6 +372,7 @@ export function createDeskServer(
       if (stopping) return latestSnapshot;
       const snap = publish(builder.build(read, latestSnapshot));
       if (portKind === "local") {
+        if (read.herdr.online) deps.memory?.noteLiveSessions(read.herdr.paneSessionIds?.values() ?? []);
         try {
           deps.athenaIndex?.syncLiveState(liveSnapshot());
         } catch {
@@ -483,6 +491,16 @@ export function createDeskServer(
     });
   }
 
+  if (deps.memory) {
+    registerMemoryRoutes(app, {
+      portKind,
+      memory: deps.memory,
+      localUnlock,
+      isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
+        deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
+    });
+  }
+
   registerReviewQueueRoutes(app, {
     portKind,
     reviewQueue,
@@ -529,6 +547,18 @@ export function createDeskServer(
     registerInboxRoutes(app, {
       portKind,
       inbox: deps.inbox,
+      getSnapshot: liveSnapshot,
+      localUnlock,
+      isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
+        deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
+      publish: publishQueues,
+    });
+  }
+
+  if (deps.spaceGroups) {
+    registerSpaceGroupRoutes(app, {
+      portKind,
+      groups: deps.spaceGroups,
       getSnapshot: liveSnapshot,
       localUnlock,
       isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
@@ -803,6 +833,7 @@ export function createDeskServer(
         deps.licensePool?.stop();
         deps.tokenLedger30d?.stop();
         deps.athenaIndex?.stop();
+        await deps.memory?.stop();
         deps.linearRoadmap?.stop();
       }
       await promptQueue.flushPendingDrains();
