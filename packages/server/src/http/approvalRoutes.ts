@@ -8,9 +8,8 @@ import {
 } from "@desk-v2/schema";
 import type { ApprovalCaller, ApprovalResult, ApprovalService } from "../approvals/approvalService.js";
 import { isApprovalPrivateForRemote, publicWorkspaceIds, redactApprovalsForRemote } from "../remotePrivacy.js";
-import type { PortKind } from "../security/guard.js";
 import { readJsonBounded } from "./agendaRoutes.js";
-import type { LocalUnlockController } from "./deviceAuthRoutes.js";
+import { readCaller, type CallerContext } from "./callerAccess.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
 
@@ -22,30 +21,15 @@ const MAX_BODY_BYTES = 64 * 1024;
  */
 export function registerApprovalRoutes(
   app: Hono,
-  ctx: {
-    readonly portKind: PortKind;
+  ctx: CallerContext & {
     readonly approvals: ApprovalService;
     readonly getSnapshot: () => DeskSnapshot;
-    readonly localUnlock: LocalUnlockController;
-    readonly isDeviceCredentialActive: (
-      deviceId: string,
-      source: "sqlite" | "legacy_v1",
-      expectedTokenHash?: string | null
-    ) => boolean;
   }
 ): void {
-  const { portKind, approvals, getSnapshot, localUnlock, isDeviceCredentialActive } = ctx;
+  const { portKind, approvals, getSnapshot } = ctx;
 
-  /** Reads the caller once. Its answers are live: they follow a revoked device or a withdrawn unlock. */
   const callerOf = (c: Context) => {
-    const deviceId = (c.get("authDeviceId" as never) as string | null) ?? null;
-    const source = (c.get("authDeviceSource" as never) as "sqlite" | "legacy_v1" | null) ?? "sqlite";
-    const tokenHash = (c.get("authDeviceTokenHash" as never) as string | null) ?? null;
-    const unlockHash = portKind === "remote" ? localUnlock.getRequestUnlockHash(c) : null;
-    const isPaired = () =>
-      portKind === "local" || (deviceId !== null && isDeviceCredentialActive(deviceId, source, tokenHash));
-    const isUnlocked = () =>
-      portKind === "local" || (unlockHash !== null && localUnlock.isUnlockHashActive(unlockHash, deviceId));
+    const { deviceId, isPaired, isUnlocked } = readCaller(c, ctx);
     const maySee = (item: DeferredApproval): boolean =>
       isPaired() && (isUnlocked() || !isApprovalPrivateForRemote(item, publicWorkspaceIds(getSnapshot())));
     const caller: ApprovalCaller = {

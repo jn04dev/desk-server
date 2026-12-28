@@ -33,7 +33,10 @@ export interface SnapshotBuilder {
    * The parts of a snapshot that mix stored items with the live Spaces. An item whose Space is not
    * live counts as private, so held Spaces are left out here even while they are on screen.
    */
-  readonly projectQueues: (snap: DeskSnapshot) => Pick<DeskSnapshot, "reviewQueue" | "agenda" | "approvals">;
+  readonly projectQueues: (snap: DeskSnapshot) => Pick<
+    DeskSnapshot,
+    "reviewQueue" | "agenda" | "approvals" | "inbox" | "decisionThreads"
+  >;
 }
 
 export function createSnapshotBuilder(
@@ -73,6 +76,8 @@ export function createSnapshotBuilder(
       }),
       ...(deps.agenda ? { agenda: deps.agenda.getSummary({ spaces }, { compact: true }) } : {}),
       ...(deps.approvals ? { approvals: deps.approvals.getSummary() } : {}),
+      ...(deps.inbox ? { inbox: deps.inbox.getSummary() } : {}),
+      ...(deps.decisionThreads ? { decisionThreads: deps.decisionThreads.getThreads(decisions) } : {}),
     };
   };
 
@@ -158,6 +163,10 @@ export function createSnapshotBuilder(
       },
       security: ctx.securityState(),
     };
+    if (herdr.online) {
+      deps.inbox?.observe(next);
+      deps.decisionThreads?.observe(next);
+    }
     return { ...next, ...projectQueues(next) };
   };
 

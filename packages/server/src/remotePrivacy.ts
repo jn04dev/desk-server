@@ -34,6 +34,8 @@ import {
   scrubLinearError,
   scrubLinearName,
 } from "./adapters/linearRoadmapParser.js";
+import { redactDecisionThreadsForRemote } from "./decisions/redaction.js";
+import { redactInboxForRemote } from "./inbox/redaction.js";
 import { hideCredentials, isLocalRecord, summarizePlainEnglish } from "./privacy.js";
 
 export const REMOTE_REDACTED_PRIVATE_SPACE_LABEL = "Private Space";
@@ -58,6 +60,26 @@ export const REMOTE_ARTIFACT_UNAVAILABLE_ERROR = "Artifact content is unavailabl
 export function isSpacePrivateForRemote(space: Space | null | undefined): boolean {
   if (!space) return true;
   return space.local || space.panes.some((p) => p.local);
+}
+
+/** The live Spaces of a decision: the one it names, and the one of the agent that asked, a retired one included. */
+const spacesOfDecision = (decision: DecisionCard, spaces: ReadonlyArray<Space>): ReadonlyArray<Space> =>
+  spaces.filter((s) => s.spaceKey === decision.spaceKey || s.panes.some((p) => p.paneId === decision.paneId));
+
+/**
+ * The card itself, for seeing and for answering: private by its own mark or by one of its Spaces. A decision
+ * of a closed Space stays visible and can be answered (Jake, 2026-12-27).
+ */
+export function isDecisionCardPrivateForRemote(decision: DecisionCard, spaces: ReadonlyArray<Space>): boolean {
+  return isLocalRecord(decision) || spacesOfDecision(decision, spaces).some(isSpacePrivateForRemote);
+}
+
+/**
+ * The facts, messages and draft of a decision. Stricter than the card: when no live Space has the decision,
+ * nobody can tell any more, so they count as private.
+ */
+export function isDecisionThreadPrivateForRemote(decision: DecisionCard, spaces: ReadonlyArray<Space>): boolean {
+  return isDecisionCardPrivateForRemote(decision, spaces) || spacesOfDecision(decision, spaces).length === 0;
 }
 
 function buildSafeRemoteSummary(space: Space, safeFeed: ReadonlyArray<FeedItem>, openDecisions: number): string {
@@ -473,11 +495,12 @@ export function redactSnapshotForRemote(
     }
   }
 
+  // Not `publicWorkspaceIds`: Spaces held after a failed read stay on screen, and so does their place in the inbox.
+  const shownWorkspaceIds = new Set(snap.spaces.map((s) => s.workspaceId).filter((id) => !privateWorkspaceIds.has(id)));
+
   const redactedDecisions: DecisionCard[] = allowLocalSpaces
     ? [...snap.decisions]
-    : snap.decisions.map((d) =>
-        isLocalRecord(d) || localSpaceKeys.has(d.spaceKey) ? buildRedactedDecision(d) : d
-      );
+    : snap.decisions.map((d) => (isDecisionCardPrivateForRemote(d, snap.spaces) ? buildRedactedDecision(d) : d));
 
   const redactedPermissions: PermissionPrompt[] = allowLocalSpaces
     ? [...snap.permissions]
@@ -591,6 +614,18 @@ export function redactSnapshotForRemote(
       : {}),
     ...(snap.approvals !== undefined
       ? { approvals: redactApprovalsForRemote(snap.approvals, publicWorkspaceIds(snap), allowLocalSpaces) }
+      : {}),
+    ...(snap.inbox !== undefined
+      ? { inbox: redactInboxForRemote(snap.inbox, shownWorkspaceIds, allowLocalSpaces) }
+      : {}),
+    ...(snap.decisionThreads !== undefined
+      ? {
+          decisionThreads: redactDecisionThreadsForRemote(
+            snap.decisionThreads,
+            new Set(snap.decisions.filter((d) => !isDecisionThreadPrivateForRemote(d, snap.spaces)).map((d) => d.id)),
+            allowLocalSpaces
+          ),
+        }
       : {}),
     ...(snap.security !== undefined
       ? {

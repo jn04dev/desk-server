@@ -14,7 +14,7 @@ import type {
   Space,
 } from "@desk-v2/schema";
 import { isLocalRecord, refuseControlChars, sanitizeForDisplay } from "../privacy.js";
-import { isSpacePrivateForRemote } from "../remotePrivacy.js";
+import { isDecisionCardPrivateForRemote, isSpacePrivateForRemote } from "../remotePrivacy.js";
 import { isDenylistedPreviewPath, normalizePreviewInputPath } from "./filePreview.js";
 import { extractNamesJakeLinearItems } from "./linearWatcher.js";
 import type { AgendaServiceApi } from "./agendaService.js";
@@ -622,7 +622,7 @@ export function createReviewQueueService(opts: {
       const updatedAt = Number.isFinite(parsedSince)
         ? new Date(parsedSince).toISOString()
         : new Date(nowMs).toISOString();
-      const isPrivate = Boolean(isLocalRecord(dec) || (ownerSpace && isSpacePrivateForRemote(ownerSpace)));
+      const isPrivate = isDecisionCardPrivateForRemote(dec, ctx.spaces);
       itemFingerprints.set(id, sha12(`${dec.since ?? ""}:${dec.question || dec.text}`));
       autoItems.push({
         id,

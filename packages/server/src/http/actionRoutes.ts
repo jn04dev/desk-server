@@ -3,8 +3,7 @@ import type { Context, Hono } from "hono";
 import { DecideRequest, SendPromptRequest, type DeskSnapshot } from "@desk-v2/schema";
 import type { AskJakeAdapterApi } from "../adapters/askJake.js";
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
-import { isLocalRecord } from "../privacy.js";
-import { isSpacePrivateForRemote } from "../remotePrivacy.js";
+import { isDecisionCardPrivateForRemote, isSpacePrivateForRemote } from "../remotePrivacy.js";
 import type { PortKind } from "../security/guard.js";
 import type { LocalUnlockController } from "./deviceAuthRoutes.js";
 
@@ -81,11 +80,7 @@ export function registerActionRoutes(
     if (portKind === "remote") {
       const snapshot = getSnapshot();
       const dec = snapshot.decisions.find((d) => d.id === decoded.right.decisionId);
-      const ownerSpace = dec ? snapshot.spaces.find((s) => s.spaceKey === dec.spaceKey) : null;
-      const isPrivDecision =
-        !dec ||
-        isLocalRecord(dec) ||
-        Boolean(ownerSpace && (ownerSpace.local || ownerSpace.panes.some((p) => p.local)));
+      const isPrivDecision = !dec || isDecisionCardPrivateForRemote(dec, snapshot.spaces);
       const localUnlocked = localUnlock.isRequestLocalUnlocked(c);
       if (!dec || (isPrivDecision && !localUnlocked)) {
         return c.json(

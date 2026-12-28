@@ -9,6 +9,7 @@ import {
   type VoicePendingConfirm,
 } from "@desk-v2/schema";
 import { hideCredentials, isLocalRecord, refuseControlChars, sanitizeForDisplay, stripAnsi } from "../privacy.js";
+import { isDecisionCardPrivateForRemote } from "../remotePrivacy.js";
 import type { EventStoreApi } from "../store/sqlite.js";
 import type { VoiceEngine, VoiceEngineStats } from "./engines.js";
 
@@ -266,7 +267,7 @@ export function openDecisionsForVoiceModel(
   return snap.decisions
     .filter((d: DecisionCard) => d.status === "open")
     .map((d) => {
-      if (isCloud && isLocalRecord(d)) {
+      if (isCloud && isDecisionCardPrivateForRemote(d, snap.spaces)) {
         return {
           id: d.id,
           space: d.space,
@@ -445,11 +446,7 @@ export function createVoiceConfirmationBook(opts: {
       const snap = opts.getSnapshot();
       const rec = snap.decisions.find((d) => d.id === decisionId && d.status === "open");
       if (!rec) return { ok: false, error: `decision ${decisionId} is not open` };
-      const ownerSpace = snap.spaces.find((s) => s.spaceKey === rec.spaceKey);
-      if (
-        blockLocal &&
-        (isLocalRecord(rec) || Boolean(ownerSpace && (ownerSpace.local || ownerSpace.panes.some((p) => p.local))))
-      ) {
+      if (blockLocal && isDecisionCardPrivateForRemote(rec, snap.spaces)) {
         return { ok: false, error: "Private local decisions can only be answered on the local Mac" };
       }
       if (yes && !rec.yesDefault) {
