@@ -6,6 +6,7 @@ Backend daemon and schema package for orchestrating terminal-based AI coding age
 
 - **Effect-based Node.js backend (`@desk-v2/server`, `@desk-v2/schema`)**: Strongly typed HTTP and WebSocket API backed by SQLite state storage and schema-validated snapshots.
 - **Herdr terminal bridge**: Discovers live workspaces, tabs, and agent panes (`agy`, `claude`, `codex`), streams live terminal output, routes chat prompts and permission approvals, and supports one-tap workspace rollover.
+- **Tiered agent memory**: Searches past Claude Code, Codex and Antigravity sessions and keeps Zstd copies on a drive you choose. Off until you turn it on. See [docs/MEMORY.md](docs/MEMORY.md).
 - **Deferred Approvals Queue**: Cancels a command prompt nobody answers within 5 minutes, keeps the exact command for a later one-tap approval, and lets the Space go on. See [docs/APPROVALS.md](docs/APPROVALS.md).
 - **Space inbox, calendar and decision threads**: Settle a finished Space out of the inbox without closing it, keep a calendar of the work, and talk with an agent about an open decision before answering it. See [docs/SPACE-INBOX.md](docs/SPACE-INBOX.md).
 - **Space groups**: Named groups in the left rail. Desk and agents sort new Spaces into them (`bin/desk-group`), and a choice that a person made always wins. See [docs/SPACE-GROUPS.md](docs/SPACE-GROUPS.md).
