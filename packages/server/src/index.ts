@@ -28,6 +28,8 @@ import { startVaultBackupTimer } from "./adapters/vaultBackup.js";
 import { startApprovals } from "./approvals/startApprovals.js";
 import { createAthenaIndexService } from "./athena/service.js";
 import { startDecisionThreads } from "./decisions/startDecisionThreads.js";
+import { createSpaceGroups } from "./groups/spaceGroups.js";
+import { DEFAULT_SPACE_GROUPS_CONFIG } from "./groups/spaceGroupsConfig.js";
 import { createSpaceInbox } from "./inbox/spaceInbox.js";
 import { createDeskServer, type DeskServerHandle } from "./app.js";
 import { createCompletionWatcher } from "./events/completionWatcher.js";
@@ -105,6 +107,7 @@ export * from "./adapters/checklist.js";
 export * from "./approvals/index.js";
 export * from "./decisions/index.js";
 export * from "./inbox/index.js";
+export * from "./groups/index.js";
 export * from "./athena/queryPlanner.js";
 export * from "./athena/service.js";
 export * from "./http/adminPage.js";
@@ -282,6 +285,10 @@ export async function startDeskV2(
     findAgendaItem: ({ workspaceId }) =>
       agenda.getSummary({ spaces: [] }).items.find((i) => i.kind === "objective" && i.spaceId === workspaceId)?.id ?? null,
   });
+  const spaceGroups = createSpaceGroups({
+    db: store.db ?? null,
+    config: cfg.spaceGroups ?? DEFAULT_SPACE_GROUPS_CONFIG,
+  });
   const decisionThreads = startDecisionThreads({
     cfg,
     herdr,
@@ -455,6 +462,7 @@ export async function startDeskV2(
       approvals,
       autoDeferral,
       inbox,
+      spaceGroups,
       decisionThreads,
       athenaIndex,
       linearRoadmap,
@@ -549,6 +557,7 @@ export async function startDeskV2(
         agenda,
         approvals,
         inbox,
+        spaceGroups,
         decisionThreads,
         linearRoadmap,
         linearWrite,
