@@ -10,6 +10,7 @@ import {
 } from "@desk-v2/schema";
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
 import { MAX_SNAPSHOT_AGE_MS } from "../adapters/herdrTerminal.js";
+import type { PaneViewer } from "../backend/livePanes.js";
 import { isSpacePrivateForRemote, redactTerminalForRemote } from "../remotePrivacy.js";
 import type { DeviceLookup, PortKind, SecurityGuardApi } from "../security/guard.js";
 import type { LocalUnlockController } from "./deviceAuthRoutes.js";
@@ -21,6 +22,7 @@ import {
 } from "./terminalLineDiff.js";
 import { checkRemoteTerminalInputPolicy, PANE_ID_RE } from "./terminalRoutes.js";
 import type { WsLiveCheck } from "../security/wsLiveCheck.js";
+import { createTerminalControl, isTerminalControlType, type TerminalControl } from "./terminalControl.js";
 
 export const MAX_TERMINAL_WS = 8;
 export const TERMINAL_WS_ACTIVE_POLL_MS = 80;
@@ -28,6 +30,10 @@ export const TERMINAL_WS_IDLE_POLL_MS = 300;
 export const TERMINAL_WS_ACTIVE_WINDOW_MS = 1_500;
 export const TERMINAL_WS_POST_INPUT_ECHO_MS = 40;
 export const TERMINAL_WS_POST_INPUT_REFRESH_MS = 500;
+/** With a live stream the screen is read when it changes, at most this often. */
+export const TERMINAL_WS_STREAM_READ_GAP_MS = 40;
+/** And this often without a change: a stream does not show what lies outside its frame. */
+export const TERMINAL_WS_STREAM_SAFETY_READ_MS = 1_000;
 
 export interface TerminalClientMeta {
   readonly deviceId: string | null;
@@ -181,6 +187,13 @@ export async function handleTerminalWsUpgrade(args: {
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let postInputEchoTimer: ReturnType<typeof setTimeout> | null = null;
     let postInputRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+    let viewer: PaneViewer | undefined;
+    let control: TerminalControl | undefined;
+    /** The stream reported a change that no read has shown to this client yet. */
+    let changePending = false;
+    let lastReadAtMs = 0;
+    /** The client is slow. Changes then wait for the next poll, so they do not count as many dropped frames. */
+    let backedUp = false;
 
     const clearTimers = () => {
       if (pollTimer) {
@@ -197,6 +210,7 @@ export async function handleTerminalWsUpgrade(args: {
       if (closed) return;
       closed = true;
       clearTimers();
+      viewer?.leave();
       terminalClients.delete(ws);
       if (ws.readyState <= WebSocket.OPEN) {
         try {
@@ -211,6 +225,7 @@ export async function handleTerminalWsUpgrade(args: {
       if (closed) return;
       closed = true;
       clearTimers();
+      viewer?.leave();
       terminalClients.delete(ws);
       console.warn(`[desk-server ws] terminating stalled ${portKind} terminal client ${paneId} (${reason})`);
       try {
@@ -262,6 +277,8 @@ export async function handleTerminalWsUpgrade(args: {
       }, delayMs);
       pollTimer.unref?.();
     };
+
+    const readSoon = () => scheduleNextPoll(Math.max(0, lastReadAtMs + TERMINAL_WS_STREAM_READ_GAP_MS - clock()));
 
     const checkBackpressure = (mustSendFull: boolean): "ok" | "dropped" | "terminated" => {
       const socketBuffered = sock.writableLength;
@@ -319,13 +336,26 @@ export async function handleTerminalWsUpgrade(args: {
         return;
       }
 
+      const liveSocket = viewer?.liveSocket() ?? null;
+      if (fromPoll && liveSocket && !mustSendFull && !changePending) {
+        // Nothing to read, but the checks above still have to run often.
+        const quietMs = clock() - lastReadAtMs;
+        if (quietMs < TERMINAL_WS_STREAM_SAFETY_READ_MS) {
+          scheduleNextPoll(TERMINAL_WS_IDLE_POLL_MS);
+          return;
+        }
+      }
+
       inFlight = true;
+      changePending = false;
+      lastReadAtMs = clock();
       let outputChanged = false;
       let backpressured = false;
+      let shown = false;
       const wasInitial = !hasSentInitialFrame;
 
       try {
-        const rawRes = await Effect.runPromise(herdr.readPaneTerminal(paneId, { format, source, lines }));
+        const rawRes = await Effect.runPromise(herdr.readPaneTerminal(paneId, { format, source, lines, liveSocket }));
         if (closed || ws.readyState !== WebSocket.OPEN) return;
         const ended = liveCheck();
         if (ended) {
@@ -357,6 +387,7 @@ export async function handleTerminalWsUpgrade(args: {
 
         // Fast idle short-circuit before ANSI normalization or line-diff computation
         if (!mustSendFull && lastRawLines !== null && res.lines === lastRawLines) {
+          shown = true;
           return;
         }
 
@@ -406,6 +437,7 @@ export async function handleTerminalWsUpgrade(args: {
           });
           if (built.kind === "unchanged") {
             lastRawLines = res.lines;
+            shown = true;
             return;
           }
           const bp = checkBackpressure(mustSendFull);
@@ -425,13 +457,19 @@ export async function handleTerminalWsUpgrade(args: {
           }
           ws.send(Buffer.from(built.json, "utf8"), { binary: false });
         }
+        shown = true;
       } catch {
         // ignore transient poll errors
       } finally {
         inFlight = false;
+        backedUp = backpressured;
+        const changedMeanwhile = changePending;
+        if (!shown) changePending = true;
         if (forceQueuedWhileInFlight && !closed && ws.readyState === WebSocket.OPEN) {
           forceQueuedWhileInFlight = false;
           void pushFrame(true, fromPoll);
+        } else if (changedMeanwhile && !backedUp) {
+          readSoon();
         } else if ((fromPoll || !pollTimer) && !closed && ws.readyState === WebSocket.OPEN) {
           const delayMs = computeNextTerminalPollDelayMs({
             nowMs: clock(),
@@ -453,6 +491,20 @@ export async function handleTerminalWsUpgrade(args: {
       }, TERMINAL_WS_POST_INPUT_REFRESH_MS);
       postInputRefreshTimer.unref();
     };
+
+    viewer = herdr.livePanes?.join(paneId, {
+      onChange: () => {
+        changePending = true;
+        if (!inFlight && !backedUp) readSoon();
+      },
+      onControl: (reason) => control?.tell(reason),
+    });
+    if (viewer) {
+      const send = (message: object) => {
+        if (!closed && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+      };
+      control = createTerminalControl({ paneId, viewer, send });
+    }
 
     void pushFrame(true, true);
 
@@ -486,6 +538,14 @@ export async function handleTerminalWsUpgrade(args: {
       }
       if (msg.type === "refresh" || msg.type === "resync") {
         void pushFrame(true, false);
+        return;
+      }
+      if (isTerminalControlType(msg.type)) {
+        const refusal =
+          portKind === "remote"
+            ? checkRemoteTerminalInputPolicy(findPaneOwner(paneId), paneId, undefined, undefined, deskWorkspaceLabel)
+            : null;
+        control?.handle(msg, refusal);
         return;
       }
       if (msg.type === "input") {

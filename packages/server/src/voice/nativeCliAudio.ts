@@ -139,10 +139,11 @@ export function defaultExec(
 
 /** The backend a voice call uses: `voice.nativeCli.herdrBin`, which is `paths.herdrBin` unless the config says otherwise. */
 export function voiceBackend(
-  nativeCfg: Pick<NativeCliVoiceConfig, "herdrBin">,
+  nativeCfg: Pick<NativeCliVoiceConfig, "herdrBin" | "herdrSession">,
   execFile: NativeCliExecDeps["execFile"]
 ): SessionBackend {
-  return createHerdrBackend({ herdrBin: nativeCfg.herdrBin, exec: execFile ?? defaultExec });
+  const { herdrBin, herdrSession } = nativeCfg;
+  return createHerdrBackend({ herdrBin, session: herdrSession, exec: execFile ?? defaultExec });
 }
 
 export function defaultAccessExecutable(file: string): boolean {

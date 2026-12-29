@@ -1,6 +1,6 @@
 # Backend: Herdr, agents and startup
 
-Desk Server does not own terminals. A backend does, and today that is always [Herdr](https://herdr.dev). Everything Desk asks of it goes through one interface, `SessionBackend` in `packages/server/src/backend/sessionBackend.ts`. No other code runs the `herdr` command on this Mac. (Fleet telemetry asks Herdr on *other* machines over SSH, which is not part of this.)
+Desk Server does not own terminals. A backend does, and today that is always [Herdr](https://herdr.dev). Everything Desk asks of it goes through one interface, `SessionBackend` in `packages/server/src/backend/sessionBackend.ts`. No code outside `packages/server/src/backend/` runs the `herdr` command on this Mac. (Fleet telemetry asks Herdr on *other* machines over SSH, which is not part of this.)
 
 ## Which Herdr
 
@@ -9,15 +9,63 @@ Desk Server does not own terminals. A backend does, and today that is always [He
 | Value | Meaning |
 | --- | --- |
 | `external` (default) | The user's own Herdr |
-| `embedded` | The Herdr inside Desk.app |
+| `embedded` | The Herdr inside Desk.app, which Desk Server starts and keeps running |
 
-A missing key means `external`, and any other value stops the start with an error. No environment variable or command line option sets it, so a restart never switches it silently. For now the mode is only stored and reported: both values use the `herdr` at `paths.herdrBin`.
+Any other value stops the start with an error. No environment variable or command line option sets it, so a restart never switches it silently. A missing key means the mode this state folder used last, or `external` when there was none.
 
-`paths.herdrBin` (or `DESK_HERDR_BIN`) is where the command is. Voice uses the same one, unless `voice.nativeCli.herdrBin` names another.
+`paths.herdrBin` (or `DESK_HERDR_BIN`) is where the command is. Voice uses the same one, unless `voice.nativeCli.herdrBin` names another. In embedded mode voice always uses the embedded one.
+
+## Embedded Herdr
+
+Desk Server runs `herdr --session desk-embedded server` as its own process, apart from Desk Server. The user's default session is never used. A state folder other than `~/.desk-v2` gets a session name of its own.
+
+Everything about it is in `embedded-herdr/` in the state folder:
+
+| File | What it is |
+| --- | --- |
+| `backend.json` | `mode`, `pid`, `startTime`, `socket`, `session` and `version` of the running Herdr |
+| `config.toml` | Herdr's settings, written at every start |
+| `settings.json` | What the user chose in Desk |
+| `bin/herdr-<version>` | A copy of the running version's command |
+| `herdr.log` | What Herdr prints |
+
+- **Restart of Desk Server:** Herdr and the agents keep running. The next server finds them again and starts nothing.
+- **Crash of Herdr:** Desk starts it again after 1 second, then 2, 4, 8 and 16. After six starts without a run of a minute it gives up until the next refresh (below) or restart. Herdr then resumes the agents whose conversation it knows, which needs the agent hooks (below). It saves its state 5 seconds after a change, so what changed just before a crash can be lost.
+- **Herdr is alive but silent:** Desk reports it and does nothing. It never ends a Herdr process, because agents may still work in it.
+- **New version in Desk.app:** the old Herdr runs on, and Desk talks to it with the copied command. It is replaced when it ends.
+
+`GET /api/health` has `embeddedHerdr` with `state` (`starting`, `running`, `backing_off`, `unresponsive`, `failed`), both versions, `restartNeeded`, `restarts`, `adopted` and `error`.
+
+Herdr does not look for new versions of itself. It may fetch new rules for telling what an agent is doing; `PATCH /api/settings/backend` with `{"detectionRuleUpdates": false}` turns that off, on this Mac only.
+
+## Live terminals
+
+`/api/terminal/:paneId/ws` follows Herdr's own terminal stream (`herdr terminal session observe` or `control`), one per pane for all viewers. The stream only says that the screen changed. The screen itself is still read as text, so credentials are removed and private Spaces stay private. With a Herdr that speaks another protocol, or while a stream is down, Desk polls as before.
+
+By default a viewer never changes the size of the terminal. An app that wants to sends:
+
+| Message | Meaning |
+| --- | --- |
+| `{"type": "control", "cols": 120, "rows": 40}` | Set the size, or wait while another viewer has control. `"takeover": true` takes it |
+| `{"type": "resize", "cols": 100, "rows": 40}` | A new size |
+| `{"type": "release_control"}` | Give control up |
+
+The answer, also after every change, is `control_state` with `role` (`controller`, `waiting`, `observer`), `generation`, `cols`, `rows`, `streaming` and sometimes a `reason`. When the controller leaves, the first waiting viewer gets control. When a program outside Desk takes the terminal, nobody does until a viewer asks again. Control is only about the size: every viewer that may type can still type. A remote device can only set the size of a pane it may type into.
+
+## Refresh after sleep
+
+`POST /api/system/refresh` looks at Herdr now instead of at the next try, and answers with `herdrOnline` and `refreshedAt`. Calls at the same time share one look. It gives a Herdr that failed new starts at most every 30 seconds.
+
+## Agent hooks
+
+Herdr can only resume a conversation when its hook is in the settings of Claude Code or Codex. Desk never installs it by itself, and offers this on this Mac only:
+
+1. `GET /api/system/agent-hooks/claude` (or `codex`) shows every file with its full path and the changed lines, without credentials. It runs Herdr's installer on a private copy and changes nothing.
+2. `POST /api/system/agent-hooks/claude/install` with `{"consent": true, "previewId": "..."}` makes that change. Status 409 means the files are no longer as shown.
 
 ## Helper scripts are optional
 
-If one of these scripts is in `paths.ffBinDir` or on `PATH`, Desk uses it. If not, Desk does the same through Herdr itself:
+In external mode, if one of these scripts is in `paths.ffBinDir` or on `PATH`, Desk uses it. In embedded mode Desk never does, because they would act on the user's own Herdr. If not, Desk does the same through Herdr itself:
 
 | Script | Without it |
 | --- | --- |

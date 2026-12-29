@@ -78,7 +78,7 @@ export function makeHerdrSpaceLifecycle(ctx: {
 }) {
   const { backend, seatsDir, privacy, store, isFixture, onFixtureReorder } = ctx;
   const discovery = ctx.agentDiscovery ?? createAgentDiscovery();
-  const launcher = { ffBinDir: ctx.ffBinDir, pathEnv: ctx.launcherPathEnv };
+  const launcher = { mode: backend.mode, ffBinDir: ctx.ffBinDir, pathEnv: ctx.launcherPathEnv };
   const findOrderBin = () => ctx.herdrOrderBin ?? resolveLauncher("ff-herdr-order", launcher);
 
   /** Puts an agent in the new Space, with `ff-neon-lead` when that is chosen and otherwise through the backend. */

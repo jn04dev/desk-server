@@ -608,7 +608,11 @@ export function makeRolloverAdapter(opts: {
             try: async (): Promise<RolloverResponse> => {
               const bin =
                 opts.handoverBin ??
-                resolveLauncher("ff-neon-handover", { ffBinDir: opts.ffBinDir, pathEnv: opts.launcherPathEnv });
+                resolveLauncher("ff-neon-handover", {
+                  mode: backend.mode,
+                  ffBinDir: opts.ffBinDir,
+                  pathEnv: opts.launcherPathEnv,
+                });
               if (!bin) {
                 const { workspaceId, paneId } = req;
                 const { output, ...taken } = await rolloverDirectly(

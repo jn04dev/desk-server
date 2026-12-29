@@ -4,6 +4,7 @@ import type { BackendMode } from "@desk-v2/schema";
 import { parseAgentGetInfo, parseAgentListEntries } from "../adapters/herdrAgentInfo.js";
 import { herdrCall, herdrRequest } from "./herdrSocket.js";
 import type { NewPane, RawSessionSnapshot, SessionBackend } from "./sessionBackend.js";
+import { openTerminalStream } from "./terminalStream.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -50,22 +51,46 @@ function workspaceIdOf(reply: CreateReply | null, stdout: string): string {
   );
 }
 
+export interface HerdrServerStatus {
+  /** "" when Herdr is not running, or when another session than the wanted one answered. */
+  readonly socket: string;
+  readonly version: string | null;
+  /** The command and the server speak the same private protocol, which the terminal stream needs. */
+  readonly compatible: boolean;
+}
+
+/** Throws when the text is not a status. */
+export function parseServerStatus(stdout: string, session?: string): HerdrServerStatus {
+  const raw = JSON.parse(stdout) as Partial<Record<"running" | "socket" | "session" | "version" | "compatible", unknown>>;
+  const wanted = session === undefined || raw.session === session;
+  return {
+    socket: raw.running === true && typeof raw.socket === "string" && wanted ? raw.socket : "",
+    version: typeof raw.version === "string" ? raw.version : null,
+    compatible: raw.compatible === true,
+  };
+}
+
 /** `SessionBackend` over the `herdr` command, and over its socket for what the command cannot do. */
 export function createHerdrBackend(
-  opts: { readonly herdrBin?: string; readonly mode?: BackendMode; readonly exec?: BackendExec } = {}
+  opts: {
+    /** A function is asked before each command: an embedded Herdr may need an older command than the bundled one. */
+    readonly herdrBin?: string | (() => string);
+    readonly mode?: BackendMode;
+    /** Only this named session is used. Herdr ranks the option above every inherited variable. */
+    readonly session?: string;
+    readonly exec?: BackendExec;
+  } = {}
 ): SessionBackend {
-  const herdrBin = opts.herdrBin ?? "herdr";
+  const { herdrBin = "herdr", session } = opts;
+  const bin = () => (typeof herdrBin === "function" ? herdrBin() : herdrBin);
+  const sessionArgs = session ? ["--session", session] : [];
   const exec = opts.exec ?? defaultExec;
   const run = async (args: ReadonlyArray<string>, options: Parameters<BackendExec>[2]): Promise<string> =>
-    (await exec(herdrBin, args, options)).stdout;
+    (await exec(bin(), [...sessionArgs, ...args], options)).stdout;
 
-  const findSocket = () =>
-    run(["status", "server", "--json"], { timeout: 3000 })
-      .then((stdout) => {
-        const status = JSON.parse(stdout) as { running?: boolean; socket?: string };
-        return status.running && status.socket ? status.socket : "";
-      })
-      .catch(() => "");
+  const readStatus = async (): Promise<HerdrServerStatus> =>
+    parseServerStatus(await run(["status", "server", "--json"], { timeout: 3000 }), session);
+  const findSocket = () => readStatus().then((status) => status.socket, () => "");
 
   return {
     mode: opts.mode ?? "external",
@@ -105,6 +130,23 @@ export function createHerdrBackend(
       const args = ["pane", "read", paneId, "--source", source, "--format", format];
       if (lines !== undefined) args.push("--lines", String(lines));
       return run(args, { timeout: timeoutMs, ...(maxBuffer !== undefined ? { maxBuffer } : {}) });
+    },
+    streamSupport: () =>
+      readStatus().then(
+        ({ socket, compatible }) =>
+          !socket
+            ? { ok: false, reason: "Herdr is not running" }
+            : compatible
+              ? { ok: true, socketPath: socket }
+              : { ok: false, reason: "this Herdr speaks another stream protocol" },
+        () => ({ ok: false, reason: "Herdr gave no status" })
+      ),
+    attach: (paneId, options, handlers) => openTerminalStream(bin(), sessionArgs, paneId, options, handlers),
+    async readPaneOverSocket(socketPath, paneId, { source, format, lines, timeoutMs }) {
+      const params = { pane_id: paneId, source, format, ...(lines !== undefined ? { lines } : {}) };
+      const text = (await herdrCall(socketPath, "pane.read", params, timeoutMs)).result?.read?.text;
+      if (typeof text !== "string") throw new Error("herdr pane.read returned unexpected shape");
+      return text;
     },
     async sendText(paneId, text) {
       await run(["pane", "send-text", paneId, text], { timeout: 6000 });

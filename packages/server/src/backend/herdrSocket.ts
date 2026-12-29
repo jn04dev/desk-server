@@ -3,7 +3,11 @@ import net from "node:net";
 const MAX_LINE_CHARS = 1_000_000;
 
 export interface HerdrReply {
-  readonly result?: { readonly type?: string; readonly agent?: { readonly agent_status?: string } };
+  readonly result?: {
+    readonly type?: string;
+    readonly agent?: { readonly agent_status?: string };
+    readonly read?: { readonly text?: string };
+  };
   readonly error?: { readonly code?: string; readonly message?: string };
 }
 
@@ -38,25 +42,40 @@ export function herdrRequest(
   return socket;
 }
 
-/** One request with one answer, for the few actions the `herdr` command line does not offer. */
-export function herdrCall(socketPath: string, method: string, params: unknown, timeoutMs = 5000): Promise<void> {
+/** One request with one answer, for what the `herdr` command line does not offer or is too slow for. */
+export function herdrCall(socketPath: string, method: string, params: unknown, timeoutMs = 5000): Promise<HerdrReply> {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const settle = (error?: string) => {
+    const settle = (reply: HerdrReply | null, error?: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       socket.destroy();
-      if (error) reject(new Error(`herdr ${method} failed: ${error}`));
-      else resolve();
+      if (reply) resolve(reply);
+      else reject(new Error(`herdr ${method} failed: ${error}`));
     };
-    const timer = setTimeout(() => settle("timed out"), timeoutMs);
+    const timer = setTimeout(() => settle(null, "timed out"), timeoutMs);
     const socket = herdrRequest(
       socketPath,
       method,
       params,
-      (reply) => settle(reply.error ? reply.error.message ?? reply.error.code ?? "unknown error" : undefined),
-      () => settle("connection closed without an answer")
+      (reply) =>
+        reply.error ? settle(null, reply.error.message ?? reply.error.code ?? "unknown error") : settle(reply),
+      () => settle(null, "connection closed without an answer")
     );
+  });
+}
+
+/** Whether anything listens on the socket. */
+export function socketAnswers(socketPath: string, timeoutMs = 2000): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.connect(socketPath);
+    const settle = (answers: boolean) => {
+      socket.destroy();
+      resolve(answers);
+    };
+    socket.setTimeout(timeoutMs, () => settle(false));
+    socket.once("connect", () => settle(true));
+    socket.once("error", () => settle(false));
   });
 }

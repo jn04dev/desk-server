@@ -29,6 +29,7 @@ import {
   type SpaceGroupsConfig,
   type VoiceConfig,
 } from "@desk-v2/server";
+import type { BackendControl } from "../../packages/server/src/http/backendRoutes.js";
 
 export type Cleanup = Array<() => Promise<void> | void>;
 
@@ -51,7 +52,7 @@ export async function until(check: () => boolean, timeoutMs = 3000): Promise<boo
 }
 
 /** Both listeners over the real Herdr adapter, wired as in index.ts, with a stand-in `herdr` that can fail. */
-export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; down?: boolean; spaceGroups?: SpaceGroupsConfig; backend?: SessionBackend } = {}) {
+export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; down?: boolean; spaceGroups?: SpaceGroupsConfig; backend?: SessionBackend; backendControl?: BackendControl } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-over-herdr-"));
   cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = (name: string) => path.join(dir, name);
@@ -62,10 +63,10 @@ export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; d
   fs.mkdirSync(file("feeds"));
 
   /** ALPHA with one agent, and beside it the idle Spaces of `others`, as `w2A`, `w3A` and so on. */
-  const writeFleet = (o: { status?: string; cwd?: string; others?: ReadonlyArray<{ label: string; cwd?: string }> } = {}) => {
+  const writeFleet = (o: { status?: string; cwd?: string; others?: ReadonlyArray<{ label: string; cwd?: string; shell?: boolean }> } = {}) => {
     const others = (o.others ?? []).map((other, i) => {
       const id = `w${i + 2}A`;
-      const agent = { pane_id: `${id}:p1`, workspace_id: id, agent: "claude", agent_status: "idle" };
+      const agent = { pane_id: `${id}:p1`, workspace_id: id, ...(other.shell ? {} : { agent: "claude", agent_status: "idle" }) };
       return {
         workspace: { workspace_id: id, number: i + 2, label: other.label, focused: false, tab_count: 1 },
         tab: { tab_id: `${id}:t1`, workspace_id: id },
@@ -82,7 +83,7 @@ export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; d
             workspaces: [{ workspace_id: "w1A", number: 1, label: "ALPHA", focused: true, tab_count: 1 }, ...others.map((x) => x.workspace)],
             tabs: [{ tab_id: "w1A:t1", workspace_id: "w1A" }, ...others.map((x) => x.tab)],
             panes: [{ ...pane, tab_id: "w1A:t1", title: "Alpha lead", cwd: o.cwd ?? cwd, focused: true }, ...others.map((x) => x.pane)],
-            agents: [pane, ...others.map((x) => x.agent)],
+            agents: [pane, ...others.map((x) => x.agent).filter((agent) => agent.agent)],
           },
         },
       })
@@ -152,7 +153,7 @@ esac
     herdr,
     askJake,
   });
-  const deps = { cfg, guard, store, herdr, askJake, rollover, voice, agenda, reviewQueue, attendance, inbox, spaceGroups, decisionThreads, fleetRefresh, spaceState, promptQueue };
+  const deps = { cfg, guard, store, herdr, askJake, rollover, voice, agenda, reviewQueue, attendance, inbox, spaceGroups, decisionThreads, fleetRefresh, spaceState, promptQueue, backendControl: opts.backendControl };
   local = createDeskServer(
     { ...deps, onSnapshot: (s) => remote.pushExternalSnapshot(s) },
     { portKind: "local", pollMs: 0, wsHeartbeatMs: 0 }

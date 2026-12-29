@@ -41,6 +41,7 @@ import { registerArtifactRoutes } from "./http/artifactRoutes.js";
 import { registerAthenaRoutes } from "./http/athenaRoutes.js";
 import { registerAttendanceRoutes } from "./http/attendanceRoutes.js";
 import { registerAuditRoutes } from "./http/auditRoutes.js";
+import type { BackendControl } from "./http/backendRoutes.js";
 import { registerAuthHandshakeRoutes } from "./http/authHandshakeRoutes.js";
 import type { CompletionWatcherApi } from "./events/completionWatcher.js";
 import { registerCompletionRoutes } from "./http/completionRoutes.js";
@@ -103,6 +104,7 @@ export interface DeskServerDeps {
   readonly cfg: DeskConfig;
   /** Both listeners get the same one. */
   readonly identity?: ServerIdentity;
+  readonly backendControl?: BackendControl;
   readonly guard: SecurityGuardApi;
   readonly store: EventStoreApi;
   readonly deviceLookup?: DeviceLookup;
@@ -617,6 +619,8 @@ export function createDeskServer(
     getSnapshot: liveSnapshot,
     refreshSnapshot,
     triggerRefresh,
+    control: deps.backendControl,
+    refreshFromNow: () => fleetRefresh.refreshFromNow(refreshJob),
   });
 
   app.get("/api/snapshot", async (c) => {

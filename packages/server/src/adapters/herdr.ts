@@ -29,6 +29,7 @@ import type { VisibleHookPrompt } from "../approvals/autoDeferral.js";
 import type { AgentDiscovery } from "../backend/agentDiscovery.js";
 import type { LaunchTiming } from "../backend/agentLaunch.js";
 import { createHerdrBackend } from "../backend/herdrBackend.js";
+import { createLivePanes, type LivePanes } from "../backend/livePanes.js";
 import type { SessionBackend } from "../backend/sessionBackend.js";
 import { makeStopAllAgents, type StopAllAgentsInput, type StopAllAgentsOutcome } from "../backend/stopAllAgents.js";
 import type { EventStoreApi } from "../store/sqlite.js";
@@ -149,8 +150,10 @@ export interface HerdrAdapterApi {
   readonly readTerminal: (paneId: string, lines?: number) => Effect.Effect<TerminalReadResponse>;
   readonly readPaneTerminal: (
     paneId: string,
-    opts?: { format?: TerminalFormat; source?: TerminalSource; lines?: number }
+    opts?: { format?: TerminalFormat; source?: TerminalSource; lines?: number; liveSocket?: string | null }
   ) => Effect.Effect<TerminalReadResponse>;
+  /** Shared by both listeners, so a pane has one controller. Without it terminals are polled. */
+  readonly livePanes?: LivePanes;
   readonly sendTerminalInput: (
     paneId: string,
     input: {
@@ -758,6 +761,7 @@ export function makeHerdrAdapter(opts: {
     permissionPostSendWaitMs,
     readTerminal: terminalActions.readTerminal,
     readPaneTerminal: terminalActions.readPaneTerminal,
+    livePanes: opts.fixture ? undefined : createLivePanes(backend),
     sendTerminalInput: terminalActions.sendTerminalInput,
     stopAllAgents,
     listAgentChoices: spaceLifecycle.listAgentChoices,

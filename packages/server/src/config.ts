@@ -14,6 +14,7 @@ import {
   type SecuritySettingsController,
 } from "./configPersistence.js";
 import { resolveApprovalsConfig, type ApprovalsConfig } from "./approvals/approvalsConfig.js";
+import { rememberedBackendMode } from "./backend/embeddedFiles.js";
 import { resolveSpaceGroupsConfig, type SpaceGroupsConfig } from "./groups/spaceGroupsConfig.js";
 import { parseGeminiVoiceConfig, type GeminiVoiceConfig } from "./geminiVoiceConfig.js";
 import { debugCatch, refuseControlChars } from "./privacy.js";
@@ -48,6 +49,8 @@ export interface NativeCliVoiceConfig {
   readonly micScript: string;
   readonly switchAudioBin: string;
   readonly herdrBin: string;
+  /** Set in embedded mode, never by the config. */
+  readonly herdrSession?: string;
   readonly echoGuardTailMs: number;
   readonly speakEndDebounceMs: number;
   readonly speakerModelPath: string | null;
@@ -123,7 +126,7 @@ export interface DeskConfig {
   readonly linear?: LinearConfig;
   readonly approvals?: ApprovalsConfig;
   readonly spaceGroups?: SpaceGroupsConfig;
-  /** Only config.json sets it, so a restart from another place cannot switch it. Missing means "external". */
+  /** Only config.json sets it, so a restart cannot switch it. Missing means the last one used, or "external". */
   readonly backendMode?: BackendMode;
   readonly fixturePath: string | null;
 }
@@ -564,7 +567,7 @@ export function loadConfig(overrides: Partial<DeskConfig> = {}): Effect.Effect<D
         return yield* Effect.fail(new ConfigError({ key: "config.json", message: `invalid JSON: ${String(err)}` }));
       }
     }
-    const { backendMode: storedMode = "external" } = rawJson;
+    const { backendMode: storedMode = rememberedBackendMode(stateDir) ?? "external" } = rawJson;
     const backendMode = overrides.backendMode ?? storedMode;
     if (!Schema.is(BackendMode)(backendMode)) {
       return yield* Effect.fail(
