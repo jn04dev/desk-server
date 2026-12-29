@@ -1,64 +1,36 @@
 /**
  * Finds the files a Codex patch names in its headers, such as `*** Update File: src/a.ts`.
  *
- * Codex records a patch as it was sent: by itself, in a shell heredoc, or, most often, in a string inside
- * a script. So this first finds the text that holds the patch (the whole string, unescaped, if it is in
- * one), then reads that line by line. A line of a patched file is never taken for a header.
+ * A patch sent by itself or in a shell heredoc is read exactly: a line of a patched file is never taken for
+ * a header. Most patches are in a string inside a script, though, and telling a header there from other text
+ * would take a full parser of that language. So there, whatever may be a header counts as one, at the cost
+ * of now and then sealing a session that only wrote about a sealed file.
  */
 
 const HEADER = String.raw`\*\*\* (?:(?:Update|Add|Delete) File|Move to):`;
 const HEADER_RE = new RegExp(HEADER);
 const LINE_RE = /^\s*\*\*\* (?:(Begin Patch|End Patch|End of File)|(Update File|Add File|Delete File|Move to):([\s\S]*))/;
-const OPENING_QUOTE_RE = /(?:"""|'''|["'`])$/;
-/** An escaped line break, and any indent after it. */
-const ESCAPED_BREAK_RE = /\\n(?:[ \t]|\\t)*$/;
-/** For text that cannot be parsed: a header after a line break or a quote, however deeply either is escaped. */
+const HEREDOC_RE = /<<-?\s*(?:\\?\w|["'])/;
+/** A header after a quote, a bracket or a line break, however deeply that is escaped. */
 const LOOSE_HEADER_RE = new RegExp(
-  String.raw`(?:^|[\n"'\x60]|\\n)(?:[ \t]|\\+t)*${HEADER}[ \t]*(?:\\*["'\x60])?((?:(?!\\+[nr])[^"\x60\n]){1,4096})`,
+  String.raw`(^|[\n\r"'\x60}(]|\\(?:[nrt]|x0[aAdD]|u000[aAdD]))(?:[ \t]|\\+t)*${HEADER}`,
   "g"
 );
+const LINE_BREAK_RE = /[\n\r]|\\(?:[nr]|x0[aAdD]|u000[aAdD])/;
+const MAX_PATH_CHARS = 4_096;
+
+export interface PatchHeaders {
+  /** Files named in patches that were read exactly. */
+  readonly files: ReadonlyArray<string>;
+  /** Files that text in a script may name. One can appear in several forms, where its end is unclear. */
+  readonly possibleFiles: ReadonlyArray<string>;
+  /** The text around the exact patches, and the part of it before the last of them. */
+  readonly around: string;
+  readonly before: string;
+}
 
 export function mentionsPatchHeader(text: string): boolean {
   return HEADER_RE.test(text);
-}
-
-const ESCAPES: Readonly<Record<string, string>> = { n: "\n", r: "\r", t: "\t", "\n": "" };
-
-function unescapeText(text: string): string {
-  return text.replace(/\\([\s\S])/g, (_, char: string) => ESCAPES[char] ?? char);
-}
-
-/** Where the string that uses `quote` ends, or -1. */
-function stringEnd(text: string, quote: string, from: number): number {
-  for (let i = from; i < text.length; i++) {
-    if (text[i] === "\\") i++;
-    else if (text.startsWith(quote, i)) return i;
-  }
-  return -1;
-}
-
-/** The string still open at the end of `code`: its quote, and where its text starts. */
-function openString(code: string): { quote: string; from: number } | null {
-  for (let i = 0; i < code.length; i++) {
-    if (code[i] === "\\") i++;
-    else if (/["'`]/.test(code[i]!)) {
-      const triple = code[i]!.repeat(3);
-      const quote = triple !== "```" && code.startsWith(triple, i) ? triple : code[i]!;
-      const from = i + quote.length;
-      const end = stringEnd(code, quote, from);
-      if (end < 0) return { quote, from };
-      i = end + quote.length - 1;
-    }
-  }
-  return null;
-}
-
-/** The quote of a string that `code`, the lines before a patch, leaves open for it. */
-function quoteLeftOpen(code: string): string {
-  const line = code.trimEnd().split("\n").at(-1)!;
-  const open = openString(line);
-  // An apostrophe in a comment opens nothing, so a plain quote counts only as the last thing on its line.
-  return open && (open.quote === "`" || open.quote.length === 3 || open.from === line.length) ? open.quote : "";
 }
 
 function headerPath(rest: string): string {
@@ -67,13 +39,10 @@ function headerPath(rest: string): string {
   return quote ? text.slice(1).split(quote, 1)[0]!.trim() : text;
 }
 
-/**
- * Adds the files named in the patch at `from` to `paths` and returns where it stopped. `alone` says the
- * patch is not in a string, so it stops at its end marker or at a line that no patch can have.
- */
-function readPatch(text: string, from: number, alone: boolean, paths: string[]): number {
-  /** Whether the current file is updated, not added or deleted. Null before the first header. */
-  let updating: boolean | null = null;
+/** Reads the patch at `from`, up to its end marker or to a line that no patch can have. */
+function readPatch(text: string, from: number): { files: string[]; end: number; stop: "marker" | "text" | "end" } {
+  const files: string[] = [];
+  let updating = false;
   /** Past the first changed line of an updated file: a line that starts with a space is now the file's own. */
   let inChanges = false;
   for (let at = from; at < text.length; ) {
@@ -84,129 +53,106 @@ function readPatch(text: string, from: number, alone: boolean, paths: string[]):
     const marker: RegExpExecArray | null = line.startsWith(" ") && inChanges ? null : LINE_RE.exec(line);
     if (marker?.[2]) {
       const file = headerPath(marker[3]!);
-      if (file) paths.push(file);
+      if (file) files.push(file);
       if (marker[2] !== "Move to") updating = marker[2] === "Update File";
       inChanges = false;
     } else if (marker) {
-      if (marker[1] === "End Patch" && alone) return next;
-      if (marker[1] !== "End of File") updating = inChanges = false;
-    } else if (/^(?:[+-]|@@)/.test(line)) {
-      inChanges = updating !== false;
-    } else if (line.startsWith(" ")) {
-      inChanges ||= updating === true;
+      if (marker[1] === "End Patch") return { files, end: next, stop: "marker" };
+      if (marker[1] === "Begin Patch") updating = inChanges = false;
+    } else if (/^(?:[ +-]|@@)/.test(line)) {
+      inChanges ||= updating;
     } else if (line) {
-      if (alone) return at;
-      updating = null;
-      inChanges = false;
+      return { files, end: at, stop: "text" };
     }
     at = next;
   }
-  return text.length;
+  return { files, end: text.length, stop: "end" };
 }
 
-export function patchHeaderPaths(text: string): string[] {
-  const paths: string[] = [];
-  if (!mentionsPatchHeader(text)) return paths;
-  /** The end of the last patch read, and the start and end of the line being looked at. */
-  let done = 0;
-  let line = 0;
-  let lineEnd = text.indexOf("\n");
-  const markers = new RegExp(String.raw`\*\*\* Begin Patch|${HEADER}`, "g");
-  for (let match = markers.exec(text); match; match = markers.exec(text)) {
-    const at = match.index;
-    while (lineEnd >= 0 && lineEnd < at) {
-      line = lineEnd + 1;
-      lineEnd = text.indexOf("\n", line);
+/** What a script may mean as the path after a header. `quote` is the one right before it, with its backslashes. */
+function possiblePaths(rest: string, quote: string): string[] {
+  let text = rest.split(LINE_BREAK_RE, 1)[0]!.trimStart();
+  const first = /^\\*["'`]/.exec(text)?.[0];
+  if (first) {
+    text = text.slice(first.length);
+    // The string ended before any path, so the script adds one: written out next, or not known here.
+    if (first === quote || /^\s*(?:[+,);\]}]|$)/.test(text)) {
+      const next = /^[\s+,]*\\*["'`]/.exec(text)?.[0];
+      if (!next) return [];
+      text = text.slice(next.length);
     }
-    const start = Math.max(done, line);
-    let indent = at;
-    while (indent > start && /\s/.test(text[indent - 1]!)) indent--;
-    let from = at;
-    let quote = "";
-    let escapedBreak = false;
-    if (indent === start) {
-      quote = quoteLeftOpen(text.slice(done, start));
-    } else {
-      const tail = text.slice(Math.max(start, at - 64), at);
-      const opening = OPENING_QUOTE_RE.exec(tail);
-      // An odd run of backslashes before a quote or an `n` escapes it.
-      const before = tail.slice(0, opening?.index ?? ESCAPED_BREAK_RE.exec(tail)?.index ?? 0);
-      const escape = before.replace(/\\+$/, "").length;
-      const escaped = (before.length - escape) % 2 === 1;
-      if (opening && !escaped) {
-        quote = opening[0];
-      } else if (!opening && !escaped && ESCAPED_BREAK_RE.test(tail)) {
-        const open = openString(text.slice(start, at));
-        quote = open?.quote ?? "";
-        from = open ? start + open.from : at;
-        escapedBreak = true;
-      } else if (escaped) {
-        // In a string inside another. Read the outer one's text by itself, or, if it started on an
-        // earlier line, the rest of this line.
-        const outer = openString(text.slice(start, at));
-        const outerFrom = outer ? start + outer.from : at - tail.length + escape;
-        const outerEnd = outer ? stringEnd(text, outer.quote, outerFrom) : lineEnd;
-        const inner = unescapeText(text.slice(outerFrom, outerEnd < 0 ? text.length : outerEnd));
-        // One line of a patched file, as when a script joins a list of lines, is not a script itself.
-        const fileText = outer
-          ? /^(?:[+-]|@@)/.test(inner) || (inner.startsWith(" ") && !inner.trimEnd().includes("\n"))
-          : /^\t*(?:[+-]|@@)/.test(text.slice(start, start + 64));
-        if (!fileText) paths.push(...patchHeaderPaths(inner));
-        done = outerEnd < 0 ? text.length : outerEnd + (outer?.quote.length ?? 0);
-        markers.lastIndex = Math.max(done, at + 1);
-        continue;
-      } else {
+  }
+  const ends: number[] = [];
+  let ended = false;
+  for (const match of text.matchAll(/["'`]/g)) {
+    ends.push(match.index);
+    // An apostrophe can be part of a name, unless code follows it.
+    ended = match[0] !== "'" || /^\s*(?:[+,;:)\]}]|$)/.test(text.slice(match.index + 1, match.index + 64));
+    if (ended || ends.length === 8) break;
+  }
+  if (!ended) ends.push(text.length);
+  return ends.map((end) => text.slice(0, end).replace(/\\+$/, "").replace(/\\+'/g, "'").trim()).filter(Boolean);
+}
+
+export function readPatchHeaders(text: string): PatchHeaders {
+  const files: string[] = [];
+  let around = "";
+  let before = "";
+  let done = 0;
+  const first = text.search(/\S/);
+  const starts = new RegExp(String.raw`^[ \t]*(?=\*\*\* Begin Patch|${HEADER})`, "gm");
+  for (let match = starts.exec(text); match; match = starts.exec(text)) {
+    const alone = match.index + match[0].length === first;
+    const lineBefore = text.slice(text.lastIndexOf("\n", match.index - 2) + 1, Math.max(match.index - 1, 0));
+    if (alone || HEREDOC_RE.test(lineBefore)) {
+      const patch = readPatch(text, match.index);
+      if (patch.stop === "marker" || (alone && patch.stop === "end")) {
+        files.push(...patch.files);
+        around += `${text.slice(done, match.index)}\n`;
+        before = around;
+        done = starts.lastIndex = patch.end;
         continue;
       }
+      // With no end marker from here on, no later patch has one either.
+      if (patch.stop === "end") break;
     }
-    if (quote || escapedBreak) {
-      let end = quote ? stringEnd(text, quote, from) : lineEnd;
-      // With escaped line breaks, a string that seems to go on past its line was only an apostrophe.
-      if (escapedBreak && lineEnd >= 0 && (end < 0 || end > lineEnd)) end = lineEnd;
-      const body = text.slice(from, end < 0 ? text.length : end);
-      // A plain quoted string with real line breaks is a shell's, where `\n` is only text.
-      const plain = !escapedBreak && (quote === '"' || quote === "'") && body.includes("\n");
-      readPatch(plain ? body : unescapeText(body), 0, false, paths);
-      done = end < 0 ? text.length : end + quote.length;
-    } else {
-      done = readPatch(text, at, true, paths);
-    }
-    markers.lastIndex = Math.max(done, at + 1);
+    // The match can be empty, which would find the same place again.
+    starts.lastIndex = match.index + match[0].length + 1;
   }
-  return paths;
-}
+  around += text.slice(done);
 
-/** A shell's `cd` or `pushd` where a command can start, and the folder it is given. */
-const CD_RE =
-  /(?:^|[;&|({\n"'`]|\b(?:then|do|else)\s)[ \t]*(?:cd|pushd)\s+(?:-[LP]+\s+|--\s+)*((?:"[^"]*"|'[^']*'|\\.|[^\s;&|()<>"'\\])+)/g;
-
-/** The text of a command before its last patch, without any whole patch in it. */
-function shellBeforePatch(command: string): string {
-  const markers = [...command.matchAll(new RegExp(String.raw`(^[ \t]*|["'\x60])\*\*\* Begin Patch|${HEADER}`, "gm"))];
-  const last = markers.at(-1)?.index ?? 0;
-  const ends = /(?:^\t*|\\n|["'`])\*\*\* End Patch/gm;
-  let shell = "";
-  let at = 0;
-  for (const { index, 1: lead } of markers) {
-    if (lead === undefined || index < at) continue;
-    shell += command.slice(at, index + lead.length);
-    ends.lastIndex = index;
-    const end = ends.exec(command);
-    if (!end || end.index > last) return shell;
-    at = ends.lastIndex;
+  const possibleFiles: string[] = [];
+  for (const match of around.matchAll(LOOSE_HEADER_RE)) {
+    let quoteFrom = match.index;
+    while (around[quoteFrom - 1] === "\\") quoteFrom--;
+    const tripled = around.slice(match.index - 2, match.index + 1) === match[1]!.repeat(3);
+    const quote = tripled ? "" : around.slice(quoteFrom, match.index + match[1]!.length);
+    const from = match.index + match[0].length;
+    possibleFiles.push(...possiblePaths(around.slice(from, from + MAX_PATH_CHARS), quote));
   }
-  return shell + command.slice(at, Math.max(at, last));
+  return { files, possibleFiles, around, before };
 }
 
-/** The folders a shell command names in a `cd` before its last patch, in order. */
-export function foldersBeforePatch(command: string): string[] {
-  return [...shellBeforePatch(command).matchAll(CD_RE)].map((match) =>
-    match[1]!.replace(/"([^"]*)"|'([^']*)'|\\(.)/g, (_, double, single, char) => double ?? single ?? char)
-  );
+const MOVE = String.raw`\b(?:cd|pushd|chdir|cwd|workdir|working_directory)\b`;
+const MOVE_RE = new RegExp(MOVE, "i");
+/** A folder given to `cd` in a form that has one reading: plain, or in quotes that hold nothing special. */
+const PLAIN_FOLDER_RE = /\s+(?:--\s+)?(~|(?:~\/)?(?:[\w./@+,:%=][\w./@+,:%=-]*|'[^'"\\$`\n]*'|"[^"'\\$`\n]*"))(?=[\s;&|)]|$)/y;
+
+/** Whether a script may run anything in another folder than its own. */
+export function mayChangeFolder(script: string): boolean {
+  return MOVE_RE.test(script);
 }
 
-export function loosePatchHeaderPaths(text: string): string[] {
-  return [...text.matchAll(LOOSE_HEADER_RE)].map((match) => match[1]!.replace(/'(?=\s*(?:[;),+\]}\\]|$)).*$/, "").replace(/\\+$/, ""));
+/** The folders a shell command moves to, in order, or null when one of them is not plain to read. */
+export function foldersMovedTo(command: string): string[] | null {
+  const folders: string[] = [];
+  for (const match of command.matchAll(new RegExp(MOVE, "gi"))) {
+    PLAIN_FOLDER_RE.lastIndex = match.index + match[0].length;
+    const folder = PLAIN_FOLDER_RE.exec(command)?.[1];
+    if (!folder) return null;
+    folders.push(folder.replace(/["']/g, ""));
+  }
+  return folders;
 }
 
 /** An entry of Codex's record of changed files: `"/path/a.ts":{"type":"update"`. */

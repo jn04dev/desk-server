@@ -8,11 +8,11 @@ import {
   type PrivacyPathPolicy,
 } from "../privacy.js";
 import {
-  foldersBeforePatch,
+  foldersMovedTo,
   looseChangedPaths,
-  loosePatchHeaderPaths,
+  mayChangeFolder,
   mentionsPatchHeader,
-  patchHeaderPaths,
+  readPatchHeaders,
 } from "./patchPaths.js";
 
 /**
@@ -21,7 +21,8 @@ import {
  * parsed for paths.
  *
  * A path is checked as written, with its `..` resolved as text (as most tools do), and as the system
- * would follow either through links. Any of these can seal; a path that cannot be followed does.
+ * would follow either through links. Any of these can seal; a path that cannot be followed does. So does a
+ * patch whose files cannot be placed: a relative path when the folder it starts from is unclear.
  *
  * An absolute argument called just "path" that leads nowhere under `fileRoots` is as likely a web route
  * such as `/api/health`, so only the owner's own patterns can seal it. The name `.env` alone seals nothing, or every coding session would
@@ -54,8 +55,9 @@ const PATCH_KEYS = new Set([...ENCODED_KEYS, "cmd", "command", "patch"]);
 /** Codex's record of an applied patch: an object with each changed file's absolute path as a key. */
 const CHANGES_KEY = "changes";
 const MAX_DEPTH = 16;
-/** A command that moves between more folders than this before its patch counts as sealed. */
+/** How many folders a patch may start from, and how many paths that may give, before it counts as unclear. */
 const MAX_PATCH_FOLDERS = 64;
+const MAX_PATCH_PATHS = 5_000;
 
 const KEY_NAMES = [...FOLDER_KEYS, ...PATH_KEYS].join("|");
 /** Lines without one of these have nothing to check, and are not parsed a second time. */
@@ -166,8 +168,7 @@ export function createSealCheck(
   };
   const window = (text: string): boolean => {
     const sealed = looseKeys(text);
-    const files = [...loosePatchHeaderPaths(text), ...looseChangedPaths(text)];
-    return files.some((file) => check("file_path", file)) || sealed;
+    return looseChangedPaths(text).some((file) => check("file_path", file)) || patchSealed({}, text) || sealed;
   };
 
   /** The folder a tool call names for itself, which its patch's relative paths start from. */
@@ -179,21 +180,28 @@ export function createSealCheck(
   const patchSealed = (node: object, text: unknown): boolean => {
     if (Array.isArray(text)) return text.some((part) => typeof part === "string" && patchSealed(node, part));
     if (typeof text !== "string" || !mentionsPatchHeader(text)) return false;
-    const files = patchHeaderPaths(text);
-    if (files.length === 0) return false;
-    const folders = foldersBeforePatch(text);
-    if (folders.length > MAX_PATCH_FOLDERS) return true;
-    // A `cd` may fail, or be undone when a subshell ends, so each one either counts or does not.
+    const { files, possibleFiles, around, before } = readPatchHeaders(text);
     const start = callFolder(node);
+    const isRelative = (file: string) => !path.isAbsolute(file) && !/^[~${]/.test(file);
+    // A backslash left in a path is an escape that was not read.
+    if (possibleFiles.some((file) => file.includes("\\"))) return true;
+    if (possibleFiles.some(isRelative) && mayChangeFolder(around)) return true;
+    if (possibleFiles.some((file) => check("file_path", file, start))) return true;
+
+    const relative = files.filter(isRelative);
+    const folders = relative.length > 0 ? foldersMovedTo(before) : [];
+    if (folders === null) return true;
+    // A `cd` may fail, or be undone when a subshell ends, so each one either counts or does not.
     const bases = new Set([start]);
-    let moved = start;
     for (const to of folders) {
-      if (bases.size < MAX_PATCH_FOLDERS) for (const from of [...bases]) bases.add(absolute(to, from));
-      // Past the limit, still every `cd` in turn, and each one by itself.
-      moved = absolute(to, moved);
-      bases.add(moved).add(absolute(to, start));
+      for (const from of [...bases]) bases.add(absolute(to, from));
+      if (bases.size > MAX_PATCH_FOLDERS) return true;
     }
-    return files.some((file) => [...bases].some((base) => check("file_path", file, base)));
+    if (bases.size > 1 && bases.size * relative.length > MAX_PATCH_PATHS) return true;
+    return (
+      files.some((file) => check("file_path", file, start)) ||
+      relative.some((file) => [...bases].some((base) => check("file_path", file, base)))
+    );
   };
 
   /** Set when `walk` stops short of the bottom, so the line needs the loose scan too. */
@@ -212,8 +220,7 @@ export function createSealCheck(
         try {
           value = JSON.parse(raw);
         } catch {
-          // A script can start with a bracket too. `patchSealed` reads its patch, and knows a file's own lines.
-          sealed = (/^\s*\{\s*"[^"]*"\s*:/.test(raw) ? window(raw) : looseKeys(raw)) || sealed;
+          sealed = looseKeys(raw) || sealed;
         }
       }
       if (PATCH_KEYS.has(key)) sealed = patchSealed(node, value) || sealed;

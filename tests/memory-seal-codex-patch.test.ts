@@ -125,6 +125,11 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
       script(`/* don't */ apply("Now:\\n*** Delete File: ~/05 Health/a.md");\nrun();`),
       // The line before the header ends in a backslash of its own.
       script(`const patch = ${JSON.stringify(patch("*** Update File: a.sh", "@@", "+run \\", "*** Delete File: ~/05 Health/a.md"))};`),
+      script('const p = "  *** Delete File: ~/05 Health/a.md";'),
+      script('const p = "*** Delete File: " + "~/05 Health/a.md";'),
+      script("const p = '*** Delete File: ~/O\\'Brien/05 Health/a.md';"),
+      script(`const p = \`${"${intro}"}*** Delete File: ~/05 Health/a.md\`;`),
+      script('const p = "*** Delete File: ~/05\\u0020Health/a.md";'),
       // A block, so the input starts like JSON but is not.
       script(`{ const patch = ${JSON.stringify(body)}; await tools.apply_patch(patch); }`),
     ];
@@ -142,6 +147,9 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
     const calls = [
       script("const p = '*** Begin Patch\\n*** Delete File: notes'; run();"),
       script('const a = "\\"*** Begin Patch\\""; const b = "x\\n*** Delete File: notes"; run();'),
+      script('/* don\'t */ apply("Now:\\n*** Delete File: notes");\nrun();'),
+      script('const p = "  *** Delete File: notes";'),
+      shell("patch_file '*** Delete File: notes'; ls"),
     ];
     expect(await sealedAmong(calls)).toEqual(all(calls));
   });
@@ -168,6 +176,41 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
       shell(`${applied("src/a.ts")}; cd ~/'05 Health' && ${applied("a.md")}`),
       shell(`${heredoc(update("src/a.ts"))}\ncd ~/'05 Health' && ${applied("a.md")}`),
     ];
+    expect(await sealedAmong(calls)).toEqual(all(calls));
+  });
+
+  it("seals when it is unclear which folder a relative path starts from", async () => {
+    const body = update("a.md");
+    const calls = [
+      script(`await sh({ cmd: ${JSON.stringify(`cd "../../05 Health" && ${heredoc(body)}`)} });`),
+      script(`await sh({ cmd: ${JSON.stringify(`cd ~/05\\ Health && ${heredoc(body)}`)} });`),
+      script(`await sh({ cmd: ${JSON.stringify(heredoc(body))}, workdir: "/somewhere" });`),
+      shell(`cd "$DIR" && ${heredoc(body)}`),
+      shell(`cd -P /somewhere && ${heredoc(body)}`),
+      shell(`python3 -c 'import os; os.chdir("/somewhere")'; ${heredoc(body)}`),
+      // The first patch has no end marker of its own.
+      shell(`${heredoc("*** Begin Patch\n*** Delete File: src/a.ts")}\ncd ~/'05 Health' && ${heredoc(body)}`),
+    ];
+    expect(await sealedAmong(calls)).toEqual(all(calls));
+  });
+
+  it("does not need the folder for a path that is not relative", async () => {
+    const body = heredoc(update("~/Code/cx/a.md"));
+    const calls = [shell(`cd "$DIR" && ${body}`), script(`await sh({ cmd: ${JSON.stringify(`cd "$DIR" && ${body}`)} });`)];
+    expect(await sealedAmong(calls)).toEqual([]);
+  });
+
+  it("seals on a script's text that may be a header, even in a line of a patched file", async () => {
+    const bodies = [
+      update("docs/a.md", " *** Update File: ~/05 Health/a.md"),
+      update("a.test.ts", `+const header = '*** Update File: ~/05 Health/a.md';`),
+      update("a.test.ts", ' const text = "x\\n*** Update File: ~/05 Health/a.md\\n";'),
+    ];
+    const calls = bodies.flatMap((body) => [
+      script(`const patch = ${JSON.stringify(body)};`),
+      script(`const patch = [${body.split("\n").map((row) => JSON.stringify(row)).join(",\n  ")}].join("\\n");`),
+      script(`const patch = \`\n${body.replace(/[\\`$]/g, "\\$&")}\`;`),
+    ]);
     expect(await sealedAmong(calls)).toEqual(all(calls));
   });
 
@@ -268,20 +311,20 @@ describe("tiered memory: Codex text that is not a sealed patch", () => {
       patch("*** Add File: docs/a.md", `+${header}`, `+  ${header}`, `+"${header}"`),
       patch("*** Update File: a.test.ts", `@@ ${quoted}`, ` ${quoted}`, `-${quoted}`, `+${quoted}`, ` ${header}`),
     ];
-    const inTemplate = (body: string) => body.replace(/[\\`$]/g, "\\$&");
     const calls = bodies.flatMap((body) => [
       direct(body),
       direct(body.replaceAll("\n", "\r\n")),
       shell(heredoc(body)),
       shell(`apply_patch <<'PATCH' && echo "ok"\n${body}\nPATCH`),
       shell(heredoc(body).replaceAll("\n", "\r\n")),
-      script(`const patch = ${JSON.stringify(body)};\nawait tools.apply_patch(patch);`),
-      script(`{ const patch = ${JSON.stringify(body)};\nawait tools.apply_patch(patch); }`),
-      script(`{ "use strict"; const patch = ${JSON.stringify(body)};\nawait tools.apply_patch(patch); }`),
-      script(`{ const patch = \`\n${inTemplate(body)}\`;\nawait tools.apply_patch(patch); }`),
-      script(`const patch = [${body.split("\n").map((row) => JSON.stringify(row)).join(",\n  ")}].join("\\n");`),
-      script(`const patch = ${body.split("\n").map((row) => JSON.stringify(`${row}\n`)).join(" +\n  ")};`),
     ]);
+    // In a script, only a line that is plainly added or removed is known to be the file's own.
+    const plain = update("docs/a.md", `-${header}`, `+${header}`, `+  ${header}`);
+    calls.push(
+      script(`const patch = ${JSON.stringify(plain)};\nawait tools.apply_patch(patch);`),
+      script(`const patch = \`${plain}\`;\nawait tools.apply_patch(patch);`),
+      script(`const patch = [${plain.split("\n").map((row) => JSON.stringify(row)).join(",\n  ")}].join("\\n");`)
+    );
     expect(await sealedAmong(calls)).toEqual([]);
   });
 
