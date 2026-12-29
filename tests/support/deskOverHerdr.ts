@@ -25,6 +25,7 @@ import {
   spaceKey,
   startDecisionThreads,
   type DeskServerHandle,
+  type SessionBackend,
   type SpaceGroupsConfig,
   type VoiceConfig,
 } from "@desk-v2/server";
@@ -50,7 +51,7 @@ export async function until(check: () => boolean, timeoutMs = 3000): Promise<boo
 }
 
 /** Both listeners over the real Herdr adapter, wired as in index.ts, with a stand-in `herdr` that can fail. */
-export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; down?: boolean; spaceGroups?: SpaceGroupsConfig } = {}) {
+export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; down?: boolean; spaceGroups?: SpaceGroupsConfig; backend?: SessionBackend } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-over-herdr-"));
   cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = (name: string) => path.join(dir, name);
@@ -127,7 +128,7 @@ esac
   );
   const cfg = { ...loaded, port: localPort, voice: opts.voice ?? loaded.voice };
   const guard = makeSecurityGuard({ localPort, devOrigins: [], tailnet: cfg.tailnet });
-  const herdr = makeHerdrAdapter({ ...base, userName: "Alice", store, herdrBin: file("herdr"), homeDir: dir });
+  const herdr = makeHerdrAdapter({ ...base, userName: "Alice", store, backend: opts.backend, herdrBin: file("herdr"), homeDir: dir });
   const decisions: DecisionCard[] = [];
   const askJake = makeAskJakeAdapter({ deskV1StateDir: dir, store, fixtureDecisions: decisions });
   const rollover = makeRolloverAdapter({ seatsDir: dir, store, fixtureMode: true });
