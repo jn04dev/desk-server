@@ -138,9 +138,22 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
       shell(`cd ~/'05 Health' && ${body}`),
       shell(`cd ~ && cd 05\\ Health; ${body}`),
       shell(`cd "../../05 Health"\n${body}`),
-      shell(`(cd src && ls); ${body}`, { workdir: path.join(world.home, "Code") }),
+      shell(`cd ~/'05 Health' || exit 1; ${body}`),
+      shell(`(cd -- ~/'05 Health' 2>/dev/null; ${body}\n)`),
+      shell(`if true; then cd ~/'05 Health'; fi\n${body}`),
+      shell(`cd ~/'05 Health'; (cd /tmp && ls); ${body}`),
+      shell(`${body}\ncd ~/'05 Health' && ${body}`),
     ];
-    expect(await sealedAmong(calls)).toEqual([0, 1, 2]);
+    expect(await sealedAmong(calls)).toEqual(all(calls));
+  });
+
+  it("does not seal on a command's other folders", async () => {
+    const calls = [
+      shell(`(cd src && ls); ${heredoc(update("a.md"))}`, { workdir: path.join(world.home, "Code") }),
+      // The `cd` is a line of the file that is patched.
+      shell(`${heredoc(update("run.sh", " cd ~/'05 Health' && ls"))}\n${heredoc(update("a.md"))}`),
+    ];
+    expect(await sealedAmong(calls)).toEqual([]);
   });
 
   it("resolves a relative path against the folder the call ran in", async () => {
@@ -188,6 +201,9 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
     let deepChanges: unknown = changes("x");
     for (let i = 0; i < 30; i++) deepChanges = { inner: deepChanges };
     rows.push(JSON.stringify(changes("x")).slice(0, -1), JSON.stringify(deepChanges), JSON.stringify(changes("x".repeat(5 * 1024 * 1024))));
+    fs.symlinkSync(health, path.join(world.home, "Code", "cx", "notes"));
+    rows.push(record(shell(heredoc("\t*** Delete File: ~/05 Health/a.md"))).slice(0, -1));
+    rows.push(record(direct("*** Delete File: 'notes'")).slice(0, -1));
     expect(await sealedLines(rows)).toEqual(all(rows));
   });
 });

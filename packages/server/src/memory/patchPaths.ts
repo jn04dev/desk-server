@@ -12,7 +12,7 @@ const HEADER_RE = new RegExp(HEADER);
 const MARKER_RE = /(^\s*|["'`])\*\*\* (?:(Begin Patch|End Patch)|(Update File|Add File|Delete File|Move to):)/g;
 /** For text that cannot be parsed: a header after a line break or a quote, however deeply either is escaped. */
 const LOOSE_HEADER_RE = new RegExp(
-  String.raw`(?:^|[\n"'\x60]|\\n)[ \t]*${HEADER}[ \t]*(?:\\*["'\x60])?((?:(?!\\+[nr])[^"\x60\n]){1,4096})`,
+  String.raw`(?:^|[\n"'\x60]|\\n)(?:[ \t]|\\+t)*${HEADER}[ \t]*(?:\\*["'\x60])?((?:(?!\\+[nr])[^"\x60\n]){1,4096})`,
   "g"
 );
 
@@ -108,18 +108,22 @@ export function patchHeaderPaths(text: string): string[] {
   return paths;
 }
 
-const CD_RE = /(?:^|[;&|(\n])\s*cd\s+((?:"[^"]*"|'[^']*'|\\.|[^\s;&|"'\\])+)(?=\s*(?:&&|;|\n))/g;
+/** A shell's `cd` or `pushd` where a command can start, and the folder it is given. */
+const CD_RE =
+  /(?:^|[;&|({\n"'`]|\b(?:then|do|else)\s)\s*(?:cd|pushd)\s+(?:-[LP]+\s+|--\s+)*((?:"[^"]*"|'[^']*'|\\.|[^\s;&|()<>"'\\])+)/g;
 
-/** The folders a shell command moves to, in order, before the patch it holds. */
+/** The folders a shell command names in a `cd` before its last patch, in order. Text inside a patch is left out. */
 export function foldersBeforePatch(command: string): string[] {
-  const start = command.search(/\*\*\* (?:Begin Patch|(?:Update|Add|Delete) File:)/);
-  return [...command.slice(0, Math.max(start, 0)).matchAll(CD_RE)].map((match) =>
+  const last = command.lastIndexOf("*** Begin Patch");
+  const before = command.slice(0, last >= 0 ? last : Math.max(command.search(HEADER_RE), 0));
+  const shell = before.replace(/\*\*\* Begin Patch[\s\S]*?(?:\*\*\* End Patch|$)/g, "");
+  return [...shell.matchAll(CD_RE)].map((match) =>
     match[1]!.replace(/"([^"]*)"|'([^']*)'|\\(.)/g, (_, double, single, char) => double ?? single ?? char)
   );
 }
 
 export function loosePatchHeaderPaths(text: string): string[] {
-  return [...text.matchAll(LOOSE_HEADER_RE)].map((match) => match[1]!.replace(/\\+$/, ""));
+  return [...text.matchAll(LOOSE_HEADER_RE)].map((match) => match[1]!.replace(/['\\]+$/, ""));
 }
 
 /** An entry of Codex's record of changed files: `"/path/a.ts":{"type":"update"`. */

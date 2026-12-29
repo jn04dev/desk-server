@@ -54,6 +54,8 @@ const PATCH_KEYS = new Set([...ENCODED_KEYS, "cmd", "command", "patch"]);
 /** Codex's record of an applied patch: an object with each changed file's absolute path as a key. */
 const CHANGES_KEY = "changes";
 const MAX_DEPTH = 16;
+/** How many folders a patch's relative paths are tried from, when its command moves between folders. */
+const MAX_PATCH_FOLDERS = 64;
 
 const KEY_NAMES = [...FOLDER_KEYS, ...PATH_KEYS].join("|");
 /** Lines without one of these have nothing to check, and are not parsed a second time. */
@@ -173,10 +175,12 @@ export function createSealCheck(
   const patchSealed = (node: object, text: unknown): boolean => {
     if (Array.isArray(text)) return text.some((part) => typeof part === "string" && patchSealed(node, part));
     if (typeof text !== "string" || !mentionsPatchHeader(text)) return false;
-    const base = callFolder(node);
-    // A `cd` may not hold until the patch, as in `(cd a && ls); apply_patch`, so either folder can seal.
-    const moved = foldersBeforePatch(text).reduce((from, to) => absolute(to, from), base);
-    return patchHeaderPaths(text).some((file) => check("file_path", file, base) || check("file_path", file, moved));
+    // A `cd` may fail, or be undone when a subshell ends, so each one either counts or does not.
+    const bases = new Set([callFolder(node)]);
+    for (const to of foldersBeforePatch(text)) {
+      for (const from of [...bases]) if (bases.size < MAX_PATCH_FOLDERS) bases.add(absolute(to, from));
+    }
+    return patchHeaderPaths(text).some((file) => [...bases].some((base) => check("file_path", file, base)));
   };
 
   /** Set when `walk` stops short of the bottom, so the line needs the loose scan too. */
