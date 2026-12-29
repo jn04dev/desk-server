@@ -7,7 +7,13 @@ import {
   isPrivatePath,
   type PrivacyPathPolicy,
 } from "../privacy.js";
-import { loosePatchHeaderPaths, mentionsPatchHeader, patchHeaderPaths } from "./patchPaths.js";
+import {
+  foldersBeforePatch,
+  looseChangedPaths,
+  loosePatchHeaderPaths,
+  mentionsPatchHeader,
+  patchHeaderPaths,
+} from "./patchPaths.js";
 
 /**
  * Decides whether a transcript touched a sealed folder. Sealed means: the session worked in one, or a
@@ -134,44 +140,44 @@ export function createSealCheck(
     return answer;
   };
 
+  /** Joined as text: `path.join` would drop a `..` that means something else after a link. */
+  const absolute = (value: string, base: string | null): string => {
+    if (value === "~" || value.startsWith("~/")) return `${fileRoots[0]!}${value.slice(1)}`;
+    // With no folder on record it could be anywhere, so its own names decide.
+    return path.isAbsolute(value) ? value : `${base ?? fileRoots[0]!}${path.sep}${value}`;
+  };
   const check = (key: string, raw: string, base = folder): boolean => {
     let value = raw.trim();
     // Antigravity stores some arguments as a JSON string inside a string.
     if (value.length > 1 && value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
     if (!value || value.length > 4_096 || value.includes("\n")) return false;
-    // Joined as text: `path.join` would drop a `..` that means something else after a link.
     let kind: Kind = "file";
     if (FOLDER_KEYS.has(key)) kind = "folder";
     else if (key === "path" && path.isAbsolute(value)) kind = "file or web route";
-    if (value === "~" || value.startsWith("~/")) value = `${fileRoots[0]!}${value.slice(1)}`;
-    // With no folder on record it could be anywhere, so its own names decide.
-    else if (!path.isAbsolute(value)) value = `${base ?? fileRoots[0]!}${path.sep}${value}`;
-    return isSealed(value, kind);
+    return isSealed(absolute(value, base), kind);
   };
 
   const window = (text: string): boolean => {
     let sealed = false;
     for (const match of text.matchAll(LOOSE_RE)) sealed = check(match[1]!.toLowerCase(), match[2]!) || sealed;
-    return sealed || loosePatchHeaderPaths(text).some((file) => check("file_path", file));
+    const files = [...loosePatchHeaderPaths(text), ...looseChangedPaths(text)];
+    return files.some((file) => check("file_path", file)) || sealed;
   };
 
   /** The folder a tool call names for itself, which its patch's relative paths start from. */
   const callFolder = (node: object): string | null => {
-    for (const [name, value] of Object.entries(node)) {
-      if (typeof value !== "string" || !value.trim() || !FOLDER_KEYS.has(name.toLowerCase())) continue;
-      const named = value.trim();
-      if (named === "~" || named.startsWith("~/")) return `${fileRoots[0]!}${named.slice(1)}`;
-      return path.isAbsolute(named) ? named : `${folder ?? fileRoots[0]!}${path.sep}${named}`;
-    }
-    return folder;
+    const named = Object.entries(node).find(([name, value]) => FOLDER_KEYS.has(name.toLowerCase()) && typeof value === "string");
+    const value = (named?.[1] as string | undefined)?.trim();
+    return value ? absolute(value, folder) : folder;
   };
-  const patchSealed = (node: object, value: unknown): boolean =>
-    (Array.isArray(value) ? value : [value]).some(
-      (text) =>
-        typeof text === "string" &&
-        mentionsPatchHeader(text) &&
-        patchHeaderPaths(text).some((file) => check("file_path", file, callFolder(node)))
-    );
+  const patchSealed = (node: object, text: unknown): boolean => {
+    if (Array.isArray(text)) return text.some((part) => typeof part === "string" && patchSealed(node, part));
+    if (typeof text !== "string" || !mentionsPatchHeader(text)) return false;
+    const base = callFolder(node);
+    // A `cd` may not hold until the patch, as in `(cd a && ls); apply_patch`, so either folder can seal.
+    const moved = foldersBeforePatch(text).reduce((from, to) => absolute(to, from), base);
+    return patchHeaderPaths(text).some((file) => check("file_path", file, base) || check("file_path", file, moved));
+  };
 
   /** Set when `walk` stops short of the bottom, so the line needs the loose scan too. */
   let tooDeep = false;
@@ -182,8 +188,16 @@ export function createSealCheck(
       return false;
     }
     let sealed = false;
-    for (const [name, value] of Object.entries(node)) {
+    for (const [name, raw] of Object.entries(node)) {
       const key = name.toLowerCase();
+      let value: unknown = raw;
+      if (typeof raw === "string" && ENCODED_KEYS.has(key) && /^\s*[[{]/.test(raw)) {
+        try {
+          value = JSON.parse(raw);
+        } catch {
+          sealed = window(raw) || sealed;
+        }
+      }
       if (PATCH_KEYS.has(key)) sealed = patchSealed(node, value) || sealed;
       if (typeof value !== "string") {
         if (key === CHANGES_KEY && value && !Array.isArray(value)) {
@@ -192,12 +206,6 @@ export function createSealCheck(
         sealed = walk(value, depth + 1) || sealed;
       } else if (FOLDER_KEYS.has(key) || PATH_KEYS.has(key)) {
         sealed = check(key, value) || sealed;
-      } else if (ENCODED_KEYS.has(key) && /^\s*[[{]/.test(value)) {
-        try {
-          sealed = walk(JSON.parse(value), depth + 1) || sealed;
-        } catch {
-          sealed = window(value) || sealed;
-        }
       }
     }
     return sealed;

@@ -25,15 +25,25 @@ function unescapeText(text: string): string {
   return text.replace(/\\([\s\S])/g, (_, char: string) => (char === "n" ? "\n" : char === "r" ? "\r" : char));
 }
 
+/** Where a string that uses `quote` ends in `text`, or -1. */
+function stringEnd(text: string, quote: string): number {
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\") i++;
+    else if (text[i] === quote) return i;
+  }
+  return -1;
+}
+
 /** The path in what follows a header. `quote` opened before the header; `literal` says a string holds the line. */
 function headerPath(rest: string, quote: string, literal: boolean): string {
+  if (quote && rest.startsWith(quote)) return "";
   const text = rest.trim();
   const first = text.charAt(0);
-  if (quote && first === quote) return "";
   if (first === '"' || first === "'" || first === "`") return text.slice(1).split(first, 1)[0]!.trim();
   if (quote) return text.split(quote, 1)[0]!.trim();
-  // The string may end on this line, with code after it.
-  return (literal ? text.replace(/["`].*$/, "") : text).replace(/["'`][\s);,]*$/, "").trim();
+  // The string may end on this line, with code after it. An apostrophe can also be part of a name.
+  const path = literal ? text.replace(/(?:["`]|'(?=\s*(?:[;),+\]}]|$))).*$/, "") : text;
+  return path.replace(/["'`][\s);,]*$/, "").trim();
 }
 
 export function patchHeaderPaths(text: string): string[] {
@@ -45,14 +55,20 @@ export function patchHeaderPaths(text: string): string[] {
   let inChanges = false;
   /** The quote of the string that holds a patch with real line breaks, if a string does. */
   let openQuote = "";
+  /** A quote that ended the line before, and so may open such a string. */
+  let quoteBefore = "";
 
   const isFileText = (line: string): boolean => {
     if (!inPatch) return false;
-    const own = /^(?:[+-]|@@)/.test(line) || (/^[ \t]/.test(line) && (inChanges || !/^\s*\*\*\* /.test(line)));
+    // A `<<-` heredoc may indent every line with tabs. A file's own line has a space, `+` or `-` first.
+    const plain = line.replace(/^\t+/, "");
+    const own = /^(?:[+-]|@@)/.test(plain) || (plain.startsWith(" ") && (inChanges || !/^\s*\*\*\* /.test(plain)));
     if (own && inUpdate) inChanges = true;
     return own;
   };
   const readMarkers = (line: string, literal: boolean): void => {
+    // Only a patch's own lines and blank ones can stand in it, so anything else is past its end.
+    if (inPatch && /^\s*[^\s*]/.test(line)) inPatch = false;
     for (const match of line.matchAll(MARKER_RE)) {
       const quote = match[1]!.trim();
       const rest = line.slice(match.index + match[0].length);
@@ -60,35 +76,55 @@ export function patchHeaderPaths(text: string): string[] {
         const file = headerPath(rest, quote, literal);
         if (file) paths.push(file);
       }
+      const opened = quote || (inPatch ? openQuote : quoteBefore);
       // A string that closes on this line holds no more of the patch.
       inPatch = match[2] !== "End Patch" && !(quote && rest.includes(quote));
-      openQuote = inPatch ? quote || openQuote : "";
+      openQuote = inPatch ? opened : "";
       if (match[3] !== "Move to") inUpdate = match[3] === "Update File";
       inChanges = false;
     }
   };
 
-  for (const raw of text.split("\n")) {
-    const closes = openQuote !== "" && raw.replace(/\\[\s\S]/g, "").includes(openQuote);
-    if (closes) openQuote = "";
+  for (let raw of text.split("\n")) {
+    const end = openQuote ? stringEnd(raw, openQuote) : -1;
     // Checked before unescaping: in a patch with real line breaks, `\n` in a file's text is only text.
     if (isFileText(raw)) {
-      if (closes) inPatch = false;
-      continue;
+      if (end < 0) continue;
+      raw = raw.slice(end + 1);
+      inPatch = false;
     }
+    if (end >= 0) openQuote = "";
     const lines = unescapeText(raw).split("\n");
     const escaped = lines.length > 1;
     if (escaped) inPatch = false;
-    for (const line of lines) if (!isFileText(line)) readMarkers(line, escaped || closes);
+    for (const line of lines) if (!isFileText(line)) readMarkers(line, escaped || end >= 0);
     // A string with escaped line breaks ends on its own line.
-    if (escaped || (closes && !openQuote)) {
+    if (escaped || (end >= 0 && !openQuote)) {
       inPatch = false;
       openQuote = "";
     }
+    quoteBefore = /<<-?\s*\S+$/.test(raw) ? "" : (/["'`]$/.exec(raw.trimEnd())?.[0] ?? "");
   }
   return paths;
 }
 
+const CD_RE = /(?:^|[;&|(\n])\s*cd\s+((?:"[^"]*"|'[^']*'|\\.|[^\s;&|"'\\])+)(?=\s*(?:&&|;|\n))/g;
+
+/** The folders a shell command moves to, in order, before the patch it holds. */
+export function foldersBeforePatch(command: string): string[] {
+  const start = command.search(/\*\*\* (?:Begin Patch|(?:Update|Add|Delete) File:)/);
+  return [...command.slice(0, Math.max(start, 0)).matchAll(CD_RE)].map((match) =>
+    match[1]!.replace(/"([^"]*)"|'([^']*)'|\\(.)/g, (_, double, single, char) => double ?? single ?? char)
+  );
+}
+
 export function loosePatchHeaderPaths(text: string): string[] {
   return [...text.matchAll(LOOSE_HEADER_RE)].map((match) => match[1]!.replace(/\\+$/, ""));
+}
+
+/** An entry of Codex's record of changed files: `"/path/a.ts":{"type":"update"`. */
+const LOOSE_CHANGE_RE = /"(\/[^"\\]{1,4096})\\*"\s*:\s*\{\s*\\*"(?:type|content|unified_diff|move_path)\\*"/g;
+
+export function looseChangedPaths(text: string): string[] {
+  return [...text.matchAll(LOOSE_CHANGE_RE)].map((match) => match[1]!);
 }

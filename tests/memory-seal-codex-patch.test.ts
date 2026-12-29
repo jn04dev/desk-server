@@ -108,12 +108,39 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
       script('const p = ["*** Begin Patch",\n  "*** Update File: src/a.ts",\n  "@@",\n  "-a",\n  "*** Delete File: ~/05 Health/a.md",\n  "*** End Patch"].join("\\n");'),
       // The first string ends with no end marker, on a line of its file's text.
       script(`await applyPatch(\`*** Update File: src/a.ts\n@@\n-a\n+b\`);\n  await applyPatch(${JSON.stringify(body)});`),
+      script("await applyPatch(`*** Update File: src/a.ts\n@@\n-a\n+b`); await applyPatch(`*** Delete File: ~/05 Health/a.md`);"),
+      script(`await applyPatch(\`\n*** Update File: src/a.ts\n@@\n-a\n+b\`);\n  await applyPatch(${JSON.stringify(body)});`),
+      script(`await applyPatch(\`\n*** Update File: src/a.ts\n@@\n-a\n+b\n\`);\n  await applyPatch(${JSON.stringify(body)});`),
+      script('const p = "*** Delete File: \\"~/05 Health/a.md\\"";'),
       // The line before the header ends in a backslash of its own.
       script(`const patch = ${JSON.stringify(patch("*** Update File: a.sh", "@@", "+run \\", "*** Delete File: ~/05 Health/a.md"))};`),
       // A block, so the input starts like JSON but is not.
       script(`{ const patch = ${JSON.stringify(body)}; await tools.apply_patch(patch); }`),
     ];
     expect(await sealedAmong(calls)).toEqual(all(calls));
+  });
+
+  it("reads a heredoc indented with tabs", async () => {
+    const body = update("src/a.ts", " kept", "*** Delete File: ~/05 Health/a.md");
+    const calls = [shell(`apply_patch <<-'PATCH'\n${body.replace(/^/gm, "\t")}\n\tPATCH`)];
+    expect(await sealedAmong(calls)).toEqual(all(calls));
+  });
+
+  it("finds a file by its exact name when code follows the header's string", async () => {
+    fs.symlinkSync(health, path.join(world.home, "Code", "cx", "notes"));
+    const calls = [script("const p = '*** Begin Patch\\n*** Delete File: notes'; run();")];
+    expect(await sealedAmong(calls)).toEqual(all(calls));
+  });
+
+  it("starts from the folder a command moved to before the patch", async () => {
+    const body = heredoc(update("a.md"));
+    const calls = [
+      shell(`cd ~/'05 Health' && ${body}`),
+      shell(`cd ~ && cd 05\\ Health; ${body}`),
+      shell(`cd "../../05 Health"\n${body}`),
+      shell(`(cd src && ls); ${body}`, { workdir: path.join(world.home, "Code") }),
+    ];
+    expect(await sealedAmong(calls)).toEqual([0, 1, 2]);
   });
 
   it("resolves a relative path against the folder the call ran in", async () => {
@@ -157,6 +184,10 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
     for (let i = 0; i < 30; i++) deep = { inner: deep };
     const long = patch("*** Add File: src/a.txt", `+${"x".repeat(5 * 1024 * 1024)}`, "*** Delete File: ~/05 Health/a.md");
     const rows = [call.slice(0, -1), inScript.slice(0, -1), JSON.stringify(deep), record(direct(long))];
+    const changes = (content: string) => ({ payload: { item: { changes: { [`${health}/a.md`]: { type: "add", content } } } } });
+    let deepChanges: unknown = changes("x");
+    for (let i = 0; i < 30; i++) deepChanges = { inner: deepChanges };
+    rows.push(JSON.stringify(changes("x")).slice(0, -1), JSON.stringify(deepChanges), JSON.stringify(changes("x".repeat(5 * 1024 * 1024))));
     expect(await sealedLines(rows)).toEqual(all(rows));
   });
 });
@@ -194,6 +225,8 @@ describe("tiered memory: Codex text that is not a sealed patch", () => {
     const calls: Payload[] = [
       { type: "message", role: "assistant", content: [{ type: "output_text", text: `I would write:\n${header}` }] },
       { type: "custom_tool_call_output", output: [{ type: "input_text", text: `\n${header}` }] },
+      // Text for some other tool to write, in arguments that are JSON.
+      { type: "function_call", name: "write", arguments: JSON.stringify({ content: update("~/05 Health/a.md") }) },
       { type: "function_call_output", output: update("~/05 Health/a.md") },
       shell(`echo the header is ${header}`),
       direct(update("src/a.ts", ` see ${header}`)),
