@@ -159,9 +159,13 @@ export function createSealCheck(
     return isSealed(absolute(value, base), kind);
   };
 
-  const window = (text: string): boolean => {
+  const looseKeys = (text: string): boolean => {
     let sealed = false;
     for (const match of text.matchAll(LOOSE_RE)) sealed = check(match[1]!.toLowerCase(), match[2]!) || sealed;
+    return sealed;
+  };
+  const window = (text: string): boolean => {
+    const sealed = looseKeys(text);
     const files = [...loosePatchHeaderPaths(text), ...looseChangedPaths(text)];
     return files.some((file) => check("file_path", file)) || sealed;
   };
@@ -176,9 +180,14 @@ export function createSealCheck(
     if (Array.isArray(text)) return text.some((part) => typeof part === "string" && patchSealed(node, part));
     if (typeof text !== "string" || !mentionsPatchHeader(text)) return false;
     // A `cd` may fail, or be undone when a subshell ends, so each one either counts or does not.
-    const bases = new Set([callFolder(node)]);
+    const start = callFolder(node);
+    const bases = new Set([start]);
+    let moved = start;
     for (const to of foldersBeforePatch(text)) {
       for (const from of [...bases]) if (bases.size < MAX_PATCH_FOLDERS) bases.add(absolute(to, from));
+      // Past the limit, still every `cd` in turn, and each one by itself.
+      moved = absolute(to, moved);
+      bases.add(moved).add(absolute(to, start));
     }
     return patchHeaderPaths(text).some((file) => [...bases].some((base) => check("file_path", file, base)));
   };
@@ -199,7 +208,8 @@ export function createSealCheck(
         try {
           value = JSON.parse(raw);
         } catch {
-          sealed = window(raw) || sealed;
+          // A script can start with a bracket too. `patchSealed` reads its patch, and knows a file's own lines.
+          sealed = (/^\s*\{\s*"/.test(raw) ? window(raw) : looseKeys(raw)) || sealed;
         }
       }
       if (PATCH_KEYS.has(key)) sealed = patchSealed(node, value) || sealed;
