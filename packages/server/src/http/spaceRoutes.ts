@@ -131,6 +131,8 @@ export function registerSpaceRoutes(
     });
   });
 
+  app.get("/api/spaces/agents", async (c) => c.json(await herdr.listAgentChoices()));
+
   app.post("/api/spaces/create", async (c) => {
     const body = await c.req.json().catch(() => null);
     const decoded = Schema.decodeUnknownEither(SpaceCreateRequest)(body);
@@ -153,6 +155,7 @@ export function registerSpaceRoutes(
         cwd: decoded.right.cwd,
         brief: decoded.right.brief,
         model: decoded.right.model,
+        agent: decoded.right.agent,
         remotePort: portKind === "remote",
         deviceId,
         portKind,

@@ -5,6 +5,7 @@ import { Hono } from "hono";
 import {
   EMPTY_FLEET_TELEMETRY,
   type DeskSnapshot,
+  type ServerIdentity,
 } from "@desk-v2/schema";
 import type { AskJakeAdapterApi } from "./adapters/askJake.js";
 import type { ChecklistServiceApi } from "./adapters/checklist.js";
@@ -67,12 +68,13 @@ import { registerRolloverRoutes } from "./http/rolloverRoutes.js";
 import { registerSecuritySettingsRoutes } from "./http/securitySettingsRoutes.js";
 import { makeSendRefresh } from "./http/sendRefresh.js";
 import { registerSpaceRoutes } from "./http/spaceRoutes.js";
+import { registerSystemRoutes } from "./http/systemRoutes.js";
 import { registerTerminalRoutes } from "./http/terminalRoutes.js";
 import { registerVoiceSpeakerGateRoutes } from "./http/voiceSpeakerGateRoutes.js";
 import { attachDeskWebSockets, type DeskWebSocketsApi } from "./http/wsUpgrade.js";
 import { withoutHeldSpaces } from "./heldSpaces.js";
 import type { MemoryServiceApi } from "./memory/service.js";
-import { createMemoryMonitor, readProcessMemoryStats } from "./memoryGuard.js";
+import { createMemoryMonitor } from "./memoryGuard.js";
 import {
   createMacReleaseService,
   registerMacReleaseRoutes,
@@ -91,6 +93,7 @@ import {
 } from "./security/cryptoAuth.js";
 import type { DeviceLookup, PortKind, SecurityGuardApi } from "./security/guard.js";
 import type { EventStoreApi } from "./store/sqlite.js";
+import { createServerIdentity } from "./version.js";
 import type { VoiceServiceApi } from "./voice/hub.js";
 import { createSpeakerGateController, type SpeakerGateController } from "./voice/speakerVerifier.js";
 import type { StaleAgyGuardApi } from "./voice/staleAgyGuard.js";
@@ -98,6 +101,8 @@ import { extractVoiceClientMeta, extractVoiceRequestedCapabilities } from "./voi
 
 export interface DeskServerDeps {
   readonly cfg: DeskConfig;
+  /** Both listeners get the same one. */
+  readonly identity?: ServerIdentity;
   readonly guard: SecurityGuardApi;
   readonly store: EventStoreApi;
   readonly deviceLookup?: DeviceLookup;
@@ -600,17 +605,19 @@ export function createDeskServer(
     linearWrite: deps.linearWrite,
   });
 
-  app.get("/api/health", (c) =>
-    c.json({
-      ok: true,
-      service: "desk-v2",
-      portKind,
-      port: portKind === "remote" ? deps.cfg.tailnet.port : deps.cfg.port,
-      herdrOnline: latestSnapshot.herdrOnline,
-      spaces: latestSnapshot.spaces.length,
-      memory: readProcessMemoryStats(),
-    })
-  );
+  registerSystemRoutes(app, {
+    portKind,
+    port: portKind === "remote" ? deps.cfg.tailnet.port : deps.cfg.port,
+    identity: deps.identity ?? createServerIdentity(deps.cfg.backendMode),
+    herdr: deps.herdr,
+    localUnlock,
+    isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
+      deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
+    getShownSnapshot: () => latestSnapshot,
+    getSnapshot: liveSnapshot,
+    refreshSnapshot,
+    triggerRefresh,
+  });
 
   app.get("/api/snapshot", async (c) => {
     if (latestSnapshot.spaces.length === 0 && !latestSnapshot.herdrOnline) {

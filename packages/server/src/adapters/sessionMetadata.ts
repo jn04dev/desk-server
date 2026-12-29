@@ -1,9 +1,8 @@
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import type { AgentKind, PaneStatus } from "@desk-v2/schema";
+import type { SessionBackend } from "../backend/sessionBackend.js";
 import {
   encodeClaudeProjectDirName,
   findClaudeTranscriptPathAsync,
@@ -22,8 +21,6 @@ import {
 
 export { encodeClaudeProjectDirName };
 export * from "./sessionMetadataParsers.js";
-
-const execFileAsync = promisify(execFile);
 
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const STATUS_FILE_MAX_BYTES = 64 * 1024;
@@ -332,7 +329,7 @@ export interface PaneMetadataResolverApi {
 }
 
 export function createPaneMetadataResolver(opts: {
-  readonly herdrBin: string;
+  readonly backend?: Pick<SessionBackend, "readPane">;
   readonly homeDir?: string;
   readonly clock?: () => number;
   readonly probeBudgetMs?: number;
@@ -349,13 +346,14 @@ export function createPaneMetadataResolver(opts: {
   const readVisibleTerminal =
     opts.readVisibleTerminal ??
     (async (paneId: string): Promise<string | null> => {
+      if (!opts.backend) return null;
       try {
-        const { stdout } = await execFileAsync(
-          opts.herdrBin,
-          ["pane", "read", paneId, "--source", "visible", "--format", "text"],
-          { timeout: VISIBLE_READ_TIMEOUT_MS, maxBuffer: 512 * 1024 }
-        );
-        return stdout;
+        return await opts.backend.readPane(paneId, {
+          source: "visible",
+          format: "text",
+          timeoutMs: VISIBLE_READ_TIMEOUT_MS,
+          maxBuffer: 512 * 1024,
+        });
       } catch {
         return null;
       }

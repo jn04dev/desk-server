@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Pane, Space } from "@desk-v2/schema";
+import { createHerdrBackend } from "../backend/herdrBackend.js";
+import type { SessionBackend } from "../backend/sessionBackend.js";
 import { sanitizeForDisplay } from "../privacy.js";
 import {
   defaultExec,
@@ -63,6 +65,8 @@ export interface StaleAgyNotificationPayload {
 
 export interface StaleAgyGuardDeps {
   readonly agyBinPath?: string;
+  readonly backend?: SessionBackend;
+  /** Used, with `execFile`, when no `backend` is given. */
   readonly herdrBin?: string;
   readonly lsofBin?: string;
   readonly platform?: NodeJS.Platform;
@@ -366,11 +370,11 @@ const VOICE_PREFLIGHT_CACHE_TTL_MS = 2_500;
 
 export function createStaleAgyGuard(deps: StaleAgyGuardDeps = {}): StaleAgyGuardApi {
   const agyBinPath = deps.agyBinPath ?? DEFAULT_AGY_BIN_PATH;
-  const herdrBin = deps.herdrBin ?? "herdr";
   const lsofBin = deps.lsofBin ?? DEFAULT_LSOF_BIN;
   const platform = deps.platform ?? process.platform;
   const enabled = deps.enabled ?? platform === "darwin";
   const runExec = deps.execFile ?? defaultExec;
+  const backend = deps.backend ?? createHerdrBackend({ herdrBin: deps.herdrBin, exec: runExec });
   const statBinary = deps.statBinary ?? defaultStatBinary;
   const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
   const clock = deps.clock ?? Date.now;
@@ -380,11 +384,7 @@ export function createStaleAgyGuard(deps: StaleAgyGuardDeps = {}): StaleAgyGuard
     deps.notify ??
     (async (payload: StaleAgyNotificationPayload) => {
       try {
-        await runExec(
-          herdrBin,
-          ["notification", "show", payload.title, "--body", payload.body, "--sound", "none"],
-          { timeout: 2500 }
-        );
+        await backend.notify(payload.title, payload.body);
       } catch {
         // Herdr notifications are best-effort; never fail snapshot or voice checks.
       }
@@ -439,10 +439,7 @@ export function createStaleAgyGuard(deps: StaleAgyGuardDeps = {}): StaleAgyGuard
 
     let procMatch: AgyProcessInfoMatch | null = null;
     try {
-      const { stdout } = await runExec(herdrBin, ["pane", "process-info", "--pane", paneId], {
-        timeout: 2000,
-      });
-      procMatch = extractAgyPidFromProcessInfo(stdout);
+      procMatch = extractAgyPidFromProcessInfo(await backend.readProcessInfo(paneId));
     } catch {
       procMatch = null;
     }

@@ -31,6 +31,7 @@ import {
   VoiceStatus,
 } from "./models.js";
 import { SpaceGroupsSummary } from "./spaceGroups.js";
+import { AgentCli } from "./system.js";
 
 export const VOICE_SUBPROTOCOL = "desk-voice-v1" as const;
 export const VOICE_DTX_CAPABILITY = "voice-dtx-v1" as const;
@@ -387,6 +388,8 @@ export const SpaceCreateRequest = Schema.Struct({
   cwd: Schema.optional(Schema.String),
   brief: Schema.optional(Schema.String),
   model: Schema.optional(Schema.String),
+  /** One of `GET /api/spaces/agents`. Left out, Desk goes by the model, then by what is installed. */
+  agent: Schema.optional(AgentCli),
 });
 export type SpaceCreateRequest = typeof SpaceCreateRequest.Type;
 

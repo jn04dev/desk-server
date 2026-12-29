@@ -1,9 +1,7 @@
-import { execFile } from "node:child_process";
-import net from "node:net";
-import { promisify } from "node:util";
+import type net from "node:net";
 import type { DeskSnapshot } from "@desk-v2/schema";
-
-const execFileAsync = promisify(execFile);
+import { createHerdrBackend } from "../backend/herdrBackend.js";
+import type { SessionBackend } from "../backend/sessionBackend.js";
 
 /** Lets the events of one action (a new Space brings a tab and a pane) end up in one refresh. */
 const COALESCE_MS = 100;
@@ -17,7 +15,6 @@ const STABLE_STREAM_MS = 10_000;
 const WAIT_MIN_GAP_MS = 500;
 const WAIT_RETRY_MS = 30_000;
 const MAX_AGENT_WAITS = 32;
-const MAX_LINE_CHARS = 1_000_000;
 
 const LIFECYCLE_EVENTS = [
   "workspace.created",
@@ -35,42 +32,6 @@ const LIFECYCLE_EVENTS = [
 ];
 const AGENT_STATUSES = ["idle", "working", "blocked", "done", "unknown"];
 
-interface HerdrReply {
-  readonly result?: { readonly type?: string; readonly agent?: { readonly agent_status?: string } };
-  readonly error?: { readonly code?: string };
-}
-
-/** One request on its own connection: Herdr answers a single request per connection. */
-function request(
-  socketPath: string,
-  method: string,
-  params: unknown,
-  onReply: (reply: HerdrReply) => void,
-  onClose: () => void
-): net.Socket {
-  const socket = net.connect(socketPath);
-  let pending = "";
-  socket.setEncoding("utf8");
-  socket.unref();
-  socket.on("data", (chunk: string) => {
-    const lines = (pending + chunk).split("\n");
-    pending = lines.pop() ?? "";
-    if (pending.length > MAX_LINE_CHARS) socket.destroy();
-    for (const line of lines) {
-      if (socket.destroyed) return;
-      try {
-        onReply(JSON.parse(line) as HerdrReply);
-      } catch {
-        socket.destroy();
-      }
-    }
-  });
-  socket.on("error", () => {});
-  socket.on("close", onClose);
-  socket.write(`${JSON.stringify({ id: `desk:${method}`, method, params })}\n`);
-  return socket;
-}
-
 export interface HerdrEventsApi {
   /** Tells the watcher which agents exist, from each new snapshot. */
   readonly onSnapshot: (snap: DeskSnapshot) => void;
@@ -87,9 +48,12 @@ export interface HerdrEventsApi {
  * until that agent has an event.
  */
 export function createHerdrEvents(opts: {
-  readonly herdrBin: string;
+  readonly backend?: SessionBackend;
+  /** Used when no `backend` is given. */
+  readonly herdrBin?: string;
   readonly refresh: () => Promise<DeskSnapshot>;
 }): HerdrEventsApi {
+  const backend = opts.backend ?? createHerdrBackend({ herdrBin: opts.herdrBin });
   let stopped = false;
   let socketPath = "";
   let stream: net.Socket | null = null;
@@ -148,7 +112,7 @@ export function createHerdrEvents(opts: {
   const waitForStatusChange = (paneId: string, wait: AgentWait) => {
     const startedMs = Date.now();
     let retryMs = WAIT_RETRY_MS;
-    wait.socket = request(
+    wait.socket = backend.openRequest(
       socketPath,
       "agent.wait",
       // Without a known status any one matches, so the first reply just reports the current one.
@@ -174,16 +138,11 @@ export function createHerdrEvents(opts: {
   };
 
   const connect = async () => {
-    socketPath = await execFileAsync(opts.herdrBin, ["status", "server", "--json"], { timeout: 3000 })
-      .then((r) => {
-        const status = JSON.parse(r.stdout) as { running?: boolean; socket?: string };
-        return status.running && status.socket ? status.socket : "";
-      })
-      .catch(() => "");
+    socketPath = await backend.findSocket();
     if (stopped) return;
     if (!socketPath) return reconnect();
     const startedMs = Date.now();
-    stream = request(
+    stream = backend.openRequest(
       socketPath,
       "events.subscribe",
       { subscriptions: LIFECYCLE_EVENTS.map((type) => ({ type })) },

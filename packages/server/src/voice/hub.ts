@@ -29,6 +29,7 @@ import {
   recoverStaleAudioStateDetailed,
   restoreMacAudioRoute,
   validateNativeCliTarget,
+  voiceBackend,
   withAudioRouteFileLock,
   type NativeCliController,
   type NativeCliExecDeps,
@@ -359,8 +360,7 @@ export function makeVoiceService(opts: {
             findActiveAgyVoicePane({
               spaces: opts.getSnapshot().spaces,
               preferredPaneId: target.paneId,
-              herdrBin: nativeCfg.herdrBin,
-              execFile: nativeDeps.execFile,
+              backend: voiceBackend(nativeCfg, nativeDeps.execFile),
             }),
             readEngineStatus(),
           ]);

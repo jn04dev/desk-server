@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { Data, Effect } from "effect";
-import { DEFAULT_LINEAR_TEAM_KEY, type LocalLockMode, type VoiceEngineKind } from "@desk-v2/schema";
+import { Data, Effect, Schema } from "effect";
+import { BackendMode, DEFAULT_LINEAR_TEAM_KEY, type LocalLockMode, type VoiceEngineKind } from "@desk-v2/schema";
 import {
   createSecuritySettingsController,
   DEFAULT_LOCAL_LOCK_MODE,
@@ -123,6 +123,8 @@ export interface DeskConfig {
   readonly linear?: LinearConfig;
   readonly approvals?: ApprovalsConfig;
   readonly spaceGroups?: SpaceGroupsConfig;
+  /** Only config.json sets it, so a restart from another place cannot switch it. Missing means "external". */
+  readonly backendMode?: BackendMode;
   readonly fixturePath: string | null;
 }
 
@@ -314,7 +316,7 @@ export async function readKeychainSecret(service: string): Promise<string | null
   }
 }
 
-export function validateVoiceConfig(raw: unknown): Effect.Effect<VoiceConfig, ConfigError> {
+export function validateVoiceConfig(raw: unknown, herdrBin = "herdr"): Effect.Effect<VoiceConfig, ConfigError> {
   return Effect.try({
     try: () => {
       const root = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
@@ -469,7 +471,7 @@ export function validateVoiceConfig(raw: unknown): Effect.Effect<VoiceConfig, Co
           nRaw.switchAudioBin ?? nRaw.switch_audio_bin,
           nDefaults.switchAudioBin
         ),
-        herdrBin: readSafeBin("voice.nativeCli.herdrBin", nRaw.herdrBin ?? nRaw.herdr_bin, nDefaults.herdrBin),
+        herdrBin: readSafeBin("voice.nativeCli.herdrBin", nRaw.herdrBin ?? nRaw.herdr_bin, herdrBin),
         echoGuardTailMs: readBoundedMs(
           "voice.nativeCli.echoGuardTailMs",
           nRaw.echoGuardTailMs ?? nRaw.echo_guard_tail_ms,
@@ -562,7 +564,13 @@ export function loadConfig(overrides: Partial<DeskConfig> = {}): Effect.Effect<D
         return yield* Effect.fail(new ConfigError({ key: "config.json", message: `invalid JSON: ${String(err)}` }));
       }
     }
-    const voice = overrides.voice ?? (yield* validateVoiceConfig(rawJson));
+    const { backendMode: storedMode = "external" } = rawJson;
+    const backendMode = overrides.backendMode ?? storedMode;
+    if (!Schema.is(BackendMode)(backendMode)) {
+      return yield* Effect.fail(
+        new ConfigError({ key: "backendMode", message: 'backendMode must be "external" or "embedded"' })
+      );
+    }
     const port = overrides.port ?? Number(process.env.DESK_V2_PORT ?? 8765);
     const host = overrides.host ?? "127.0.0.1";
     let v1Tailnet: Record<string, unknown> = {};
@@ -706,6 +714,7 @@ export function loadConfig(overrides: Partial<DeskConfig> = {}): Effect.Effect<D
       herdrBin: rawHerdrBin.includes("/") || rawHerdrBin.startsWith("~") ? expandHomePath(rawHerdrBin, home) : rawHerdrBin,
       ffBinDir: path.resolve(expandHomePath(rawFfBinDir, home)),
     };
+    const voice = overrides.voice ?? (yield* validateVoiceConfig(rawJson, pathsCfg.herdrBin));
 
     const linRaw =
       rawJson.linear && typeof rawJson.linear === "object" && !Array.isArray(rawJson.linear)
@@ -759,6 +768,7 @@ export function loadConfig(overrides: Partial<DeskConfig> = {}): Effect.Effect<D
       linear,
       approvals: yield* resolveApprovalsConfig(rawJson, home, overrides.approvals),
       spaceGroups: yield* resolveSpaceGroupsConfig(rawJson, overrides.spaceGroups),
+      backendMode,
       fixturePath: overrides.fixturePath ?? process.env.DESK_V2_FIXTURE ?? null,
     };
   });

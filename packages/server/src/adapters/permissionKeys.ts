@@ -1,11 +1,10 @@
-import { execFile } from "node:child_process";
 import crypto from "node:crypto";
-import { promisify } from "node:util";
 import {
   TERMINAL_ALLOWED_KEYS,
   type AgentKind,
   type TerminalAllowedKey,
 } from "@desk-v2/schema";
+import type { SessionBackend } from "../backend/sessionBackend.js";
 import { hasRemoteShellEscape, refuseControlChars, sanitizeForDisplay, stripAnsi } from "../privacy.js";
 import { ESC_DISABLED_FILE_REVIEW_RE } from "./agyApprovalDialogs.js";
 import {
@@ -17,7 +16,6 @@ import {
   NUMBERED_OPTION_RE,
 } from "./permissionPromptPatterns.js";
 
-const execFileAsync = promisify(execFile);
 const PROMPT_HMAC_SECRET = crypto.randomBytes(32);
 
 export function extractExecErrorDetail(err: unknown): { readonly detail: string; readonly timedOut: boolean } {
@@ -39,20 +37,16 @@ export function extractExecErrorDetail(err: unknown): { readonly detail: string;
 /**
  * Shared single-source-of-truth helper for reading a pane's visible text screen so snapshot
  * prompt hashing (`herdr.ts`) and live verification (`permissionResponder.ts`) always run
- * identical `herdr pane read` CLI arguments.
+ * the identical read.
  */
 export async function readVisiblePaneScreen(
-  herdrBin: string,
+  backend: SessionBackend,
   paneId: string,
   timeoutMs = 3000
 ): Promise<{ readonly ok: boolean; readonly text: string }> {
   try {
-    const { stdout } = await execFileAsync(
-      herdrBin,
-      ["pane", "read", paneId, "--source", "visible", "--format", "text"],
-      { timeout: timeoutMs, maxBuffer: 512 * 1024 }
-    );
-    return { ok: true, text: stdout };
+    const text = await backend.readPane(paneId, { source: "visible", format: "text", timeoutMs, maxBuffer: 512 * 1024 });
+    return { ok: true, text };
   } catch {
     return { ok: false, text: "" };
   }

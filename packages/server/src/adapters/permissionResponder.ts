@@ -1,5 +1,3 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { Effect } from "effect";
 import type {
   AgentKind,
@@ -11,6 +9,7 @@ import type {
   Space,
   TerminalAllowedKey,
 } from "@desk-v2/schema";
+import type { SessionBackend } from "../backend/sessionBackend.js";
 import { sanitizeForDisplay } from "../privacy.js";
 import type { EventStoreApi } from "../store/sqlite.js";
 import { clearPendingHookHint, extractVisibleConfirmTag, isActiveHookDialogVisible } from "./hookApprovals.js";
@@ -23,7 +22,6 @@ import {
   readVisiblePaneScreen,
   resolvePermissionInput,
 } from "./permissionKeys.js";
-import { parseAgentGetInfo } from "./herdrAgentInfo.js";
 import { planSelectsAlwaysOption, resolveOptionSelection } from "./permissionOptions.js";
 import {
   awaitPostSendPaneState,
@@ -36,8 +34,6 @@ import {
   type PostSendPaneState,
 } from "./permissionVerify.js";
 import { MAX_SNAPSHOT_AGE_MS, type HerdrRuntimeState } from "./herdrTerminal.js";
-
-const execFileAsync = promisify(execFile);
 
 const PANE_ID_RE = /^w[A-Za-z0-9]+:p[A-Za-z0-9]+$/;
 
@@ -107,7 +103,7 @@ export interface RespondPermissionInput {
 }
 
 export function makePermissionResponder(ctx: {
-  readonly herdrBin: string;
+  readonly backend: SessionBackend;
   readonly store: EventStoreApi;
   readonly stateDir?: string;
   readonly permissionPostSendWaitMs: number;
@@ -123,7 +119,7 @@ export function makePermissionResponder(ctx: {
   };
 }) {
   const {
-    herdrBin,
+    backend,
     store,
     stateDir,
     permissionPostSendWaitMs,
@@ -132,6 +128,8 @@ export function makePermissionResponder(ctx: {
     verifyLiveAgentPane,
     fixture,
   } = ctx;
+  const readStateSeq = (paneId: string): Promise<string | null> =>
+    backend.getAgent(paneId).then((agent) => agent.stateSeq, () => null);
 
   const withPaneLock = createPaneMutex();
   const consumedLedger = createConsumedPromptLedger();
@@ -347,7 +345,7 @@ export function makePermissionResponder(ctx: {
             };
           }
 
-          const readVisibleScreen = () => readVisiblePaneScreen(herdrBin, paneId, 3000);
+          const readVisibleScreen = () => readVisiblePaneScreen(backend, paneId, 3000);
 
           let visibleText = "";
           const readRes = await readVisibleScreen();
@@ -383,9 +381,7 @@ export function makePermissionResponder(ctx: {
             }
             let postReadSeq = postReadCheck.stateSeq;
             if (postReadSeq === null) {
-              postReadSeq = await execFileAsync(herdrBin, ["agent", "get", paneId], { timeout: 3000 })
-                .then((r) => parseAgentGetInfo(r.stdout).stateSeq)
-                .catch(() => null);
+              postReadSeq = await readStateSeq(paneId);
             }
             if (liveStateSeq !== null && postReadSeq !== liveStateSeq) {
               state.visiblePromptCache.delete(paneId);
@@ -399,9 +395,7 @@ export function makePermissionResponder(ctx: {
             }
             liveStateSeq = postReadSeq;
           } else if (liveStateSeq === null) {
-            liveStateSeq = await execFileAsync(herdrBin, ["agent", "get", paneId], { timeout: 3000 })
-              .then((r) => parseAgentGetInfo(r.stdout).stateSeq)
-              .catch(() => null);
+            liveStateSeq = await readStateSeq(paneId);
           }
           const snapshotHadStateSeq = Boolean((state.paneStateSeqs.get(paneId) ?? "").trim());
           if ((requiresPromptIdentity || expectedHash) && liveStateSeq === null && snapshotHadStateSeq) {
@@ -481,7 +475,7 @@ export function makePermissionResponder(ctx: {
           if (preSendAuthErr) return preSendAuthErr;
 
           const readPostSendState = () =>
-            awaitPostSendPaneState(herdrBin, paneId, effectiveStateSeq, permissionPostSendWaitMs, resolvedAgent);
+            awaitPostSendPaneState(backend, paneId, effectiveStateSeq, permissionPostSendWaitMs, resolvedAgent);
           const checkSamePromptUnverifiable = (post: PostSendPaneState) =>
             isSamePromptInstanceUnverifiable(post, beforeFingerprint, effectiveStateSeq, resolvedAgent);
           const checkStillSameBlocked = (post: PostSendPaneState) =>
@@ -520,7 +514,7 @@ export function makePermissionResponder(ctx: {
             // in Herdr (out of scope for this PR).
             if (plan.text) {
               if (shouldVerifyCleared) confirmingSendAttempted = true;
-              await execFileAsync(herdrBin, ["pane", "send-text", paneId, plan.text], { timeout: 6000 });
+              await backend.sendText(paneId, plan.text);
               textDelivered = true;
             }
             const sentKeys: TerminalAllowedKey[] = [...plan.keys];
@@ -539,7 +533,7 @@ export function makePermissionResponder(ctx: {
             } else {
               if (plan.keys.length > 0) {
                 if (shouldVerifyCleared) confirmingSendAttempted = true;
-                await execFileAsync(herdrBin, ["pane", "send-keys", paneId, ...plan.keys], { timeout: 6000 });
+                await backend.sendKeys(paneId, plan.keys);
                 keysDelivered = true;
               }
               if (!shouldVerifyCleared) {
@@ -579,16 +573,14 @@ export function makePermissionResponder(ctx: {
                     // Astra R5 HIGH #1: Re-verify live state_change_seq AFTER readPostSendState's screen
                     // read right before firing fallback Enter so a seq bump during the screen read cannot
                     // approve a newly arrived identical prompt.
-                    const postVerifySeq = await execFileAsync(herdrBin, ["agent", "get", paneId], { timeout: 3000 })
-                      .then((r) => parseAgentGetInfo(r.stdout).stateSeq)
-                      .catch(() => null);
+                    const postVerifySeq = await readStateSeq(paneId);
                     if (postVerifySeq === null || postVerifySeq !== effectiveStateSeq) {
                       fallbackSeqUncertain = true;
                     } else {
                       // Astra HIGH #5: Re-verify authorization again right before sending fallback enter
                       fallbackAuthErr = checkAuth();
                       if (!fallbackAuthErr) {
-                        await execFileAsync(herdrBin, ["pane", "send-keys", paneId, "enter"], { timeout: 6000 });
+                        await backend.sendKeys(paneId, ["enter"]);
                         sentKeys.push("enter");
                         post = await readPostSendState();
                       }
