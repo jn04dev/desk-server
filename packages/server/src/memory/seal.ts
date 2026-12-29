@@ -7,13 +7,22 @@ import {
   isPrivatePath,
   type PrivacyPathPolicy,
 } from "../privacy.js";
+import {
+  foldersMovedTo,
+  looseChangedPaths,
+  mayChangeFolder,
+  mentionsPatchHeader,
+  readPatchHeaders,
+} from "./patchPaths.js";
 
 /**
  * Decides whether a transcript touched a sealed folder. Sealed means: the session worked in one, or a
- * tool was given a path inside one. Shell command text is not parsed for paths.
+ * tool was given a path inside one, or a Codex patch named one. Shell command text is not otherwise
+ * parsed for paths.
  *
  * A path is checked as written, with its `..` resolved as text (as most tools do), and as the system
- * would follow either through links. Any of these can seal; a path that cannot be followed does.
+ * would follow either through links. Any of these can seal; a path that cannot be followed does. So does a
+ * patch whose files cannot be placed: a relative path when the folder it starts from is unclear.
  *
  * An absolute argument called just "path" that leads nowhere under `fileRoots` is as likely a web route
  * such as `/api/health`, so only the owner's own patterns can seal it. The name `.env` alone seals nothing, or every coding session would
@@ -21,7 +30,7 @@ import {
  */
 
 /** Raise when what this module looks at changes, so stored sessions are checked again. */
-const SEAL_RULES_VERSION = 5;
+const SEAL_RULES_VERSION = 6;
 
 const ENV_FILE_RE = /^\.env(?:\.|$)/;
 
@@ -37,14 +46,22 @@ const PATH_KEYS = new Set([
   "directorypath",
   "searchdirectory",
   "searchpath",
+  "move_path",
 ]);
 /** Keys whose string value is itself JSON: Codex and Antigravity pass tool arguments that way. */
 const ENCODED_KEYS = new Set(["arguments", "input", "args"]);
+/** Keys whose text, or list of texts, may hold a Codex patch. A message or a tool's output is not one. */
+const PATCH_KEYS = new Set([...ENCODED_KEYS, "cmd", "command", "patch"]);
+/** Codex's record of an applied patch: an object with each changed file's absolute path as a key. */
+const CHANGES_KEY = "changes";
 const MAX_DEPTH = 16;
+/** How many folders a patch may start from, and how many paths that may give, before it counts as unclear. */
+const MAX_PATCH_FOLDERS = 64;
+const MAX_PATCH_PATHS = 5_000;
 
 const KEY_NAMES = [...FOLDER_KEYS, ...PATH_KEYS].join("|");
 /** Lines without one of these have nothing to check, and are not parsed a second time. */
-const MENTIONS_RE = new RegExp(`(?:${KEY_NAMES})\\\\*"`, "i");
+const MENTIONS_RE = new RegExp(`(?:${KEY_NAMES}|${CHANGES_KEY})\\\\*"`, "i");
 /** For text that cannot be parsed or walked: any such key and value, however deeply its quotes are escaped. */
 const LOOSE_RE = new RegExp(`"(${KEY_NAMES})\\\\*"\\s*:\\s*(?:\\\\*")+([^"\\\\]+)`, "gi");
 
@@ -127,25 +144,65 @@ export function createSealCheck(
     return answer;
   };
 
-  const check = (key: string, raw: string): boolean => {
+  /** Joined as text: `path.join` would drop a `..` that means something else after a link. */
+  const absolute = (value: string, base: string | null): string => {
+    if (value === "~" || value.startsWith("~/")) return `${fileRoots[0]!}${value.slice(1)}`;
+    // With no folder on record it could be anywhere, so its own names decide.
+    return path.isAbsolute(value) ? value : `${base ?? fileRoots[0]!}${path.sep}${value}`;
+  };
+  const check = (key: string, raw: string, base = folder): boolean => {
     let value = raw.trim();
     // Antigravity stores some arguments as a JSON string inside a string.
     if (value.length > 1 && value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
     if (!value || value.length > 4_096 || value.includes("\n")) return false;
-    // Joined as text: `path.join` would drop a `..` that means something else after a link.
     let kind: Kind = "file";
     if (FOLDER_KEYS.has(key)) kind = "folder";
     else if (key === "path" && path.isAbsolute(value)) kind = "file or web route";
-    if (value === "~" || value.startsWith("~/")) value = `${fileRoots[0]!}${value.slice(1)}`;
-    // With no folder on record it could be anywhere, so its own names decide.
-    else if (!path.isAbsolute(value)) value = `${folder ?? fileRoots[0]!}${path.sep}${value}`;
-    return isSealed(value, kind);
+    return isSealed(absolute(value, base), kind);
   };
 
-  const window = (text: string): boolean => {
+  const looseKeys = (text: string): boolean => {
     let sealed = false;
     for (const match of text.matchAll(LOOSE_RE)) sealed = check(match[1]!.toLowerCase(), match[2]!) || sealed;
     return sealed;
+  };
+  const window = (text: string): boolean => {
+    const sealed = looseKeys(text);
+    return looseChangedPaths(text).some((file) => check("file_path", file)) || patchSealed({}, text) || sealed;
+  };
+
+  /** The folder a tool call names for itself, which its patch's relative paths start from. */
+  const callFolder = (node: object): string | null => {
+    const named = Object.entries(node).find(([name, value]) => FOLDER_KEYS.has(name.toLowerCase()) && typeof value === "string");
+    const value = (named?.[1] as string | undefined)?.trim();
+    return value ? absolute(value, folder) : folder;
+  };
+  const patchSealed = (node: object, text: unknown): boolean => {
+    if (Array.isArray(text)) return text.some((part) => typeof part === "string" && patchSealed(node, part));
+    if (typeof text !== "string" || !mentionsPatchHeader(text)) return false;
+    const { files, possibleFiles, around } = readPatchHeaders(text);
+    const start = callFolder(node);
+    const isRelative = (file: string) => !path.isAbsolute(file) && file !== "~" && !file.startsWith("~/");
+    // A backslash left in a path is an escape that was not read.
+    if (possibleFiles.some((file) => file.includes("\\"))) return true;
+    if (possibleFiles.some(isRelative) && mayChangeFolder(around)) return true;
+    if (possibleFiles.some((file) => check("file_path", file, start))) return true;
+
+    const relative = files.filter(isRelative);
+    const folders = relative.length > 0 ? foldersMovedTo(around) : [];
+    if (folders === null) return true;
+    // A `cd` may fail, be undone when a subshell ends, or come after the patch and still apply, as in a loop,
+    // so each one either counts or does not.
+    const bases = new Set([start]);
+    for (const to of folders) {
+      for (const from of [...bases]) bases.add(absolute(to, from));
+      if (bases.size > MAX_PATCH_FOLDERS) return true;
+    }
+    if (bases.size > 1 && bases.size * relative.length > MAX_PATCH_PATHS) return true;
+    return (
+      files.some((file) => check("file_path", file, start)) ||
+      relative.some((file) => [...bases].some((base) => check("file_path", file, base)))
+    );
   };
 
   /** Set when `walk` stops short of the bottom, so the line needs the loose scan too. */
@@ -157,18 +214,24 @@ export function createSealCheck(
       return false;
     }
     let sealed = false;
-    for (const [name, value] of Object.entries(node)) {
+    for (const [name, raw] of Object.entries(node)) {
       const key = name.toLowerCase();
+      let value: unknown = raw;
+      if (typeof raw === "string" && ENCODED_KEYS.has(key) && /^\s*[[{]/.test(raw)) {
+        try {
+          value = JSON.parse(raw);
+        } catch {
+          sealed = looseKeys(raw) || sealed;
+        }
+      }
+      if (PATCH_KEYS.has(key)) sealed = patchSealed(node, value) || sealed;
       if (typeof value !== "string") {
+        if (key === CHANGES_KEY && value && !Array.isArray(value)) {
+          sealed = Object.keys(value).some((file) => path.isAbsolute(file) && check("file_path", file)) || sealed;
+        }
         sealed = walk(value, depth + 1) || sealed;
       } else if (FOLDER_KEYS.has(key) || PATH_KEYS.has(key)) {
         sealed = check(key, value) || sealed;
-      } else if (ENCODED_KEYS.has(key) && /^\s*[[{]/.test(value)) {
-        try {
-          sealed = walk(JSON.parse(value), depth + 1) || sealed;
-        } catch {
-          sealed = window(value) || sealed;
-        }
       }
     }
     return sealed;
@@ -182,7 +245,7 @@ export function createSealCheck(
 
   return {
     line: (text) => {
-      if (!MENTIONS_RE.test(text)) return { cwd: null, sealed: false };
+      if (!MENTIONS_RE.test(text) && !mentionsPatchHeader(text)) return { cwd: null, sealed: false };
       let entry: unknown;
       try {
         entry = JSON.parse(text);
