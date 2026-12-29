@@ -29,7 +29,10 @@ import { startVaultBackupTimer } from "./adapters/vaultBackup.js";
 import { startApprovals } from "./approvals/startApprovals.js";
 import { createAthenaIndexService } from "./athena/service.js";
 import { createAgentDiscovery } from "./backend/agentDiscovery.js";
+import { createAgentHooks } from "./backend/agentHooks.js";
 import { createHerdrBackend } from "./backend/herdrBackend.js";
+import { startBackend, type StartedBackend } from "./backend/startBackend.js";
+import type { BackendControl } from "./http/backendRoutes.js";
 import { startDecisionThreads } from "./decisions/startDecisionThreads.js";
 import { createAttendance } from "./attendance/attendance.js";
 import { createSpaceGroups } from "./groups/spaceGroups.js";
@@ -163,9 +166,17 @@ export * from "./memory/settings.js";
 export * from "./memory/store.js";
 export * from "./backend/agentDiscovery.js";
 export * from "./backend/agentLaunch.js";
+export * from "./backend/agentHooks.js";
+export * from "./backend/changedLines.js";
 export * from "./backend/directRollover.js";
+export * from "./backend/embeddedFiles.js";
+export * from "./backend/embeddedHerdr.js";
 export * from "./backend/herdrBackend.js";
 export * from "./backend/launchers.js";
+export * from "./backend/livePanes.js";
+export * from "./backend/startBackend.js";
+export * from "./backend/terminalArbiter.js";
+export * from "./backend/terminalStream.js";
 export * from "./backend/sessionBackend.js";
 export * from "./backend/stopAllAgents.js";
 export * from "./startup/instanceLock.js";
@@ -204,16 +215,45 @@ const ownWorkspaceId = (): string | undefined =>
   process.env.HERDR_WORKSPACE_ID?.trim() || process.env.HERDR_PANE_ID?.split(":")[0]?.trim() || undefined;
 
 async function runDeskServer(
-  cfg: DeskConfig,
+  loadedCfg: DeskConfig,
   useDemo: boolean,
   hold: InstanceHold,
   overrides: StartOverrides
 ): Promise<RunningDeskServer> {
+  const mode = loadedCfg.backendMode ?? "external";
+  const herdrBin = loadedCfg.paths?.herdrBin ?? "herdr";
+  const started = useDemo ? null : await startBackend({ mode, herdrBin, stateDir: loadedCfg.stateDir });
+  try {
+    return await runOnBackend(loadedCfg, started, hold, overrides);
+  } catch (err) {
+    started?.close();
+    throw err;
+  }
+}
+
+/** A voice call has to type into the same Herdr as everything else. */
+function withVoiceIn(session: string | undefined, cfg: DeskConfig): DeskConfig {
+  if (!session) return cfg;
+  const nativeCli = cfg.voice.nativeCli ?? defaultNativeCliConfig();
+  const herdrBin = cfg.paths?.herdrBin ?? nativeCli.herdrBin;
+  return { ...cfg, voice: { ...cfg.voice, nativeCli: { ...nativeCli, herdrBin, herdrSession: session } } };
+}
+
+/** `started` is null for the demo, which has no backend. */
+async function runOnBackend(
+  loadedCfg: DeskConfig,
+  started: StartedBackend | null,
+  hold: InstanceHold,
+  overrides: StartOverrides
+): Promise<RunningDeskServer> {
+  const useDemo = started === null;
+  const cfg = withVoiceIn(started?.embedded?.session, loadedCfg);
   const fixture = useDemo ? buildDemoFixture() : undefined;
   const identity = createServerIdentity(cfg.backendMode);
-  const backend = createHerdrBackend({ herdrBin: cfg.paths?.herdrBin, mode: cfg.backendMode });
+  const backend = started?.backend ?? createHerdrBackend({ herdrBin: cfg.paths?.herdrBin, mode: cfg.backendMode });
   const agentDiscovery = createAgentDiscovery();
-  const protectedWorkspaceId = useDemo ? undefined : ownWorkspaceId();
+  // In embedded mode the id from the environment would belong to another Herdr.
+  const protectedWorkspaceId = useDemo || started.embedded ? undefined : ownWorkspaceId();
 
   const dbPath = useDemo ? ":memory:" : path.join(cfg.stateDir, "desk-v2.db");
   const store = createSqliteEventStore(dbPath);
@@ -493,10 +533,22 @@ async function runDeskServer(
         });
 
   let herdrEvents: HerdrEventsApi | null = null;
+  const backendControl: BackendControl | undefined = started
+    ? {
+        embedded: started.embedded,
+        hooks: createAgentHooks({ herdrBin: cfg.paths?.herdrBin ?? "herdr" }),
+        async wake() {
+          await started.wake();
+          herdrEvents?.wake();
+          herdr.livePanes?.retryNow();
+        },
+      }
+    : undefined;
   const handle = createDeskServer(
     {
       cfg,
       identity,
+      backendControl,
       guard,
       store,
       deviceLookup,
@@ -586,6 +638,7 @@ async function runDeskServer(
       {
         cfg,
         identity,
+        backendControl,
         guard,
         store,
         deviceLookup,
@@ -653,6 +706,7 @@ async function runDeskServer(
     }
     hookApprovalWatcher?.stop();
     herdrEvents?.stop();
+    started?.close();
     vaultBackupTimer.stop();
     await approvalsRuntime.close();
     await decisionThreads.close();

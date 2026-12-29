@@ -4,6 +4,7 @@ import { StopAllAgentsRequest, type DeskSnapshot, type ServerIdentity } from "@d
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
 import { publicWorkspaceIds } from "../remotePrivacy.js";
 import { readProcessMemoryStats } from "../memoryGuard.js";
+import { registerBackendRoutes, type BackendControl } from "./backendRoutes.js";
 import { readCaller, type CallerContext } from "./callerAccess.js";
 
 export function registerSystemRoutes(
@@ -17,16 +18,23 @@ export function registerSystemRoutes(
     readonly getSnapshot: () => DeskSnapshot;
     readonly refreshSnapshot: () => Promise<DeskSnapshot>;
     readonly triggerRefresh: () => void;
+    readonly control?: BackendControl;
+    /** A read that starts now, where `refreshSnapshot` may join an older one. */
+    readonly refreshFromNow: () => Promise<DeskSnapshot>;
   }
 ): void {
+  registerBackendRoutes(app, ctx);
   const { portKind, port, identity, herdr, getShownSnapshot, getSnapshot, refreshSnapshot, triggerRefresh } = ctx;
 
   app.get("/api/health", (c) => {
     const snap = getShownSnapshot();
+    // Remotely this route also answers devices that are not paired, and an error can name local files.
+    const embedded = portKind === "local" ? ctx.control?.embedded : null;
     return c.json({
       ok: true,
       service: "desk-v2",
       ...identity,
+      ...(embedded ? { embeddedHerdr: embedded.status() } : {}),
       portKind,
       port,
       herdrOnline: snap.herdrOnline,

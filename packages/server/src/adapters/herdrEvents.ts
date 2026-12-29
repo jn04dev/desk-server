@@ -35,6 +35,8 @@ const AGENT_STATUSES = ["idle", "working", "blocked", "done", "unknown"];
 export interface HerdrEventsApi {
   /** Tells the watcher which agents exist, from each new snapshot. */
   readonly onSnapshot: (snap: DeskSnapshot) => void;
+  /** Connects now if the stream is down and waiting for its next try. */
+  readonly wake: () => void;
   readonly stop: () => void;
 }
 
@@ -167,7 +169,10 @@ export function createHerdrEvents(opts: {
 
   const reconnect = () => {
     if (stopped) return;
-    reconnectTimer = later(Math.min(RECONNECT_MIN_MS * 2 ** failures, RECONNECT_MAX_MS), () => void connect());
+    reconnectTimer = later(Math.min(RECONNECT_MIN_MS * 2 ** failures, RECONNECT_MAX_MS), () => {
+      reconnectTimer = undefined;
+      void connect();
+    });
     failures += 1;
   };
 
@@ -188,6 +193,14 @@ export function createHerdrEvents(opts: {
         waits.set(paneId, wait);
         waitForStatusChange(paneId, wait);
       }
+    },
+    wake() {
+      // Without a timer it is connected, or already connecting.
+      if (stopped || !reconnectTimer) return;
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+      failures = 0;
+      void connect();
     },
     stop() {
       stopped = true;

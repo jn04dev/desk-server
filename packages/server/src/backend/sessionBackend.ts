@@ -1,6 +1,7 @@
 import type net from "node:net";
 import type { AgentCli, BackendMode, PaneStatus, TerminalFormat, TerminalSource } from "@desk-v2/schema";
 import type { HerdrReply } from "./herdrSocket.js";
+import type { AttachHandlers, AttachOptions, TerminalStream } from "./terminalStream.js";
 
 export interface RawSessionSnapshot {
   readonly workspaces: Array<Record<string, unknown>>;
@@ -27,6 +28,11 @@ export interface NewPane {
   readonly tabId: string | null;
   readonly paneId: string | null;
 }
+
+/** Whether terminals can be streamed. When they cannot, the reason is for the log and the caller polls instead. */
+export type StreamSupport =
+  | { readonly ok: true; readonly socketPath: string }
+  | { readonly ok: false; readonly reason: string };
 
 /**
  * Everything Desk asks of the program that owns the terminals and the agents in them. The rest of the server goes
@@ -69,6 +75,12 @@ export interface SessionBackend {
 
   readonly readRecentOutput: (paneId: string, lines: number) => Promise<string>;
   readonly readPane: (paneId: string, opts: PaneReadOptions) => Promise<string>;
+  /** Asks the live backend each time, so an older or a restarted one is noticed. */
+  readonly streamSupport: () => Promise<StreamSupport>;
+  /** Streams a pane. Only a viewer that `terminalArbiter` gave control may attach with the role "control". */
+  readonly attach: (paneId: string, opts: AttachOptions, handlers: AttachHandlers) => TerminalStream;
+  /** `readPane` over the socket that `streamSupport` named, without starting a process. */
+  readonly readPaneOverSocket: (socketPath: string, paneId: string, opts: PaneReadOptions) => Promise<string>;
   readonly sendText: (paneId: string, text: string) => Promise<void>;
   readonly sendKeys: (paneId: string, keys: ReadonlyArray<string>, timeoutMs?: number) => Promise<void>;
   /** Types a command into a pane's shell and runs it. */

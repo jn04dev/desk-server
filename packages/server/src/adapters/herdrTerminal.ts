@@ -386,7 +386,7 @@ export function makeHerdrTerminalActions(ctx: {
 
     readPaneTerminal(
       paneId: string,
-      readOpts: { format?: TerminalFormat; source?: TerminalSource; lines?: number } = {}
+      readOpts: { format?: TerminalFormat; source?: TerminalSource; lines?: number; liveSocket?: string | null } = {}
     ): Effect.Effect<TerminalReadResponse> {
       return Effect.gen(function* () {
         if (!PANE_ID_RE.test(paneId)) {
@@ -412,13 +412,18 @@ export function makeHerdrTerminalActions(ctx: {
         }
         return yield* Effect.tryPromise({
           try: async () => {
-            const stdout = await backend.readPane(paneId, {
+            const read = {
               source,
               format,
               lines: source === "recent" ? safeLines : undefined,
               timeoutMs: 6000,
               maxBuffer: 1024 * 1024,
-            });
+            };
+            const stdout = readOpts.liveSocket
+              ? await backend
+                  .readPaneOverSocket(readOpts.liveSocket, paneId, read)
+                  .catch(() => backend.readPane(paneId, read))
+              : await backend.readPane(paneId, read);
             return markTerminalCredentialsScrubbed({
               ok: true,
               paneId,
