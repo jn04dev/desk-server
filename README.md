@@ -6,6 +6,7 @@ Backend daemon and schema package for orchestrating terminal-based AI coding age
 
 - **Effect-based Node.js backend (`@desk-v2/server`, `@desk-v2/schema`)**: Strongly typed HTTP and WebSocket API backed by SQLite state storage and schema-validated snapshots.
 - **Herdr terminal bridge**: Discovers live workspaces, tabs, and agent panes (`agy`, `claude`, `codex`), streams live terminal output, routes chat prompts and permission approvals, and supports one-tap workspace rollover.
+- **Works with plain Herdr**: Finds the installed agents, creates, renames and orders Spaces, and hands them over without any helper script. One request stops all agents. See [docs/BACKEND.md](docs/BACKEND.md).
 - **Tiered agent memory**: Searches past Claude Code, Codex and Antigravity sessions and keeps Zstd copies on a drive you choose. Off until you turn it on. See [docs/MEMORY.md](docs/MEMORY.md).
 - **Deferred Approvals Queue**: Cancels a command prompt nobody answers within 5 minutes, keeps the exact command for a later one-tap approval, and lets the Space go on. See [docs/APPROVALS.md](docs/APPROVALS.md).
 - **Space inbox, calendar and decision threads**: Settle a finished Space out of the inbox without closing it, keep a calendar of the work, and talk with an agent about an open decision before answering it. See [docs/SPACE-INBOX.md](docs/SPACE-INBOX.md).
@@ -66,6 +67,8 @@ Desk Server reads configuration from `~/.desk-v2/config.json` (or `DESK_V2_STATE
 | `DESK_MAC_RELEASE_DIR` | Local directory for verified macOS update manifests | `<stateDir>/releases/mac` |
 | `ATHENA_ENTITIES_JSON` | Optional JSON file defining custom ATHENA vault dirs, cards, and entity rules | built-in generic defaults |
 | `ATHENA_EXTRA_DENIED_DIRS` | Comma-separated extra directory names excluded from ATHENA indexing | unset |
+
+`backendMode` in `config.json` (`external` or `embedded`) says whose Herdr Desk uses: see [docs/BACKEND.md](docs/BACKEND.md#which-herdr).
 
 The `approvals` block of `config.json` sets the approval timeout and the guard script: see [docs/APPROVALS.md](docs/APPROVALS.md#config).
 

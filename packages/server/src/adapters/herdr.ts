@@ -1,9 +1,8 @@
-import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import { Effect } from "effect";
 import type {
+  AgentChoicesResponse,
   AgentKind,
   ArtifactContentResponse,
   ArtifactPreview,
@@ -27,6 +26,11 @@ import {
   type PrivacyPathPolicy,
 } from "../privacy.js";
 import type { VisibleHookPrompt } from "../approvals/autoDeferral.js";
+import type { AgentDiscovery } from "../backend/agentDiscovery.js";
+import type { LaunchTiming } from "../backend/agentLaunch.js";
+import { createHerdrBackend } from "../backend/herdrBackend.js";
+import type { SessionBackend } from "../backend/sessionBackend.js";
+import { makeStopAllAgents, type StopAllAgentsInput, type StopAllAgentsOutcome } from "../backend/stopAllAgents.js";
 import type { EventStoreApi } from "../store/sqlite.js";
 import type { FeedReaderApi, LivePaneSessionRef } from "./feedReader.js";
 import type { LiveVoicePaneCandidate, LiveVoicePaneTailerApi } from "./liveVoicePaneTailer.js";
@@ -49,10 +53,9 @@ import {
 } from "./herdrPanes.js";
 import { readFixtureHerdrSnapshot } from "./herdrFixtureSnapshot.js";
 import { createHerdrPermissionProber } from "./herdrPermissionProbe.js";
-import { makeHerdrSpaceLifecycle, type SpaceLifecycleResult } from "./herdrSpaceLifecycle.js";
+import { makeHerdrSpaceLifecycle, type CreateSpaceInput, type SpaceLifecycleResult } from "./herdrSpaceLifecycle.js";
 import { resolveStablePaneUpdatedAt, resolveStableSpaceUpdatedAt } from "./herdrStability.js";
 import { makeHerdrTerminalActions, MAX_SNAPSHOT_AGE_MS, type HerdrRuntimeState } from "./herdrTerminal.js";
-import { parseAgentListEntries } from "./herdrAgentInfo.js";
 import type { PermissionAuthCheckResult } from "./permissionResponder.js";
 import {
   createPaneMetadataResolver,
@@ -61,7 +64,7 @@ import {
   type PaneMetadataProbeTarget,
 } from "./sessionMetadata.js";
 
-export type { SpaceLifecycleResult } from "./herdrSpaceLifecycle.js";
+export type { CreateSpaceInput, SpaceLifecycleResult } from "./herdrSpaceLifecycle.js";
 export {
   buildSpaceSummary,
   extractPaneRole,
@@ -88,8 +91,6 @@ export {
   readAgyStatusMap,
   readPaneStatusMap,
 } from "./sessionMetadata.js";
-
-const execFileAsync = promisify(execFile);
 
 export interface HerdrSnapshotResult {
   readonly online: boolean;
@@ -164,15 +165,10 @@ export interface HerdrAdapterApi {
       isPrivate?: boolean;
     }
   ) => Effect.Effect<TerminalInputResponse>;
-  readonly createSpace: (input: {
-    label: string;
-    cwd?: string;
-    brief?: string;
-    model?: string;
-    remotePort?: boolean;
-    deviceId?: string | null;
-    portKind?: "local" | "remote";
-  }) => Effect.Effect<SpaceLifecycleResult>;
+  readonly createSpace: (input: CreateSpaceInput) => Effect.Effect<SpaceLifecycleResult>;
+  /** The agents a new Space can have, the default first. */
+  readonly listAgentChoices: () => Promise<AgentChoicesResponse>;
+  readonly stopAllAgents: (input: StopAllAgentsInput) => Promise<StopAllAgentsOutcome>;
   readonly renameSpace: (
     workspaceId: string,
     label: string,
@@ -208,9 +204,17 @@ export function makeHerdrAdapter(opts: {
   feedReader?: FeedReaderApi;
   liveVoiceTailer?: LiveVoicePaneTailerApi;
   getActiveVoicePaneIds?: () => ReadonlySet<string>;
+  backend?: SessionBackend;
+  /** Used when no `backend` is given. */
   herdrBin?: string;
   herdrOrderBin?: string;
   ffBinDir?: string;
+  /** Where else to look for the `ff-*` scripts; the server's own PATH by default. */
+  launcherPathEnv?: string;
+  agentDiscovery?: AgentDiscovery;
+  launchTiming?: LaunchTiming;
+  /** The Space Desk Server itself runs in. */
+  protectedWorkspaceId?: string;
   deskWorkspaceLabel?: string;
   privacy?: PrivacyPathPolicy;
   homeDir?: string;
@@ -224,7 +228,7 @@ export function makeHerdrAdapter(opts: {
     artifactContents?: Record<string, ArtifactContentResponse>;
   };
 }): HerdrAdapterApi {
-  const herdrBin = opts.herdrBin ?? "herdr";
+  const backend = opts.backend ?? createHerdrBackend({ herdrBin: opts.herdrBin });
   const deskLabelUpper = (opts.deskWorkspaceLabel ?? "DESK").trim().toUpperCase();
   const privacyPolicy: PrivacyPathPolicy = opts.privacy ?? {
     shareableRoots: [],
@@ -232,7 +236,7 @@ export function makeHerdrAdapter(opts: {
   };
   const permissionPostSendWaitMs = opts.permissionPostSendWaitMs ?? 400;
   const metadataResolver = createPaneMetadataResolver({
-    herdrBin,
+    backend,
     homeDir: opts.homeDir,
     clock: opts.clock,
   });
@@ -249,7 +253,7 @@ export function makeHerdrAdapter(opts: {
     visiblePromptCache: new Map(),
   };
   const permissionProber = createHerdrPermissionProber({
-    herdrBin,
+    backend,
     stateDir: opts.stateDir,
     homeDir: opts.homeDir,
     privacyPolicy,
@@ -261,8 +265,7 @@ export function makeHerdrAdapter(opts: {
     paneId: string
   ): Promise<{ ok: boolean; agent: AgentKind; status: PaneStatus; stateSeq: string | null }> => {
     try {
-      const { stdout } = await execFileAsync(herdrBin, ["agent", "list"], { timeout: 3000 });
-      for (const rec of parseAgentListEntries(stdout)) {
+      for (const rec of await backend.listAgents()) {
         if (String(rec.pane_id ?? rec.paneId ?? "") !== paneId) continue;
         const agent = normalizeAgent(rec.agent ?? rec.kind ?? rec.program);
         const status = normalizeStatus(rec.agent_status ?? rec.status ?? rec.state);
@@ -282,7 +285,7 @@ export function makeHerdrAdapter(opts: {
   };
 
   const terminalActions = makeHerdrTerminalActions({
-    herdrBin,
+    backend,
     userName: opts.userName,
     store: opts.store,
     stateDir: opts.stateDir,
@@ -294,10 +297,20 @@ export function makeHerdrAdapter(opts: {
   });
 
   let fixtureWorkspaceOrder: ReadonlyArray<string> | null = null;
+  const stopAllAgents = makeStopAllAgents({
+    backend,
+    store: opts.store,
+    protectedWorkspaceId: opts.protectedWorkspaceId,
+    deskWorkspaceLabel: opts.deskWorkspaceLabel,
+    isFixture: Boolean(opts.fixture),
+  });
   const spaceLifecycle = makeHerdrSpaceLifecycle({
-    herdrBin,
+    backend,
     herdrOrderBin: opts.herdrOrderBin,
     ffBinDir: opts.ffBinDir,
+    launcherPathEnv: opts.launcherPathEnv,
+    agentDiscovery: opts.agentDiscovery,
+    launchTiming: opts.launchTiming,
     seatsDir: opts.seatsDir,
     privacy: privacyPolicy,
     store: opts.store,
@@ -320,27 +333,7 @@ export function makeHerdrAdapter(opts: {
         }
 
         const raw = yield* Effect.tryPromise({
-          try: async () => {
-            const { stdout } = await execFileAsync(herdrBin, ["api", "snapshot"], {
-              timeout: 8000,
-              maxBuffer: 4 * 1024 * 1024,
-            });
-            const parsed = JSON.parse(stdout) as {
-              result?: {
-                snapshot?: {
-                  workspaces?: Array<Record<string, unknown>>;
-                  tabs?: Array<Record<string, unknown>>;
-                  panes?: Array<Record<string, unknown>>;
-                  agents?: Array<Record<string, unknown>>;
-                };
-              };
-            };
-            const snap = parsed?.result?.snapshot;
-            if (!snap || !Array.isArray(snap.workspaces) || !Array.isArray(snap.panes)) {
-              throw new Error("herdr api snapshot returned unexpected shape");
-            }
-            return snap;
-          },
+          try: () => backend.readSnapshot(),
           catch: (err) => (err instanceof Error ? err.message : String(err)),
         }).pipe(Effect.either);
 
@@ -766,6 +759,8 @@ export function makeHerdrAdapter(opts: {
     readTerminal: terminalActions.readTerminal,
     readPaneTerminal: terminalActions.readPaneTerminal,
     sendTerminalInput: terminalActions.sendTerminalInput,
+    stopAllAgents,
+    listAgentChoices: spaceLifecycle.listAgentChoices,
     createSpace: spaceLifecycle.createSpace,
     renameSpace: spaceLifecycle.renameSpace,
     closeSpace: spaceLifecycle.closeSpace,

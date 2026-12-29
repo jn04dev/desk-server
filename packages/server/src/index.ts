@@ -28,6 +28,8 @@ import { makeTokenLedger30dAdapter } from "./adapters/tokenLedger30d.js";
 import { startVaultBackupTimer } from "./adapters/vaultBackup.js";
 import { startApprovals } from "./approvals/startApprovals.js";
 import { createAthenaIndexService } from "./athena/service.js";
+import { createAgentDiscovery } from "./backend/agentDiscovery.js";
+import { createHerdrBackend } from "./backend/herdrBackend.js";
 import { startDecisionThreads } from "./decisions/startDecisionThreads.js";
 import { createAttendance } from "./attendance/attendance.js";
 import { createSpaceGroups } from "./groups/spaceGroups.js";
@@ -48,6 +50,8 @@ import { buildDemoFixture } from "./fixtures.js";
 import { createHardwareAuthController } from "./security/cryptoAuth.js";
 import { createDeskV1DeviceLookup, makeSecurityGuard } from "./security/guard.js";
 import { createSqliteEventStore } from "./store/sqlite.js";
+import { holdInstance, type InstanceHold } from "./startup/instanceHold.js";
+import { createServerIdentity } from "./version.js";
 import { makeVoiceService, type VoiceServiceApi } from "./voice/hub.js";
 import { recoverStaleAudioState } from "./voice/nativeCliEngine.js";
 import { createSpeakerGateController } from "./voice/speakerVerifier.js";
@@ -157,19 +161,59 @@ export * from "./memoryGuard.js";
 export * from "./memory/service.js";
 export * from "./memory/settings.js";
 export * from "./memory/store.js";
+export * from "./backend/agentDiscovery.js";
+export * from "./backend/agentLaunch.js";
+export * from "./backend/directRollover.js";
+export * from "./backend/herdrBackend.js";
+export * from "./backend/launchers.js";
+export * from "./backend/sessionBackend.js";
+export * from "./backend/stopAllAgents.js";
+export * from "./startup/instanceLock.js";
+export * from "./startup/portReservation.js";
+export * from "./version.js";
 export * from "./app.js";
 export * from "./fixtures.js";
 
-export async function startDeskV2(
-  overrides: Partial<DeskConfig> & {
-    demoFixture?: boolean;
-    pollMs?: number;
-    wsVolatileTelemetryThrottleMs?: number;
-  } = {}
-): Promise<DeskServerHandle & { port: number; url: string; remotePort: number | null; remoteUrl: string | null }> {
+type StartOverrides = Partial<DeskConfig> & {
+  demoFixture?: boolean;
+  pollMs?: number;
+  wsVolatileTelemetryThrottleMs?: number;
+};
+
+export type RunningDeskServer = DeskServerHandle & {
+  port: number;
+  url: string;
+  remotePort: number | null;
+  remoteUrl: string | null;
+};
+
+export async function startDeskV2(overrides: StartOverrides = {}): Promise<RunningDeskServer> {
   const cfg = await Effect.runPromise(loadConfig(overrides));
   const useDemo = overrides.demoFixture === true || process.env.DESK_V2_DEMO === "1";
+  const hold = await holdInstance(cfg, useDemo);
+  try {
+    return await runDeskServer(cfg, useDemo, hold, overrides);
+  } catch (err) {
+    await hold.release();
+    throw err;
+  }
+}
+
+/** The Space this server runs in, when it runs inside Herdr. */
+const ownWorkspaceId = (): string | undefined =>
+  process.env.HERDR_WORKSPACE_ID?.trim() || process.env.HERDR_PANE_ID?.split(":")[0]?.trim() || undefined;
+
+async function runDeskServer(
+  cfg: DeskConfig,
+  useDemo: boolean,
+  hold: InstanceHold,
+  overrides: StartOverrides
+): Promise<RunningDeskServer> {
   const fixture = useDemo ? buildDemoFixture() : undefined;
+  const identity = createServerIdentity(cfg.backendMode);
+  const backend = createHerdrBackend({ herdrBin: cfg.paths?.herdrBin, mode: cfg.backendMode });
+  const agentDiscovery = createAgentDiscovery();
+  const protectedWorkspaceId = useDemo ? undefined : ownWorkspaceId();
 
   const dbPath = useDemo ? ":memory:" : path.join(cfg.stateDir, "desk-v2.db");
   const store = createSqliteEventStore(dbPath);
@@ -239,7 +283,7 @@ export async function startDeskV2(
   const liveVoiceTailer = useDemo
     ? undefined
     : createLiveVoicePaneTailer({
-        herdrBin: cfg.paths?.herdrBin,
+        backend,
         onFastFeedUpdate: (spaceKeys) => {
           handleRef?.refreshFeedForSpaces?.(spaceKeys);
         },
@@ -250,8 +294,10 @@ export async function startDeskV2(
     seatsDir: cfg.seatsDir,
     scratchDir: cfg.scratchDir,
     userName: cfg.userName,
-    herdrBin: cfg.paths?.herdrBin,
+    backend,
     ffBinDir: cfg.paths?.ffBinDir,
+    agentDiscovery,
+    protectedWorkspaceId,
     deskWorkspaceLabel: cfg.deskWorkspaceLabel,
     privacy: cfg.privacy,
     store,
@@ -337,7 +383,9 @@ export async function startDeskV2(
     deskWorkspaceLabel: cfg.deskWorkspaceLabel,
     store,
     fixtureMode: Boolean(fixture),
-    protectedWorkspaceId: !useDemo ? process.env.HERDR_WORKSPACE_ID : undefined,
+    protectedWorkspaceId,
+    backend,
+    agentDiscovery,
   });
   const telemetry = makeFleetTelemetryAdapter({
     deskV1StateDir: cfg.deskV1StateDir,
@@ -373,7 +421,7 @@ export async function startDeskV2(
   const staleAgyGuard = useDemo
     ? undefined
     : createStaleAgyGuard({
-        herdrBin: cfg.paths?.herdrBin ?? cfg.voice.nativeCli?.herdrBin ?? defaultNativeCliConfig().herdrBin,
+        backend,
         logger: voiceLogger,
         onStateChanged: triggerLocalRefresh,
       });
@@ -448,6 +496,7 @@ export async function startDeskV2(
   const handle = createDeskServer(
     {
       cfg,
+      identity,
       guard,
       store,
       deviceLookup,
@@ -518,29 +567,16 @@ export async function startDeskV2(
   });
   await handle.refreshSnapshot();
   if (!useDemo) {
-    herdrEvents = createHerdrEvents({ herdrBin: cfg.paths?.herdrBin ?? "herdr", refresh: handle.refreshSnapshot });
+    herdrEvents = createHerdrEvents({ backend, refresh: handle.refreshSnapshot });
   }
 
-  const actualPort = await new Promise<number>((resolve, reject) => {
-    handle.server.once("error", reject);
-    handle.server.listen(cfg.port, cfg.host, () => {
-      const addr = handle.server.address();
-      resolve(typeof addr === "object" && addr ? addr.port : cfg.port);
-    });
-  });
+  const actualPort = hold.local.port;
+  await hold.local.handTo(handle.server);
 
   // Start optional Tailscale remote listener on 127.0.0.1:<tailnet.port> (e.g. 8766)
   let remotePort: number | null = null;
   let remoteUrl: string | null = null;
-  const shouldStartRemote =
-    !useDemo &&
-    cfg.tailnet.enabled &&
-    Boolean(cfg.tailnet.host) &&
-    cfg.tailnet.logins.length > 0 &&
-    cfg.tailnet.port > 0 &&
-    cfg.tailnet.port !== actualPort;
-
-  if (shouldStartRemote) {
+  if (hold.remote) {
     if (!cfg.privacy?.previewRoots || cfg.privacy.previewRoots.length === 0) {
       console.warn(
         "[desk-server] privacy.previewRoots is empty; file preview requests are denied until previewRoots is configured in ~/.desk-v2/config.json."
@@ -549,6 +585,7 @@ export async function startDeskV2(
     remoteHandle = createDeskServer(
       {
         cfg,
+        identity,
         guard,
         store,
         deviceLookup,
@@ -596,13 +633,8 @@ export async function startDeskV2(
     );
     remoteHandle.pushExternalSnapshot(handle.getSnapshot());
     try {
-      remotePort = await new Promise<number>((resolve, reject) => {
-        remoteHandle!.server.once("error", reject);
-        remoteHandle!.server.listen(cfg.tailnet.port, "127.0.0.1", () => {
-          const addr = remoteHandle!.server.address();
-          resolve(typeof addr === "object" && addr ? addr.port : cfg.tailnet.port);
-        });
-      });
+      await hold.remote.handTo(remoteHandle.server);
+      remotePort = hold.remote.port;
       const scheme = cfg.tailnet.https ? "https" : "http";
       remoteUrl = `${scheme}://${cfg.tailnet.host}/`;
     } catch (err) {
@@ -631,6 +663,7 @@ export async function startDeskV2(
     await origClose();
     await speakerGate.close();
     store.close();
+    await hold.release();
   };
 
   return {

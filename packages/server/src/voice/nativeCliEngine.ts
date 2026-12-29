@@ -13,6 +13,7 @@ import {
   type NativeCliVoiceConfig,
   type VoiceConfig,
 } from "../config.js";
+import type { SessionBackend } from "../backend/sessionBackend.js";
 import { sanitizeForDisplay } from "../privacy.js";
 import type { EngineEvent, VoiceEngine, VoiceEngineContext, VoiceEngineStats } from "./engines.js";
 import { createMicGate, type MicGate, type SpeakerVerifier } from "./micGate.js";
@@ -24,6 +25,7 @@ import {
   findActiveAgyVoicePane,
   PANE_ID_RE,
   validateNativeCliTarget,
+  voiceBackend,
   type NativeCliExecDeps,
   type NativeCliTargetMatch,
 } from "./nativeCliAudio.js";
@@ -53,6 +55,7 @@ export {
   resamplePcm16Mono,
   restoreMacAudioRoute,
   validateNativeCliTarget,
+  voiceBackend,
   withAudioRouteFileLock,
   writeAudioInputSticky,
   writeAudioRestoreState,
@@ -84,6 +87,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
 
   private readonly nativeCfg: NativeCliVoiceConfig;
   private readonly runExec: NonNullable<NativeCliExecDeps["execFile"]>;
+  private readonly backend: SessionBackend;
   private readonly switchDelayMs: number;
   private readonly logger?: VoiceDiagnosticsLogger;
   private readonly clock: () => number;
@@ -121,6 +125,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
   ) {
     this.nativeCfg = cfg.nativeCli ?? defaultNativeCliConfig();
     this.runExec = deps.execFile ?? defaultExec;
+    this.backend = voiceBackend(this.nativeCfg, this.runExec);
     this.switchDelayMs = deps.switchDelayMs ?? DEFAULT_SWITCH_DELAY_MS;
     this.logger = deps.logger;
     this.route = new MacAudioRouteHold({
@@ -174,12 +179,8 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       await new Promise((r) => setTimeout(r, stepMs));
       if (this.closed) return false;
       try {
-        const { stdout } = await this.runExec(
-          this.nativeCfg.herdrBin,
-          ["pane", "read", paneId, "--source", "visible", "--format", "text"],
-          { timeout: 1500 }
-        );
-        if (!detectAgyLiveVoiceInScreen(stdout).active) return true;
+        const screen = await this.backend.readPane(paneId, { source: "visible", format: "text", timeoutMs: 1500 });
+        if (!detectAgyLiveVoiceInScreen(screen).active) return true;
       } catch {
         // Fail closed: keep polling rather than assuming a read timeout means voice stopped.
       }
@@ -189,7 +190,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
 
   private async sendF6(paneId: string): Promise<void> {
     this.f6Pane = paneId;
-    await this.runExec(this.nativeCfg.herdrBin, ["pane", "send-keys", paneId, "f6"], { timeout: 4000 });
+    await this.backend.sendKeys(paneId, ["f6"], 4000);
     if (!this.closed) this.f6Sent = true;
   }
 
@@ -201,14 +202,11 @@ export class NativeCliVoiceEngine implements VoiceEngine {
     const timer = setTimeout(() => {
       this.postF6Timer = null;
       if (this.closed || this.activePaneId !== paneId || !this.f6Sent) return;
-      void this.runExec(
-        this.nativeCfg.herdrBin,
-        ["pane", "read", paneId, "--source", "visible", "--format", "text"],
-        { timeout: 1500 }
-      )
-        .then(({ stdout }) => {
-          if (this.closed || this.activePaneId !== paneId || !stdout.trim()) return;
-          const state = detectAgyLiveVoiceInScreen(stdout);
+      void this.backend
+        .readPane(paneId, { source: "visible", format: "text", timeoutMs: 1500 })
+        .then((screen) => {
+          if (this.closed || this.activePaneId !== paneId || !screen.trim()) return;
+          const state = detectAgyLiveVoiceInScreen(screen);
           if (state.active && !state.muted) {
             this.logger?.log({
               kind: "voice_agy_verified",
@@ -307,8 +305,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       const existingMacVoice = await findActiveAgyVoicePane({
         spaces: this.getSnapshot().spaces,
         preferredPaneId: target.paneId,
-        herdrBin: this.nativeCfg.herdrBin,
-        execFile: this.runExec,
+        backend: this.backend,
       });
       if (existingMacVoice) {
         if (existingMacVoice.isPrivate) {
@@ -342,9 +339,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
           summary: `Transferring active Mac voice call from ${existingMacVoice.label} (${existingMacVoice.paneId})`,
           payload: { sessionId: ctx.sessionId, activePaneId: existingMacVoice.paneId, targetPaneId: target.paneId },
         });
-        await this.runExec(this.nativeCfg.herdrBin, ["pane", "send-keys", existingMacVoice.paneId, "f7"], {
-          timeout: 3000,
-        });
+        await this.backend.sendKeys(existingMacVoice.paneId, ["f7"], 3000);
         const stopped = await this.waitForVoiceStopped(existingMacVoice.paneId);
         if (!stopped) {
           throw new Error(
@@ -536,7 +531,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
         // playback buffer. It is gone before the next `agy` listens, and the new one starts empty.
         await Promise.all([
           hangUp &&
-            this.runExec(this.nativeCfg.herdrBin, ["pane", "send-keys", prevPane, "f7"], { timeout: 3000 }).catch(() => {
+            this.backend.sendKeys(prevPane, ["f7"], 3000).catch(() => {
               // previous pane may have closed
             }),
           prevBridge?.stopAsync(),
@@ -694,7 +689,7 @@ export class NativeCliVoiceEngine implements VoiceEngine {
       // 1) Hang up agy Live Voice on the active pane cleanly with F7
       if (paneToHangUp && PANE_ID_RE.test(paneToHangUp)) {
         try {
-          await this.runExec(this.nativeCfg.herdrBin, ["pane", "send-keys", paneToHangUp, "f7"], { timeout: 3000 });
+          await this.backend.sendKeys(paneToHangUp, ["f7"], 3000);
         } catch {
           // best-effort hangup
         }

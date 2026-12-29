@@ -1,6 +1,6 @@
-import { execFile as execFileCb } from "node:child_process";
-import { promisify } from "node:util";
 import type { AgentKind, FeedItem, Pane, PaneStatus } from "@desk-v2/schema";
+import { createHerdrBackend, type BackendExec } from "../backend/herdrBackend.js";
+import type { SessionBackend } from "../backend/sessionBackend.js";
 import { isPrivatePath } from "../privacy.js";
 import { isRouterAgyPane } from "../voice/nativeCliAudio.js";
 import { parseAgyLiveVoicePane, type ParsedLiveVoiceScreen } from "./liveVoiceScreenParser.js";
@@ -12,8 +12,6 @@ export {
   type ParsedLiveVoiceScreen,
   type ParsedLiveVoiceTurn,
 } from "./liveVoiceScreenParser.js";
-
-const execFileAsync = promisify(execFileCb);
 
 const PANE_ID_RE = /^[A-Za-z0-9:_-]{2,64}$/;
 
@@ -38,13 +36,11 @@ export interface LiveVoicePaneCandidate {
   readonly isVoiceActive: boolean;
 }
 
-export type LiveVoiceExecFn = (
-  file: string,
-  args: ReadonlyArray<string>,
-  options: { readonly timeout?: number; readonly maxBuffer?: number }
-) => Promise<{ readonly stdout: string; readonly stderr: string }>;
+export type LiveVoiceExecFn = BackendExec;
 
 export interface LiveVoicePaneTailerOptions extends Partial<SettleWindows> {
+  readonly backend?: SessionBackend;
+  /** `herdrBin` and `execFile` are used when no `backend` is given. */
   readonly herdrBin?: string;
   readonly pollMs?: number;
   readonly graceMs?: number;
@@ -73,19 +69,8 @@ function hasLiveTitleHint(title: string | null | undefined): boolean {
   return /(?:●|•)\s*Live\b/i.test(title);
 }
 
-function defaultExec(
-  file: string,
-  args: ReadonlyArray<string>,
-  options: { readonly timeout?: number; readonly maxBuffer?: number }
-): Promise<{ readonly stdout: string; readonly stderr: string }> {
-  return execFileAsync(file, [...args], {
-    timeout: options.timeout ?? DEFAULT_READ_TIMEOUT_MS,
-    maxBuffer: options.maxBuffer ?? 1024 * 1024,
-  }) as Promise<{ readonly stdout: string; readonly stderr: string }>;
-}
-
 export function createLiveVoicePaneTailer(opts: LiveVoicePaneTailerOptions = {}): LiveVoicePaneTailerApi {
-  const herdrBin = opts.herdrBin ?? "herdr";
+  const backend = opts.backend ?? createHerdrBackend({ herdrBin: opts.herdrBin, exec: opts.execFile });
   const pollMs = Math.max(250, opts.pollMs ?? DEFAULT_POLL_MS);
   const graceMs = Math.max(0, opts.graceMs ?? DEFAULT_GRACE_MS);
   const windows: SettleWindows = {
@@ -93,7 +78,6 @@ export function createLiveVoicePaneTailer(opts: LiveVoicePaneTailerOptions = {})
     unfinishedSettleMs: opts.unfinishedSettleMs ?? DEFAULT_UNFINISHED_SETTLE_MS,
   };
   const clock = opts.clock ?? (() => Date.now());
-  const runExec = opts.execFile ?? defaultExec;
 
   const paneStates = new Map<string, ActivePaneState>();
   let lastCandidates = new Map<string, LiveVoicePaneCandidate>();
@@ -219,12 +203,12 @@ export function createLiveVoicePaneTailer(opts: LiveVoicePaneTailerOptions = {})
       await Promise.all(
         eligible.map(async (cand) => {
           try {
-            const { stdout } = await runExec(
-              herdrBin,
-              ["pane", "read", cand.paneId, "--source", "visible", "--format", "text"],
-              { timeout: DEFAULT_READ_TIMEOUT_MS }
-            );
-            const parsed = parseAgyLiveVoicePane(stdout);
+            const screen = await backend.readPane(cand.paneId, {
+              source: "visible",
+              format: "text",
+              timeoutMs: DEFAULT_READ_TIMEOUT_MS,
+            });
+            const parsed = parseAgyLiveVoicePane(screen);
             if (applyScreen(cand, parsed, clock())) {
               changedSpaces.add(cand.spaceKey);
             }

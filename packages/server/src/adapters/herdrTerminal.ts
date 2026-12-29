@@ -1,5 +1,3 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { Effect } from "effect";
 import {
   TERMINAL_ALLOWED_KEYS,
@@ -23,6 +21,7 @@ import {
   stripAnsi,
 } from "../privacy.js";
 import { markTerminalCredentialsScrubbed } from "../remotePrivacy.js";
+import type { SessionBackend } from "../backend/sessionBackend.js";
 import type { EventStoreApi } from "../store/sqlite.js";
 import { extractExecErrorDetail } from "./permissionKeys.js";
 import {
@@ -44,8 +43,6 @@ export {
   UNCERTAIN_PERMISSION_VERIFY_ERROR,
   type RespondPermissionInput,
 };
-
-const execFileAsync = promisify(execFile);
 
 const PANE_ID_RE = /^w[A-Za-z0-9]+:p[A-Za-z0-9]+$/;
 const TERMINAL_ALLOWED_KEYS_SET = new Set<string>(TERMINAL_ALLOWED_KEYS);
@@ -103,7 +100,7 @@ export interface HerdrRuntimeState {
 }
 
 export function makeHerdrTerminalActions(ctx: {
-  readonly herdrBin: string;
+  readonly backend: SessionBackend;
   readonly userName: string;
   readonly store: EventStoreApi;
   readonly stateDir?: string;
@@ -120,7 +117,7 @@ export function makeHerdrTerminalActions(ctx: {
   };
 }) {
   const {
-    herdrBin,
+    backend,
     userName,
     store,
     stateDir,
@@ -136,7 +133,7 @@ export function makeHerdrTerminalActions(ctx: {
       ? `No agent is running in pane ${paneId}. Start one in Herdr first.`
       : `pane ${paneId} is not an active ${expected} in the latest snapshot`;
   const permissionResponder = makePermissionResponder({
-    herdrBin,
+    backend,
     store,
     stateDir,
     permissionPostSendWaitMs,
@@ -268,7 +265,7 @@ export function makeHerdrTerminalActions(ctx: {
         let rawDetail = "";
         const res: SendPromptResponse = yield* Effect.tryPromise({
           try: async () => {
-            await execFileAsync(herdrBin, ["agent", "prompt", paneId, wrapped], { timeout: 10000 });
+            await backend.promptAgent(paneId, wrapped);
             return { delivered: true, paneId } satisfies SendPromptResponse;
           },
           catch: (err) => {
@@ -328,9 +325,8 @@ export function makeHerdrTerminalActions(ctx: {
 
     async awaitAgentReaction(paneId: string, signal?: AbortSignal): Promise<void> {
       if (fixture || !PANE_ID_RE.test(paneId) || signal?.aborted) return;
-      const args = ["agent", "wait", paneId, "--until", "working", "--until", "blocked", "--timeout", "5000"];
       // Any failure means "do not wait": an older Herdr without this command exits with a usage error.
-      await execFileAsync(herdrBin, args, { timeout: 8000, signal }).catch(() => {});
+      await backend.waitForAgent(paneId, ["working", "blocked"], 5000, signal).catch(() => {});
     },
 
     respondPermission: permissionResponder.respondPermission,
@@ -354,22 +350,15 @@ export function makeHerdrTerminalActions(ctx: {
         }
         return yield* Effect.tryPromise({
           try: async () => {
-            const { stdout } = await execFileAsync(
-              herdrBin,
-              ["agent", "read", paneId, "--source", "recent", "--lines", String(safeLines), "--format", "text"],
-              { timeout: 6000, maxBuffer: 1024 * 1024 }
-            );
-            let finalOut = stdout;
+            let finalOut = await backend.readRecentOutput(paneId, safeLines);
             let usedSource: TerminalSource = "recent";
             // Alternate-screen TUI dialogs (e.g. agy permission/trust prompts) return empty on --source recent.
             if (!finalOut.trim()) {
-              const vis = await execFileAsync(
-                herdrBin,
-                ["pane", "read", paneId, "--source", "visible", "--format", "text"],
-                { timeout: 6000, maxBuffer: 1024 * 1024 }
-              ).catch(() => null);
-              if (vis && vis.stdout.trim()) {
-                finalOut = vis.stdout;
+              const vis = await backend
+                .readPane(paneId, { source: "visible", format: "text", timeoutMs: 6000, maxBuffer: 1024 * 1024 })
+                .catch(() => "");
+              if (vis.trim()) {
+                finalOut = vis;
                 usedSource = "visible";
               }
             }
@@ -421,14 +410,13 @@ export function makeHerdrTerminalActions(ctx: {
             source,
           } satisfies TerminalReadResponse);
         }
-        const args = ["pane", "read", paneId, "--source", source, "--format", format];
-        if (source === "recent") {
-          args.push("--lines", String(safeLines));
-        }
         return yield* Effect.tryPromise({
           try: async () => {
-            const { stdout } = await execFileAsync(herdrBin, args, {
-              timeout: 6000,
+            const stdout = await backend.readPane(paneId, {
+              source,
+              format,
+              lines: source === "recent" ? safeLines : undefined,
+              timeoutMs: 6000,
               maxBuffer: 1024 * 1024,
             });
             return markTerminalCredentialsScrubbed({
@@ -560,11 +548,11 @@ export function makeHerdrTerminalActions(ctx: {
         const res: TerminalInputResponse = yield* Effect.tryPromise({
           try: async () => {
             if (text) {
-              await execFileAsync(herdrBin, ["pane", "send-text", paneId, text], { timeout: 6000 });
+              await backend.sendText(paneId, text);
               textDelivered = true;
             }
             if (keys.length > 0) {
-              await execFileAsync(herdrBin, ["pane", "send-keys", paneId, ...keys], { timeout: 6000 });
+              await backend.sendKeys(paneId, keys);
             }
             return { ok: true, paneId } satisfies TerminalInputResponse;
           },

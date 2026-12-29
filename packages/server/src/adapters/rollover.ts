@@ -15,6 +15,12 @@ import {
   sanitizeForDisplay,
   stripAnsi,
 } from "../privacy.js";
+import { createAgentDiscovery, type AgentDiscovery } from "../backend/agentDiscovery.js";
+import type { LaunchTiming } from "../backend/agentLaunch.js";
+import { rolloverDirectly } from "../backend/directRollover.js";
+import { createHerdrBackend } from "../backend/herdrBackend.js";
+import { resolveLauncher } from "../backend/launchers.js";
+import type { SessionBackend } from "../backend/sessionBackend.js";
 import { isSpacePrivateForRemote } from "../remotePrivacy.js";
 import type { EventStoreApi } from "../store/sqlite.js";
 import { STALE_AGY_ROLLOVER_REASON } from "../voice/staleAgyGuard.js";
@@ -310,18 +316,6 @@ export function parseHandoverJsonOutput(stdout: string): {
   };
 }
 
-function resolveDefaultHandoverBin(ffBinDir?: string): string {
-  const dir = ffBinDir ?? path.join(os.homedir(), ".local", "bin");
-  const candidate = path.join(dir, "ff-neon-handover");
-  try {
-    fs.accessSync(candidate, fs.constants.X_OK);
-    return candidate;
-  } catch (err) {
-    debugCatch("rollover.resolveDefaultHandoverBin", err);
-    return "ff-neon-handover";
-  }
-}
-
 function hasNonEmptyRegularFile(filePath: string): boolean {
   try {
     const st = fs.lstatSync(filePath);
@@ -341,8 +335,14 @@ export function makeRolloverAdapter(opts: {
   timeoutMs?: number;
   fixtureMode?: boolean;
   protectedWorkspaceId?: string;
+  /** For the handover without `ff-neon-handover`. */
+  backend?: SessionBackend;
+  agentDiscovery?: AgentDiscovery;
+  launcherPathEnv?: string;
+  launchTiming?: LaunchTiming;
 }): RolloverAdapterApi {
-  const bin = opts.handoverBin ?? resolveDefaultHandoverBin(opts.ffBinDir);
+  const backend = opts.backend ?? createHerdrBackend();
+  const discovery = opts.agentDiscovery ?? createAgentDiscovery();
   const deskLabelUpper = (opts.deskWorkspaceLabel ?? "DESK").trim().toUpperCase();
   const timeoutMs =
     typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
@@ -606,6 +606,17 @@ export function makeRolloverAdapter(opts: {
 
           const res: RolloverResponse = yield* Effect.tryPromise({
             try: async (): Promise<RolloverResponse> => {
+              const bin =
+                opts.handoverBin ??
+                resolveLauncher("ff-neon-handover", { ffBinDir: opts.ffBinDir, pathEnv: opts.launcherPathEnv });
+              if (!bin) {
+                const { workspaceId, paneId } = req;
+                const { output, ...taken } = await rolloverDirectly(
+                  { backend, discovery, timing: opts.launchTiming },
+                  { workspaceId, paneId, statePath: resolvedState, label: cleanLabel, dryRun }
+                );
+                return { ok: true, dryRun, workspaceId, output: sanitizeForDisplay(output), ...taken };
+              }
               const { stdout } = await execFileAsync(bin, argv, { timeout: timeoutMs });
               const parsed = parseHandoverJsonOutput(stdout);
               return {

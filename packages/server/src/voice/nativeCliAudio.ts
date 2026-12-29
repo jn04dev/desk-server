@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { MacAudioRoute, Pane, Space } from "@desk-v2/schema";
+import { createHerdrBackend } from "../backend/herdrBackend.js";
+import type { SessionBackend } from "../backend/sessionBackend.js";
 import type { NativeCliVoiceConfig } from "../config.js";
 import { sanitizeForDisplay, stripAnsi } from "../privacy.js";
 import { isSpacePrivateForRemote } from "../remotePrivacy.js";
@@ -133,6 +135,14 @@ export function defaultExec(
     stdout: String(r.stdout ?? ""),
     stderr: String(r.stderr ?? ""),
   }));
+}
+
+/** The backend a voice call uses: `voice.nativeCli.herdrBin`, which is `paths.herdrBin` unless the config says otherwise. */
+export function voiceBackend(
+  nativeCfg: Pick<NativeCliVoiceConfig, "herdrBin">,
+  execFile: NativeCliExecDeps["execFile"]
+): SessionBackend {
+  return createHerdrBackend({ herdrBin: nativeCfg.herdrBin, exec: execFile ?? defaultExec });
 }
 
 export function defaultAccessExecutable(file: string): boolean {
@@ -355,10 +365,8 @@ export function detectAgyLiveVoiceInScreen(screenText: string): {
 export async function findActiveAgyVoicePane(opts: {
   readonly spaces: ReadonlyArray<Space>;
   readonly preferredPaneId?: string | null;
-  readonly herdrBin: string;
-  readonly execFile?: NativeCliExecDeps["execFile"];
+  readonly backend: Pick<SessionBackend, "readPane">;
 }): Promise<ActiveAgyVoiceMatch | null> {
-  const runExec = opts.execFile ?? defaultExec;
   const candidates: Array<{ spaceKey: string; label: string; paneId: string; isPrivate: boolean }> = [];
   for (const s of opts.spaces) {
     const spacePrivate = isSpacePrivateForRemote(s);
@@ -377,12 +385,8 @@ export async function findActiveAgyVoicePane(opts: {
   const results = await Promise.all(
     candidates.map(async (c) => {
       try {
-        const { stdout } = await runExec(
-          opts.herdrBin,
-          ["pane", "read", c.paneId, "--source", "visible", "--format", "text"],
-          { timeout: 1500 }
-        );
-        const state = detectAgyLiveVoiceInScreen(stdout);
+        const screen = await opts.backend.readPane(c.paneId, { source: "visible", format: "text", timeoutMs: 1500 });
+        const state = detectAgyLiveVoiceInScreen(screen);
         return state.active ? { ...c, muted: state.muted } : null;
       } catch {
         return null;
@@ -629,10 +633,9 @@ export async function recoverStaleAudioStateDetailed(
     ) {
       return "skipped_live";
     }
-    const runExec = deps.execFile ?? defaultExec;
     if (stale.paneId && PANE_ID_RE.test(stale.paneId)) {
       try {
-        await runExec(nativeCfg.herdrBin, ["pane", "send-keys", stale.paneId, "f7"], { timeout: 3000 });
+        await voiceBackend(nativeCfg, deps.execFile).sendKeys(stale.paneId, ["f7"], 3000);
       } catch {
         // pane may already be gone
       }

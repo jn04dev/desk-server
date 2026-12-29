@@ -5,6 +5,17 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { Effect } from "effect";
+import type { AgentChoicesResponse, AgentCli } from "@desk-v2/schema";
+import {
+  createAgentDiscovery,
+  DEFAULT_AGY_MODEL,
+  DEMO_AGENTS,
+  toAgentChoices,
+  type AgentDiscovery,
+} from "../backend/agentDiscovery.js";
+import { deliverBrief, launchAgent, pickAgent, type AgentPick, type LaunchTiming } from "../backend/agentLaunch.js";
+import { resolveLauncher } from "../backend/launchers.js";
+import type { SessionBackend } from "../backend/sessionBackend.js";
 import {
   debugCatch,
   isPrivatePath,
@@ -32,40 +43,94 @@ export interface SpaceLifecycleResult {
   readonly output?: string;
   readonly refused?: boolean;
   readonly error?: string;
+  /** The agent Desk started in a new Space. */
+  readonly agent?: AgentCli;
+  /** The new Space is there, but the user has to do something in it first. `output` says what. */
+  readonly needsAttention?: boolean;
+}
+
+export interface CreateSpaceInput {
+  readonly label: string;
+  readonly cwd?: string;
+  readonly brief?: string;
+  readonly model?: string;
+  /** Without one, the model decides, and otherwise what is installed. */
+  readonly agent?: AgentCli;
+  readonly remotePort?: boolean;
+  readonly deviceId?: string | null;
+  readonly portKind?: "local" | "remote";
 }
 
 const MAX_REORDER_WORKSPACES = 64;
 
 export function makeHerdrSpaceLifecycle(ctx: {
-  readonly herdrBin: string;
+  readonly backend: SessionBackend;
   readonly herdrOrderBin?: string;
   readonly ffBinDir?: string;
+  readonly launcherPathEnv?: string;
+  readonly agentDiscovery?: AgentDiscovery;
+  readonly launchTiming?: LaunchTiming;
   readonly seatsDir: string;
   readonly privacy?: PrivacyPathPolicy;
   readonly store: EventStoreApi;
   readonly isFixture: boolean;
   readonly onFixtureReorder?: (workspaceIds: ReadonlyArray<string>) => void;
 }) {
-  const { herdrBin, seatsDir, privacy, store, isFixture, onFixtureReorder } = ctx;
-  const ffBinDir = ctx.ffBinDir ?? path.join(os.homedir(), ".local", "bin");
-  const orderBin = ctx.herdrOrderBin ?? path.join(ffBinDir, "ff-herdr-order");
+  const { backend, seatsDir, privacy, store, isFixture, onFixtureReorder } = ctx;
+  const discovery = ctx.agentDiscovery ?? createAgentDiscovery();
+  const launcher = { ffBinDir: ctx.ffBinDir, pathEnv: ctx.launcherPathEnv };
+  const findOrderBin = () => ctx.herdrOrderBin ?? resolveLauncher("ff-herdr-order", launcher);
+
+  /** Puts an agent in the new Space, with `ff-neon-lead` when that is chosen and otherwise through the backend. */
+  async function startLead(
+    space: { readonly workspaceId: string; readonly tabId: string | null; readonly paneId: string | null },
+    lead: {
+      readonly bin: string | null;
+      readonly pick: AgentPick | null;
+      readonly tabLabel: string;
+      readonly cwd: string;
+      readonly briefPath: string;
+      readonly model: string;
+    }
+  ): Promise<Pick<SpaceLifecycleResult, "output" | "agent" | "needsAttention"> & { readonly paneId: string | null }> {
+    const { bin, pick, tabLabel, briefPath } = lead;
+    if (bin) {
+      const leadArgs = [space.workspaceId, tabLabel, lead.cwd, briefPath, lead.model];
+      const { stdout } = await execFileAsync(bin, leadArgs, { timeout: 120000 });
+      const paneMatch = /\b(w[A-Za-z0-9]+:p[A-Za-z0-9]+)\b/.exec(stdout);
+      return { paneId: paneMatch ? paneMatch[1]! : null, output: sanitizeForDisplay(stdout.trim()) };
+    }
+    if (!pick?.ok) throw new Error("no agent to start");
+    if (!space.paneId) throw new Error("could not determine the pane of the new workspace");
+    const { agent, label } = pick.agent;
+    if (space.tabId) {
+      await backend.renameTab(space.tabId, tabLabel).catch((err) => debugCatch("herdrSpaceLifecycle.renameTab", err));
+    }
+    const state = await launchAgent(
+      backend,
+      { paneId: space.paneId, name: tabLabel, agent: pick.agent, model: pick.model },
+      ctx.launchTiming
+    );
+    const notice = await deliverBrief(backend, { paneId: space.paneId, state, label, briefPath });
+    return {
+      paneId: space.paneId,
+      agent,
+      output: sanitizeForDisplay(notice ?? `${label} started in ${space.paneId}`),
+      ...(notice ? { needsAttention: true } : {}),
+    };
+  }
 
   return {
-    createSpace(input: {
-      label: string;
-      cwd?: string;
-      brief?: string;
-      model?: string;
-      remotePort?: boolean;
-      deviceId?: string | null;
-      portKind?: "local" | "remote";
-    }): Effect.Effect<SpaceLifecycleResult> {
+    listAgentChoices: async (): Promise<AgentChoicesResponse> =>
+      toAgentChoices(isFixture ? DEMO_AGENTS : await discovery.list()),
+
+    createSpace(input: CreateSpaceInput): Effect.Effect<SpaceLifecycleResult> {
       return Effect.gen(function* () {
         const label = input.label.trim();
         if (!SPACE_LABEL_RE.test(label) || refuseControlChars(label)) {
           return { ok: false, refused: true, error: "invalid Space label" } satisfies SpaceLifecycleResult;
         }
-        const model = input.model?.trim() || "gemini-4-neon-xhigh";
+        const model = input.model?.trim() || DEFAULT_AGY_MODEL;
         if (!MODEL_SLUG_RE.test(model)) {
           return { ok: false, refused: true, error: "invalid model identifier" } satisfies SpaceLifecycleResult;
         }
@@ -94,6 +159,14 @@ export function makeHerdrSpaceLifecycle(ctx: {
         const isCreatedPrivate = isPrivatePath(resolvedCwd, privacy);
         if (input.remotePort && isCreatedPrivate) {
           return { ok: false, refused: true, error: "private path cannot be launched remotely" } satisfies SpaceLifecycleResult;
+        }
+
+        // `ff-neon-lead` only starts Antigravity, so another agent goes the direct way even where it is installed.
+        const leadBin = input.agent && input.agent !== "agy" ? null : resolveLauncher("ff-neon-lead", launcher);
+        let pick: AgentPick | null = null;
+        if (!leadBin && !isFixture) {
+          pick = pickAgent(yield* Effect.promise(() => discovery.list()), { agent: input.agent, model });
+          if (!pick.ok) return { ok: false, refused: true, error: pick.error } satisfies SpaceLifecycleResult;
         }
 
         const slugBase = label
@@ -183,43 +256,21 @@ export function makeHerdrSpaceLifecycle(ctx: {
           } satisfies SpaceLifecycleResult;
         }
 
-        const ffLeadBin = path.join(ffBinDir, "ff-neon-lead");
         return yield* Effect.tryPromise({
           try: async () => {
-            const { stdout: wsOut } = await execFileAsync(
-              herdrBin,
-              ["workspace", "create", "--label", label, "--cwd", resolvedCwd, "--no-focus"],
-              { timeout: 10000 }
-            );
-            let workspaceId = "";
-            try {
-              const parsed = JSON.parse(wsOut) as {
-                result?: { workspace?: { workspace_id?: string; id?: string }; workspace_id?: string; id?: string };
-                workspace_id?: string;
-                id?: string;
-              };
-              // Herdr 0.9.x nests the id under `result.workspace`; the flat shapes are older replies.
-              workspaceId =
-                parsed.result?.workspace?.workspace_id ??
-                parsed.result?.workspace?.id ??
-                parsed.result?.workspace_id ??
-                parsed.result?.id ??
-                parsed.workspace_id ??
-                parsed.id ??
-                "";
-            } catch {
-              const m = /\b(w[A-Za-z0-9]*\d[A-Za-z0-9]*)\b/.exec(wsOut);
-              workspaceId = m ? m[1]! : "";
-            }
-            if (!WORKSPACE_ID_RE.test(workspaceId)) {
-              throw new Error("could not determine created workspace id");
-            }
+            const space = await backend.createSpace({ label, cwd: resolvedCwd });
+            const { workspaceId } = space;
             // From here the workspace exists, so any failure closes it rather than leave an empty Space.
             try {
-              const leadArgs = [workspaceId, tabLabel, resolvedCwd, briefPath, model];
-              const { stdout: leadOut } = await execFileAsync(ffLeadBin, leadArgs, { timeout: 120000 });
-              const paneMatch = /\b(w[A-Za-z0-9]+:p[A-Za-z0-9]+)\b/.exec(leadOut);
-              const paneId = paneMatch ? paneMatch[1]! : null;
+              const lead = await startLead(space, {
+                bin: leadBin,
+                pick,
+                tabLabel,
+                cwd: resolvedCwd,
+                briefPath,
+                model,
+              });
+              const { paneId } = lead;
               store.logEvent(
                 "space_create",
                 spaceKey(label),
@@ -240,11 +291,10 @@ export function makeHerdrSpaceLifecycle(ctx: {
                 workspaceId,
                 label,
                 spaceKey: spaceKey(label),
-                paneId,
-                output: sanitizeForDisplay(leadOut.trim()),
+                ...lead,
               } satisfies SpaceLifecycleResult;
             } catch (err) {
-              await execFileAsync(herdrBin, ["workspace", "close", workspaceId], { timeout: 5000 }).catch((closeErr) =>
+              await backend.closeSpace(workspaceId, 5000).catch((closeErr) =>
                 debugCatch("herdrSpaceLifecycle.closeAfterFailedCreate", closeErr)
               );
               throw err;
@@ -299,9 +349,10 @@ export function makeHerdrSpaceLifecycle(ctx: {
         }
         return yield* Effect.tryPromise({
           try: async () => {
-            const { stdout } = await execFileAsync(orderBin, ["workspace-rename", workspaceId, label], {
-              timeout: 10000,
-            });
+            const orderBin = findOrderBin();
+            const output = orderBin
+              ? (await execFileAsync(orderBin, ["workspace-rename", workspaceId, label], { timeout: 10000 })).stdout
+              : await backend.renameSpace(workspaceId, label);
             store.logEvent(
               "space_rename",
               spaceKey(label),
@@ -317,7 +368,7 @@ export function makeHerdrSpaceLifecycle(ctx: {
               workspaceId,
               label,
               spaceKey: spaceKey(label),
-              output: sanitizeForDisplay(stdout.trim()),
+              output: sanitizeForDisplay(output.trim()),
             } satisfies SpaceLifecycleResult;
           },
           catch: (err) => ({
@@ -365,7 +416,7 @@ export function makeHerdrSpaceLifecycle(ctx: {
         }
         return yield* Effect.tryPromise({
           try: async () => {
-            const { stdout } = await execFileAsync(herdrBin, ["workspace", "close", workspaceId], { timeout: 10000 });
+            const output = await backend.closeSpace(workspaceId);
             store.logEvent(
               "space_close",
               audit?.spaceKey ?? null,
@@ -377,7 +428,7 @@ export function makeHerdrSpaceLifecycle(ctx: {
               ok: true,
               workspaceId,
               closed: true,
-              output: sanitizeForDisplay(stdout.trim()),
+              output: sanitizeForDisplay(output.trim()),
             } satisfies SpaceLifecycleResult;
           },
           catch: (err) => ({
@@ -465,9 +516,10 @@ export function makeHerdrSpaceLifecycle(ctx: {
 
         return yield* Effect.tryPromise({
           try: async () => {
-            const { stdout } = await execFileAsync(orderBin, ["workspace-order", ...finalOrder], {
-              timeout: 10000,
-            });
+            const orderBin = findOrderBin();
+            const output = orderBin
+              ? (await execFileAsync(orderBin, ["workspace-order", ...finalOrder], { timeout: 10000 })).stdout
+              : await backend.orderSpaces(finalOrder);
             store.logEvent(
               "space_reorder",
               null,
@@ -480,7 +532,7 @@ export function makeHerdrSpaceLifecycle(ctx: {
             return {
               ok: true,
               workspaceIds: finalOrder,
-              output: sanitizeForDisplay(stdout.trim()),
+              output: sanitizeForDisplay(output.trim()),
             } satisfies SpaceLifecycleResult;
           },
           catch: (err) => ({

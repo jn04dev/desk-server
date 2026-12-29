@@ -1,14 +1,10 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import type { AgentKind, PaneStatus } from "@desk-v2/schema";
+import type { AgentState, SessionBackend } from "../backend/sessionBackend.js";
 import {
   detectPermissionPromptStyle,
   normalizePermissionPromptFingerprint,
   readVisiblePaneScreen,
 } from "./permissionKeys.js";
-import { parseAgentGetInfo } from "./herdrAgentInfo.js";
-
-const execFileAsync = promisify(execFile);
 
 const CONSUMED_PROMPT_TTL_MS = 60_000;
 const MAX_CONSUMED_PROMPTS = 512;
@@ -84,23 +80,17 @@ export function createConsumedPromptLedger() {
   };
 }
 
-function readAgentInfo(
-  herdrBin: string,
-  paneId: string,
-  timeout = 3000
-): Promise<Pick<PostSendPaneState, "status" | "stateSeq">> {
-  return execFileAsync(herdrBin, ["agent", "get", paneId], { timeout })
-    .then((r) => parseAgentGetInfo(r.stdout))
-    .catch(() => ({ status: null, stateSeq: null }));
+function readAgentInfo(backend: SessionBackend, paneId: string, timeoutMs?: number): Promise<AgentState> {
+  return backend.getAgent(paneId, timeoutMs).catch(() => ({ status: null, stateSeq: null }));
 }
 
 async function readPostSendPaneState(
-  herdrBin: string,
+  backend: SessionBackend,
   paneId: string
 ): Promise<PostSendPaneState> {
   const [agentInfo, screen] = await Promise.all([
-    readAgentInfo(herdrBin, paneId),
-    readVisiblePaneScreen(herdrBin, paneId, 3000),
+    readAgentInfo(backend, paneId),
+    readVisiblePaneScreen(backend, paneId, 3000),
   ]);
   return {
     status: agentInfo.status,
@@ -118,7 +108,7 @@ async function readPostSendPaneState(
  * the caller may press Enter or report failure on it.
  */
 export async function awaitPostSendPaneState(
-  herdrBin: string,
+  backend: SessionBackend,
   paneId: string,
   answeredStateSeq: string,
   waitMs: number,
@@ -127,14 +117,14 @@ export async function awaitPostSendPaneState(
   const deadline = performance.now() + waitMs;
   for (;;) {
     const remaining = deadline - performance.now();
-    if (remaining <= 0) return readPostSendPaneState(herdrBin, paneId);
+    if (remaining <= 0) return readPostSendPaneState(backend, paneId);
     // Without a sequence number a new state cannot be told from the old one, so wait the full time.
     await new Promise((r) => setTimeout(r, answeredStateSeq ? Math.min(POST_SEND_POLL_MS, remaining) : remaining));
     const timeLeft = Math.ceil(deadline - performance.now());
     if (!answeredStateSeq || timeLeft <= 0) continue;
-    const info = await readAgentInfo(herdrBin, paneId, timeLeft);
+    const info = await readAgentInfo(backend, paneId, timeLeft);
     if (!hasLeftPrompt(info, answeredStateSeq)) continue;
-    const post = await readPostSendPaneState(herdrBin, paneId);
+    const post = await readPostSendPaneState(backend, paneId);
     if (hasLeftPrompt(post, answeredStateSeq) && post.fingerprint && !postHasVisiblePrompt(post, agent)) {
       return post;
     }

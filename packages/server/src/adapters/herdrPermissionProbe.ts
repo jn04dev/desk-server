@@ -1,5 +1,6 @@
 import type { Pane, PermissionPrompt, PromptOption } from "@desk-v2/schema";
 import type { VisibleHookPrompt } from "../approvals/autoDeferral.js";
+import type { SessionBackend } from "../backend/sessionBackend.js";
 import { sanitizeForDisplay, stripAnsi, type PrivacyPathPolicy } from "../privacy.js";
 import { AGY_APPROVAL_QUESTION_LINE_RE, titleSignalsNeedsAttention } from "./agyApprovalDialogs.js";
 import type { HerdrRuntimeState } from "./herdrTerminal.js";
@@ -80,14 +81,14 @@ export interface HerdrPermissionProberApi {
  * fail-closed privacy preservation, and continuous-unseen / missing-pane hint eviction.
  */
 export function createHerdrPermissionProber(opts: {
-  readonly herdrBin: string;
+  readonly backend: SessionBackend;
   readonly stateDir?: string;
   readonly homeDir?: string;
   readonly privacyPolicy: PrivacyPathPolicy;
   readonly runtimeState: HerdrRuntimeState;
   readonly clock?: () => number;
 }): HerdrPermissionProberApi {
-  const { herdrBin, stateDir, homeDir, privacyPolicy, runtimeState, clock } = opts;
+  const { backend, stateDir, homeDir, privacyPolicy, runtimeState, clock } = opts;
   const unseenHintSince = new Map<string, number>();
   const missingPaneHintSince = new Map<string, number>();
   const lastMatchedAt = new Map<string, number>();
@@ -148,7 +149,7 @@ export function createHerdrPermissionProber(opts: {
       };
     }
 
-    const screenRes = await readVisiblePaneScreen(herdrBin, pane.paneId, 2500);
+    const screenRes = await readVisiblePaneScreen(backend, pane.paneId, 2500);
     if (!screenRes.ok) {
       return !hasHints && cached && cached.cacheKey === cacheKey
         ? {
