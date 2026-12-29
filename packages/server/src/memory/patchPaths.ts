@@ -130,7 +130,9 @@ export function patchHeaderPaths(text: string): string[] {
       const tail = text.slice(Math.max(start, at - 64), at);
       const opening = OPENING_QUOTE_RE.exec(tail);
       // An odd run of backslashes before a quote or an `n` escapes it.
-      const escaped = (/\\*$/.exec(tail.slice(0, opening?.index ?? ESCAPED_BREAK_RE.exec(tail)?.index ?? 0))![0].length) % 2 === 1;
+      const before = tail.slice(0, opening?.index ?? ESCAPED_BREAK_RE.exec(tail)?.index ?? 0);
+      const escape = before.replace(/\\+$/, "").length;
+      const escaped = (before.length - escape) % 2 === 1;
       if (opening && !escaped) {
         quote = opening[0];
       } else if (!opening && !escaped && ESCAPED_BREAK_RE.test(tail)) {
@@ -139,14 +141,18 @@ export function patchHeaderPaths(text: string): string[] {
         from = open ? start + open.from : at;
         escapedBreak = true;
       } else if (escaped) {
-        // In a string inside another: read the outer one's text by itself, without lines of a patched file.
+        // In a string inside another. Read the outer one's text by itself, or, if it started on an
+        // earlier line, the rest of this line.
         const outer = openString(text.slice(start, at));
-        const outerEnd = outer ? stringEnd(text, outer.quote, start + outer.from) : at;
-        done = outerEnd < 0 ? text.length : outerEnd;
-        if (outer) {
-          const inner = unescapeText(text.slice(start + outer.from, done));
-          paths.push(...patchHeaderPaths(inner.replace(/^(?:[+-]|@@| ).*/gm, "")));
-        }
+        const outerFrom = outer ? start + outer.from : at - tail.length + escape;
+        const outerEnd = outer ? stringEnd(text, outer.quote, outerFrom) : lineEnd;
+        const inner = unescapeText(text.slice(outerFrom, outerEnd < 0 ? text.length : outerEnd));
+        // One line of a patched file, as when a script joins a list of lines, is not a script itself.
+        const fileText = outer
+          ? /^(?:[+-]|@@)/.test(inner) || (inner.startsWith(" ") && !inner.trimEnd().includes("\n"))
+          : /^\t*(?:[+-]|@@)/.test(text.slice(start, start + 64));
+        if (!fileText) paths.push(...patchHeaderPaths(inner));
+        done = outerEnd < 0 ? text.length : outerEnd + (outer?.quote.length ?? 0);
         markers.lastIndex = Math.max(done, at + 1);
         continue;
       } else {
@@ -177,17 +183,19 @@ const CD_RE =
 /** The text of a command before its last patch, without any whole patch in it. */
 function shellBeforePatch(command: string): string {
   const markers = [...command.matchAll(new RegExp(String.raw`(^[ \t]*|["'\x60])\*\*\* Begin Patch|${HEADER}`, "gm"))];
-  const begins = markers.filter((marker) => marker[1] !== undefined);
+  const last = markers.at(-1)?.index ?? 0;
+  const ends = /(?:^\t*|\\n|["'`])\*\*\* End Patch/gm;
   let shell = "";
   let at = 0;
-  for (const begin of begins.slice(0, -1)) {
-    if (begin.index < at) continue;
-    const end = command.indexOf("*** End Patch", begin.index);
-    if (end < 0) break;
-    shell += command.slice(at, begin.index + begin[1]!.length);
-    at = end;
+  for (const { index, 1: lead } of markers) {
+    if (lead === undefined || index < at) continue;
+    shell += command.slice(at, index + lead.length);
+    ends.lastIndex = index;
+    const end = ends.exec(command);
+    if (!end || end.index > last) return shell;
+    at = ends.lastIndex;
   }
-  return shell + command.slice(at, Math.max(at, (begins.at(-1) ?? markers.at(-1))?.index ?? 0));
+  return shell + command.slice(at, Math.max(at, last));
 }
 
 /** The folders a shell command names in a `cd` before its last patch, in order. */

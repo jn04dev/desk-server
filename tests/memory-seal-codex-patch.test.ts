@@ -120,6 +120,8 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
       // A string inside another, and an apostrophe that opens nothing.
       script(`await sh({ cmd: ${JSON.stringify(`node -e ${JSON.stringify(`apply(${JSON.stringify(body)})`)}`)} });`),
       script(`await sh({ cmd: ${JSON.stringify('patch_file "*** Delete File: ~/05 Health/a.md"')} });`),
+      shell('node -e "\nconst p = \\"*** Delete File: ~/05 Health/a.md\\";\napply(p);\n"'),
+      script(`await sh({ cmd: ${JSON.stringify(`node -e ${JSON.stringify(`\n  apply(${JSON.stringify(body)});\n`)}`)} });`),
       script(`/* don't */ apply("Now:\\n*** Delete File: ~/05 Health/a.md");\nrun();`),
       // The line before the header ends in a backslash of its own.
       script(`const patch = ${JSON.stringify(patch("*** Update File: a.sh", "@@", "+run \\", "*** Delete File: ~/05 Health/a.md"))};`),
@@ -137,7 +139,10 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
 
   it("finds a file by its exact name when code follows the header's string", async () => {
     fs.symlinkSync(health, path.join(world.home, "Code", "cx", "notes"));
-    const calls = [script("const p = '*** Begin Patch\\n*** Delete File: notes'; run();")];
+    const calls = [
+      script("const p = '*** Begin Patch\\n*** Delete File: notes'; run();"),
+      script('const a = "\\"*** Begin Patch\\""; const b = "x\\n*** Delete File: notes"; run();'),
+    ];
     expect(await sealedAmong(calls)).toEqual(all(calls));
   });
 
@@ -159,7 +164,10 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
 
   it("follows a move between two patches that are only headers", async () => {
     const applied = (file: string) => `patch_file '*** Delete File: ${file}'`;
-    const calls = [shell(`${applied("src/a.ts")}; cd ~/'05 Health' && ${applied("a.md")}`)];
+    const calls = [
+      shell(`${applied("src/a.ts")}; cd ~/'05 Health' && ${applied("a.md")}`),
+      shell(`${heredoc(update("src/a.ts"))}\ncd ~/'05 Health' && ${applied("a.md")}`),
+    ];
     expect(await sealedAmong(calls)).toEqual(all(calls));
   });
 
@@ -180,7 +188,8 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
     const calls = [
       shell(`(cd src && ls); ${heredoc(update("a.md"))}`, { workdir: path.join(world.home, "Code") }),
       // The `cd` is a line of the file that is patched.
-      shell(`${heredoc(update("run.sh", " cd ~/'05 Health' && ls"))}\n${heredoc(update("a.md"))}`),
+      shell(`${heredoc(update("run.sh", " *** End Patch", " cd ~/'05 Health' && ls"))}\n${heredoc(update("a.md"))}`),
+      shell(`${"cd src; ".repeat(100)}echo the header is *** Update File: a.md`),
     ];
     expect(await sealedAmong(calls)).toEqual([]);
   });

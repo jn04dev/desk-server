@@ -179,6 +179,8 @@ export function createSealCheck(
   const patchSealed = (node: object, text: unknown): boolean => {
     if (Array.isArray(text)) return text.some((part) => typeof part === "string" && patchSealed(node, part));
     if (typeof text !== "string" || !mentionsPatchHeader(text)) return false;
+    const files = patchHeaderPaths(text);
+    if (files.length === 0) return false;
     const folders = foldersBeforePatch(text);
     if (folders.length > MAX_PATCH_FOLDERS) return true;
     // A `cd` may fail, or be undone when a subshell ends, so each one either counts or does not.
@@ -191,7 +193,7 @@ export function createSealCheck(
       moved = absolute(to, moved);
       bases.add(moved).add(absolute(to, start));
     }
-    return patchHeaderPaths(text).some((file) => [...bases].some((base) => check("file_path", file, base)));
+    return files.some((file) => [...bases].some((base) => check("file_path", file, base)));
   };
 
   /** Set when `walk` stops short of the bottom, so the line needs the loose scan too. */
