@@ -127,6 +127,8 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
       script(`const patch = ${JSON.stringify(patch("*** Update File: a.sh", "@@", "+run \\", "*** Delete File: ~/05 Health/a.md"))};`),
       script('const p = "  *** Delete File: ~/05 Health/a.md";'),
       script('const p = "*** Delete File: " + "~/05 Health/a.md";'),
+      script('const p = "*** Delete File: " +\n  "~/05 Health/a.md";'),
+      script('p = "*** Delete File: " \\\n  "~/05 Health/a.md"'),
       script('p = "*** Begin Patch\\n*** Delete File: " "~/05 Health/a.md"'),
       script("const p = '*** Delete File: ~/O\\'Brien/05 Health/a.md';"),
       script(`const p = \`${"${intro}"}*** Delete File: ~/05 Health/a.md\`;`),
@@ -189,7 +191,12 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
       shell(`cd "$DIR" && ${heredoc(body)}`),
       shell(`cd -P /somewhere && ${heredoc(body)}`),
       shell(`python3 -c 'import os; os.chdir("/somewhere")'; ${heredoc(body)}`),
-      // The folder comes after the patch.
+      shell(`cd\n${heredoc(body)}`),
+      shell(`cd Code '05 Health'\n${heredoc(body)}`),
+      shell(`cd ~/'05 Health'; ${heredoc(update("$id.md"))}`),
+      // The folder, or another patch, comes after the patch.
+      script(`const cmd = \`apply_patch <<'PATCH'\n${body}\`; await sh({ cmd, workdir: "/somewhere" });`),
+      script(`const cmd = \`apply_patch <<'PATCH'\n${body}\`; await applyPatch("*** Delete File: ~/05 Health/a.md");`),
       script(`await sh({ cmd: \`${heredoc(body)}\`, workdir: "/somewhere" });`),
       script(`subprocess.run("""${heredoc(body)}""", shell=True, cwd="/somewhere")`),
       shell(`for i in 1 2; do ${heredoc(body)}\ncd ~/'05 Health'; done`),

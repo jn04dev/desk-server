@@ -9,7 +9,7 @@
 
 const HEADER = String.raw`\*\*\* (?:(?:Update|Add|Delete) File|Move to):`;
 const HEADER_RE = new RegExp(HEADER);
-const LINE_RE = /^\s*\*\*\* (?:(Begin Patch|End Patch|End of File)|(Update File|Add File|Delete File|Move to):([\s\S]*))/;
+const LINE_RE = /^\s*\*\*\* (?:(Begin Patch|End Patch|End of File)$|(Update File|Add File|Delete File|Move to):([\s\S]*))/;
 const HEREDOC_RE = /<<-?\s*(?:\\?\w|["'])/;
 /** A header after a quote, a bracket or a line break, however deeply that is escaped. */
 const LOOSE_HEADER_RE = new RegExp(
@@ -70,17 +70,18 @@ function readPatch(text: string, from: number): { files: string[]; end: number; 
 
 /** What a script may mean as the path after a header. `quote` is the one right before it, with its backslashes. */
 function possiblePaths(rest: string, quote: string): string[] {
-  let text = rest.split(LINE_BREAK_RE, 1)[0]!.trimStart();
+  let text = rest.replace(/^[ \t]+/, "");
   const first = /^\\*["'`]/.exec(text)?.[0];
   if (first) {
     text = text.slice(first.length);
     // The string ended before any path, so the script adds one: written out next, or not known here.
-    if (first === quote || /^\s*(?:[+,);\]}]|\\*["'\x60]|$)/.test(text)) {
-      const next = /^[\s+,]*\\*["'`]/.exec(text)?.[0];
+    if (first === quote || /^\s*(?:[+,);\]}\\"'\x60]|$)/.test(text)) {
+      const next = /^[\s+,(\\]*["'`]/.exec(text)?.[0];
       if (!next) return [];
       text = text.slice(next.length);
     }
   }
+  text = text.split(LINE_BREAK_RE, 1)[0]!;
   const ends: number[] = [];
   let ended = false;
   for (const match of text.matchAll(/["'`]/g)) {
@@ -132,8 +133,8 @@ export function readPatchHeaders(text: string): PatchHeaders {
 
 const MOVE = String.raw`\b(?:cd|pushd|chdir|cwd|workdir|working_directory)\b`;
 const MOVE_RE = new RegExp(MOVE, "i");
-/** A folder given to `cd` in a form that has one reading: plain, or in quotes that hold nothing special. */
-const PLAIN_FOLDER_RE = /\s+(?:--\s+)?(~|(?:~\/)?(?:[\w./@+,:%=][\w./@+,:%=-]*|'[^'"\\$`\n]*'|"[^"'\\$`\n]*"))(?=[\s;&|)]|$)/y;
+/** The only word after a `cd`: plain, or in quotes that hold nothing special. Any other form is unclear. */
+const PLAIN_FOLDER_RE = /[ \t]+(?:--[ \t]+)?(~|(?:~\/)?(?:[\w./@+,:%=][\w./@+,:%=-]*|'[^'"\\$`\n]*'|"[^"'\\$`\n]*"))(?=[ \t]*(?:&&|\|\||[;)]|\r?\n|$))/y;
 
 /** Whether a script may run anything in another folder than its own. */
 export function mayChangeFolder(script: string): boolean {

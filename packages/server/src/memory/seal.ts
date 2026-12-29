@@ -182,7 +182,7 @@ export function createSealCheck(
     if (typeof text !== "string" || !mentionsPatchHeader(text)) return false;
     const { files, possibleFiles, around } = readPatchHeaders(text);
     const start = callFolder(node);
-    const isRelative = (file: string) => !path.isAbsolute(file) && !/^[~${]/.test(file);
+    const isRelative = (file: string) => !path.isAbsolute(file) && file !== "~" && !file.startsWith("~/");
     // A backslash left in a path is an escape that was not read.
     if (possibleFiles.some((file) => file.includes("\\"))) return true;
     if (possibleFiles.some(isRelative) && mayChangeFolder(around)) return true;
