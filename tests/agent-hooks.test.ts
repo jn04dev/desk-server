@@ -7,7 +7,7 @@ import { HookPreview, SystemRefreshResponse, type BackendSettings } from "@desk-
 import { changedLines, createAgentHooks, type EmbeddedControl } from "@desk-v2/server";
 import type { BackendControl } from "../packages/server/src/http/backendRoutes.js";
 import { startDesk, type Cleanup } from "./support/deskOverHerdr.js";
-import { removeTempDir } from "./support/sync.js";
+import { removeTempDir, waitFor } from "./support/sync.js";
 
 const cleanup: Cleanup = [];
 afterEach(async () => {
@@ -147,7 +147,7 @@ describe("the lines that changed", () => {
 });
 
 describe("the backend routes", () => {
-  async function start(opts: { embedded?: boolean; rejectSettings?: boolean } = {}) {
+  async function start(opts: { embedded?: boolean; settingsFail?: "save" | "apply" } = {}) {
     const w = world();
     let settings: BackendSettings = { detectionRuleUpdates: true };
     const counts = { wakes: 0 };
@@ -157,8 +157,9 @@ describe("the backend routes", () => {
       status: () => ({ state: "running", version: "0.9.1", bundledVersion: "0.9.5", restartNeeded: true, restarts: 0, adopted: true, error: null }),
       settings: () => settings,
       async setSettings(next) {
+        if (opts.settingsFail === "save") throw new Error("the disk is full");
         settings = next;
-        if (opts.rejectSettings) throw new Error("no answer");
+        return { applied: opts.settingsFail !== "apply" };
       },
     };
     const backendControl: BackendControl = {
@@ -224,8 +225,10 @@ describe("the backend routes", () => {
     expect(settings()).toEqual({ detectionRuleUpdates: true });
     expect(await call("local", "PATCH", "/api/settings/backend", { detectionRuleUpdates: false })).toMatchObject({ status: 200 });
     expect((await call("local", "GET", "/api/settings/backend")).body).toEqual({ ok: true, settings: { detectionRuleUpdates: false } });
-    const failing = await start({ rejectSettings: true });
-    expect((await failing.call("local", "PATCH", "/api/settings/backend", { detectionRuleUpdates: false })).status).toBe(502);
+    const answer = async (settingsFail: "save" | "apply") =>
+      (await start({ settingsFail })).call("local", "PATCH", "/api/settings/backend", { detectionRuleUpdates: false });
+    expect(await answer("apply")).toMatchObject({ status: 502, body: { error: expect.stringMatching(/^Saved\./) } });
+    expect(await answer("save")).toMatchObject({ status: 500, body: { error: "The setting could not be saved." } });
   });
 
   it("leave the user's own Herdr alone", async () => {
@@ -246,7 +249,9 @@ describe("the backend routes", () => {
     const { call, counts, holdWakes, desk } = await start();
     const go = holdWakes();
     const all = Array.from({ length: 5 }, () => call("local", "POST", "/api/system/refresh"));
-    await new Promise((r) => setTimeout(r, 100));
+    await waitFor(() => counts.wakes === 1, "the first wake");
+    // Long enough for the other four to arrive.
+    await new Promise((r) => setTimeout(r, 300));
     desk.writeFleet({ others: [{ label: "NEW" }] });
     go();
     const answers = await Promise.all(all);

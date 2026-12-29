@@ -15,8 +15,8 @@ export interface EmbeddedControl {
   readonly session: string;
   readonly status: () => EmbeddedHerdrStatus;
   readonly settings: () => BackendSettings;
-  /** Takes effect in a running Herdr too. */
-  readonly setSettings: (settings: BackendSettings) => Promise<void>;
+  /** Rejects when it could not save. Otherwise says whether a running Herdr took it too; if not, its next start does. */
+  readonly setSettings: (settings: BackendSettings) => Promise<{ readonly applied: boolean }>;
 }
 
 export interface StartedBackend {
@@ -128,7 +128,8 @@ export async function startBackend(opts: {
       settings: files.readSettings,
       async setSettings(settings) {
         files.writeSettings(settings);
-        if (herdr.status().state === "running") await run(command(), ["server", "reload-config"]);
+        if (herdr.status().state !== "running") return { applied: true };
+        return run(command(), ["server", "reload-config"]).then(() => ({ applied: true }), () => ({ applied: false }));
       },
     },
     wake: herdr.wake,

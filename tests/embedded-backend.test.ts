@@ -246,6 +246,8 @@ describe("waking Herdr's event stream", () => {
     events.wake();
     events.wake();
     await waitFor(() => asked() > before, "the try after a wake", 700);
+    // Time for a second one to show, and less than the wait for the next try.
+    await new Promise((r) => setTimeout(r, 150));
     expect(asked() - before).toBe(1);
   });
 });

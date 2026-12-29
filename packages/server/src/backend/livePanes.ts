@@ -219,7 +219,7 @@ function createLivePane(
   /** After anything that may have changed who has control, or its size. */
   const controlChanged = (before: ControlState) => {
     const after = arbiter.state();
-    if (after.generation !== before.generation) {
+    if (after.generation !== before.generation || after.cols !== before.cols || after.rows !== before.rows) {
       tellControl();
       applySize();
     }

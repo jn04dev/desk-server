@@ -77,10 +77,11 @@ export function registerBackendRoutes(
     const settings = await readBody(c, BackendSettings);
     if (!settings) return c.json({ ok: false, error: "detectionRuleUpdates must be true or false" }, 400);
     try {
-      await control.embedded.setSettings(settings);
-      return c.json({ ok: true, settings });
-    } catch {
+      const { applied } = await control.embedded.setSettings(settings);
+      if (applied) return c.json({ ok: true, settings });
       return c.json({ ok: false, settings, error: "Saved. The running Herdr did not take it and will after its next start." }, 502);
+    } catch {
+      return c.json({ ok: false, error: "The setting could not be saved." }, 500);
     }
   });
 

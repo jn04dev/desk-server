@@ -208,6 +208,8 @@ describe("one stream for all viewers of a terminal", () => {
     await settle();
     expect(world.last().sizes.map((s) => s.cols)).toEqual([90, 400]);
     expect(told.at(-1), "the others hear the new size").toBe(400);
+    a.requestControl(size(120), false);
+    expect(told.at(-1), "also when it comes with a new request").toBe(120);
   });
 
   it("lets go of the terminal when the controller releases it, and keeps observing", async () => {

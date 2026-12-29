@@ -541,10 +541,12 @@ export async function handleTerminalWsUpgrade(args: {
         return;
       }
       if (isTerminalControlType(msg.type)) {
-        const refusal =
-          portKind === "remote"
-            ? checkRemoteTerminalInputPolicy(findPaneOwner(paneId), paneId, undefined, undefined, deskWorkspaceLabel)
-            : null;
+        // The same rules as for typing below.
+        let refusal: string | null = null;
+        if (access === "paused") refusal = "Herdr is not answering.";
+        else if (portKind === "remote") {
+          refusal = checkRemoteTerminalInputPolicy(findPaneOwner(paneId), paneId, undefined, undefined, deskWorkspaceLabel);
+        }
         control?.handle(msg, refusal);
         return;
       }

@@ -291,6 +291,24 @@ describe("a terminal over WebSocket", () => {
     expect(open().every((s) => s.role === "observe")).toBe(true);
   });
 
+  it("takes the size away from a phone while Herdr does not say whose pane it is", async () => {
+    const { desk, connect, open } = await startStreamingDesk();
+    const phone = await connect("remote");
+    phone.send({ type: "control", cols: 45, rows: 40 });
+    await waitFor(() => phone.control.at(-1)?.role === "controller", "the phone in control");
+    // The last fleet is too old to trust; the terminal pauses instead of closing.
+    desk.setDown(true);
+    desk.remote.pushExternalSnapshot({ ...desk.local.getSnapshot(), generatedAt: Date.now() - 600_000, herdrOnline: false, spaces: [] });
+    for (const message of [{ type: "resize", cols: 50, rows: 41 }, { type: "control", cols: 51, rows: 42, takeover: true }]) {
+      const answers = phone.control.length;
+      phone.send(message);
+      await waitFor(() => phone.control.slice(answers).some((c) => c.reason === "not_allowed"), `an answer to ${message.type}`);
+      expect(phone.control.at(-1)).toMatchObject({ role: "observer", cols: null });
+    }
+    await waitFor(() => open().length === 1 && open()[0]!.role === "observe", "the terminal to be let go");
+    expect(phone.closeCode, "the view itself only pauses").toBe(0);
+  });
+
   it("removes credentials from what the stream shows, on both listeners", async () => {
     const { connect, show } = await startStreamingDesk();
     const clients = [await connect("local"), await connect("remote")];
