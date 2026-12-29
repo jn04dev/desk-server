@@ -54,7 +54,7 @@ const PATCH_KEYS = new Set([...ENCODED_KEYS, "cmd", "command", "patch"]);
 /** Codex's record of an applied patch: an object with each changed file's absolute path as a key. */
 const CHANGES_KEY = "changes";
 const MAX_DEPTH = 16;
-/** How many folders a patch's relative paths are tried from, when its command moves between folders. */
+/** A command that moves between more folders than this before its patch counts as sealed. */
 const MAX_PATCH_FOLDERS = 64;
 
 const KEY_NAMES = [...FOLDER_KEYS, ...PATH_KEYS].join("|");
@@ -179,12 +179,14 @@ export function createSealCheck(
   const patchSealed = (node: object, text: unknown): boolean => {
     if (Array.isArray(text)) return text.some((part) => typeof part === "string" && patchSealed(node, part));
     if (typeof text !== "string" || !mentionsPatchHeader(text)) return false;
+    const folders = foldersBeforePatch(text);
+    if (folders.length > MAX_PATCH_FOLDERS) return true;
     // A `cd` may fail, or be undone when a subshell ends, so each one either counts or does not.
     const start = callFolder(node);
     const bases = new Set([start]);
     let moved = start;
-    for (const to of foldersBeforePatch(text)) {
-      for (const from of [...bases]) if (bases.size < MAX_PATCH_FOLDERS) bases.add(absolute(to, from));
+    for (const to of folders) {
+      if (bases.size < MAX_PATCH_FOLDERS) for (const from of [...bases]) bases.add(absolute(to, from));
       // Past the limit, still every `cd` in turn, and each one by itself.
       moved = absolute(to, moved);
       bases.add(moved).add(absolute(to, start));
@@ -209,7 +211,7 @@ export function createSealCheck(
           value = JSON.parse(raw);
         } catch {
           // A script can start with a bracket too. `patchSealed` reads its patch, and knows a file's own lines.
-          sealed = (/^\s*\{\s*"/.test(raw) ? window(raw) : looseKeys(raw)) || sealed;
+          sealed = (/^\s*\{\s*"[^"]*"\s*:/.test(raw) ? window(raw) : looseKeys(raw)) || sealed;
         }
       }
       if (PATCH_KEYS.has(key)) sealed = patchSealed(node, value) || sealed;

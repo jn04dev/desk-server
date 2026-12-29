@@ -117,6 +117,10 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
       script(`await sh({ cmd: ${JSON.stringify(heredoc(second).replace(/^/gm, "\t").replaceAll("<<", "<<-"))} });`),
       script(`p = """${second}"""\napply(p)`),
       script(`const p = "Now:\\n*** Delete File: ~/05 Health/a.md";`),
+      // A string inside another, and an apostrophe that opens nothing.
+      script(`await sh({ cmd: ${JSON.stringify(`node -e ${JSON.stringify(`apply(${JSON.stringify(body)})`)}`)} });`),
+      script(`await sh({ cmd: ${JSON.stringify('patch_file "*** Delete File: ~/05 Health/a.md"')} });`),
+      script(`/* don't */ apply("Now:\\n*** Delete File: ~/05 Health/a.md");\nrun();`),
       // The line before the header ends in a backslash of its own.
       script(`const patch = ${JSON.stringify(patch("*** Update File: a.sh", "@@", "+run \\", "*** Delete File: ~/05 Health/a.md"))};`),
       // A block, so the input starts like JSON but is not.
@@ -151,6 +155,25 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
       shell(`${"cd src; ".repeat(3)}cd a; cd b; cd c; cd d; cd e; cd ~/'05 Health'; ${body}`),
     ];
     expect(await sealedAmong(calls)).toEqual(all(calls));
+  });
+
+  it("follows a move between two patches that are only headers", async () => {
+    const applied = (file: string) => `patch_file '*** Delete File: ${file}'`;
+    const calls = [shell(`${applied("src/a.ts")}; cd ~/'05 Health' && ${applied("a.md")}`)];
+    expect(await sealedAmong(calls)).toEqual(all(calls));
+  });
+
+  it("reads very long lines without a long wait", async () => {
+    const mention = "see *** Update File: a ";
+    const calls = [
+      script(mention.repeat(100_000)),
+      script("*** Begin Patch\n".repeat(100_000) + mention),
+      script('\\"*** Update File: a '.repeat(100_000)),
+      script(`${"\n".repeat(1_000_000)}*** Update File: a`),
+    ];
+    const from = performance.now();
+    expect(await sealedAmong(calls)).toEqual([]);
+    expect(performance.now() - from).toBeLessThan(5_000);
   });
 
   it("does not seal on a command's other folders", async () => {
@@ -245,6 +268,7 @@ describe("tiered memory: Codex text that is not a sealed patch", () => {
       shell(heredoc(body).replaceAll("\n", "\r\n")),
       script(`const patch = ${JSON.stringify(body)};\nawait tools.apply_patch(patch);`),
       script(`{ const patch = ${JSON.stringify(body)};\nawait tools.apply_patch(patch); }`),
+      script(`{ "use strict"; const patch = ${JSON.stringify(body)};\nawait tools.apply_patch(patch); }`),
       script(`{ const patch = \`\n${inTemplate(body)}\`;\nawait tools.apply_patch(patch); }`),
       script(`const patch = [${body.split("\n").map((row) => JSON.stringify(row)).join(",\n  ")}].join("\\n");`),
       script(`const patch = ${body.split("\n").map((row) => JSON.stringify(`${row}\n`)).join(" +\n  ")};`),

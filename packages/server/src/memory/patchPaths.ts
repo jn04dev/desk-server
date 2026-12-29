@@ -107,18 +107,24 @@ function readPatch(text: string, from: number, alone: boolean, paths: string[]):
 export function patchHeaderPaths(text: string): string[] {
   const paths: string[] = [];
   if (!mentionsPatchHeader(text)) return paths;
-  /** The end of the last patch read, and the start of the line being looked at. */
+  /** The end of the last patch read, and the start and end of the line being looked at. */
   let done = 0;
   let line = 0;
+  let lineEnd = text.indexOf("\n");
   const markers = new RegExp(String.raw`\*\*\* Begin Patch|${HEADER}`, "g");
   for (let match = markers.exec(text); match; match = markers.exec(text)) {
     const at = match.index;
-    for (let next = text.indexOf("\n", line); next >= 0 && next < at; next = text.indexOf("\n", line)) line = next + 1;
+    while (lineEnd >= 0 && lineEnd < at) {
+      line = lineEnd + 1;
+      lineEnd = text.indexOf("\n", line);
+    }
     const start = Math.max(done, line);
+    let indent = at;
+    while (indent > start && /\s/.test(text[indent - 1]!)) indent--;
     let from = at;
     let quote = "";
-    let escapedOnly = false;
-    if (!text.slice(start, at).trim()) {
+    let escapedBreak = false;
+    if (indent === start) {
       quote = quoteLeftOpen(text.slice(done, start));
     } else {
       const tail = text.slice(Math.max(start, at - 64), at);
@@ -131,17 +137,29 @@ export function patchHeaderPaths(text: string): string[] {
         const open = openString(text.slice(start, at));
         quote = open?.quote ?? "";
         from = open ? start + open.from : at;
-        escapedOnly = !open;
+        escapedBreak = true;
+      } else if (escaped) {
+        // In a string inside another: read the outer one's text by itself, without lines of a patched file.
+        const outer = openString(text.slice(start, at));
+        const outerEnd = outer ? stringEnd(text, outer.quote, start + outer.from) : at;
+        done = outerEnd < 0 ? text.length : outerEnd;
+        if (outer) {
+          const inner = unescapeText(text.slice(start + outer.from, done));
+          paths.push(...patchHeaderPaths(inner.replace(/^(?:[+-]|@@| ).*/gm, "")));
+        }
+        markers.lastIndex = Math.max(done, at + 1);
+        continue;
       } else {
         continue;
       }
     }
-    if (quote || escapedOnly) {
-      const newline = text.indexOf("\n", at);
-      const end = quote ? stringEnd(text, quote, from) : newline;
+    if (quote || escapedBreak) {
+      let end = quote ? stringEnd(text, quote, from) : lineEnd;
+      // With escaped line breaks, a string that seems to go on past its line was only an apostrophe.
+      if (escapedBreak && lineEnd >= 0 && (end < 0 || end > lineEnd)) end = lineEnd;
       const body = text.slice(from, end < 0 ? text.length : end);
       // A plain quoted string with real line breaks is a shell's, where `\n` is only text.
-      const plain = (quote === '"' || quote === "'") && body.includes("\n");
+      const plain = !escapedBreak && (quote === '"' || quote === "'") && body.includes("\n");
       readPatch(plain ? body : unescapeText(body), 0, false, paths);
       done = end < 0 ? text.length : end + quote.length;
     } else {
@@ -154,14 +172,27 @@ export function patchHeaderPaths(text: string): string[] {
 
 /** A shell's `cd` or `pushd` where a command can start, and the folder it is given. */
 const CD_RE =
-  /(?:^|[;&|({\n"'`]|\b(?:then|do|else)\s)\s*(?:cd|pushd)\s+(?:-[LP]+\s+|--\s+)*((?:"[^"]*"|'[^']*'|\\.|[^\s;&|()<>"'\\])+)/g;
+  /(?:^|[;&|({\n"'`]|\b(?:then|do|else)\s)[ \t]*(?:cd|pushd)\s+(?:-[LP]+\s+|--\s+)*((?:"[^"]*"|'[^']*'|\\.|[^\s;&|()<>"'\\])+)/g;
 
-/** The folders a shell command names in a `cd` before its last patch, in order. Text inside a whole patch is left out. */
+/** The text of a command before its last patch, without any whole patch in it. */
+function shellBeforePatch(command: string): string {
+  const markers = [...command.matchAll(new RegExp(String.raw`(^[ \t]*|["'\x60])\*\*\* Begin Patch|${HEADER}`, "gm"))];
+  const begins = markers.filter((marker) => marker[1] !== undefined);
+  let shell = "";
+  let at = 0;
+  for (const begin of begins.slice(0, -1)) {
+    if (begin.index < at) continue;
+    const end = command.indexOf("*** End Patch", begin.index);
+    if (end < 0) break;
+    shell += command.slice(at, begin.index + begin[1]!.length);
+    at = end;
+  }
+  return shell + command.slice(at, Math.max(at, (begins.at(-1) ?? markers.at(-1))?.index ?? 0));
+}
+
+/** The folders a shell command names in a `cd` before its last patch, in order. */
 export function foldersBeforePatch(command: string): string[] {
-  const last = command.lastIndexOf("*** Begin Patch");
-  const before = command.slice(0, last >= 0 ? last : Math.max(command.search(HEADER_RE), 0));
-  const shell = before.replace(/(^[ \t]*|["'`])\*\*\* Begin Patch[\s\S]*?\*\*\* End Patch/gm, "$1");
-  return [...shell.matchAll(CD_RE)].map((match) =>
+  return [...shellBeforePatch(command).matchAll(CD_RE)].map((match) =>
     match[1]!.replace(/"([^"]*)"|'([^']*)'|\\(.)/g, (_, double, single, char) => double ?? single ?? char)
   );
 }
