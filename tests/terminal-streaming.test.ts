@@ -300,13 +300,17 @@ describe("a terminal over WebSocket", () => {
     for (const client of clients) expect(client.all).not.toContain("AbCdEfGhIjKl");
   });
 
-  it("closes a phone's view of a Space that became private, also while the screen is quiet", async () => {
-    const { desk, connect, show, open } = await startStreamingDesk();
+  it.each([
+    ["while the screen is quiet", false],
+    ["when the screen changes", true],
+  ])("closes a phone's view of a Space that became private, %s", async (_when, changes) => {
+    const { desk, connect, show, open, world } = await startStreamingDesk();
     const phone = await connect("remote");
-    await waitFor(() => phone.text !== "", "the first screen");
+    await waitFor(() => phone.text !== "" && world.socketReads > 0, "the first screen over the socket");
     desk.writeFleet({ cwd: desk.sealed });
     await desk.refresh();
-    show("private words\n");
+    if (changes) show("private words\n");
+    else world.screen = "private words\n";
     await waitFor(() => phone.closeCode === 4403, "the phone to be locked out");
     expect(phone.all).not.toContain("private words");
     await waitFor(() => open().length === 0, "the stream to be closed");

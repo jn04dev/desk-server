@@ -68,6 +68,8 @@ export function herdrCall(socketPath: string, method: string, params: unknown, t
 
 /** Whether anything listens on the socket. */
 export function socketAnswers(socketPath: string, timeoutMs = 2000): Promise<boolean> {
+  // Node takes an empty path for a TCP port.
+  if (!socketPath) return Promise.resolve(false);
   return new Promise((resolve) => {
     const socket = net.connect(socketPath);
     const settle = (answers: boolean) => {

@@ -217,7 +217,7 @@ export function createEmbeddedHerdr(deps: EmbeddedHerdrDeps): EmbeddedHerdr {
       bundledVersion,
       restartNeeded: state === "running" && version !== null && bundledVersion !== null && version !== bundledVersion,
       restarts,
-      adopted: !startedHere,
+      adopted: ranBefore && !startedHere,
       error,
     }),
     async wake() {

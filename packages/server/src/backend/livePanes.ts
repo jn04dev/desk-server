@@ -94,7 +94,8 @@ function createLivePane(
   let failures = 0;
   let retryTimer: NodeJS.Timeout | undefined;
   let resizeTimer: NodeJS.Timeout | undefined;
-  let takeoverFor: string | null = null;
+  /** Who would take the terminal from another program, for the control stream that is still to be opened. */
+  const takeovers = new Set<string>();
   let ownControlEndedAt = -Infinity;
 
   const tellControl = (reason?: ControlLossReason) => {
@@ -193,8 +194,8 @@ function createLivePane(
 
   const open = (role: Role, socketPath: string) => {
     const size = role === "control" ? controlSize() ?? OBSERVE_SIZE : OBSERVE_SIZE;
-    const takeover = role === "control" && takeoverFor === arbiter.state().controllerViewerId;
-    takeoverFor = null;
+    const takeover = role === "control" && takeovers.has(arbiter.state().controllerViewerId ?? "");
+    takeovers.clear();
     let opened: Current | null = null;
     let endedEarly: string | null = null;
     const stream = backend.attach(paneId, { role, ...size, takeover }, {
@@ -236,8 +237,9 @@ function createLivePane(
         requestControl(size, takeover) {
           if (left) return "observer";
           const before = arbiter.state();
-          // Only for a stream still to be opened; one that Desk has already is simply handed on.
-          if (takeover && !before.controllerViewerId) takeoverFor = viewerId;
+          // A control stream that Desk has already is simply handed on.
+          if (takeover && current?.role !== "control") takeovers.add(viewerId);
+          else takeovers.delete(viewerId);
           const role = arbiter.request(viewerId, size, takeover);
           controlChanged(before);
           return role;
@@ -254,6 +256,7 @@ function createLivePane(
         },
         releaseControl() {
           const before = arbiter.state();
+          takeovers.delete(viewerId);
           arbiter.release(viewerId);
           controlChanged(before);
         },
@@ -264,6 +267,7 @@ function createLivePane(
           left = true;
           const before = arbiter.state();
           viewers.delete(viewerId);
+          takeovers.delete(viewerId);
           arbiter.leave(viewerId);
           if (viewers.size === 0) {
             clearTimeout(retryTimer);

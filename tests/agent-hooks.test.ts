@@ -95,6 +95,16 @@ describe("agent hooks", () => {
     expect(after.files.every((f) => f.change === "unchanged" && f.diff.length === 0)).toBe(true);
   });
 
+  it("follows a settings folder of the user's own, however it is written", async () => {
+    const { home, claude, script } = world();
+    // Herdr writes the path without the slash at the end.
+    fs.writeFileSync(path.join(home, "herdr"), fs.readFileSync(path.join(home, "herdr"), "utf8").replace("CLAUDE_CONFIG_DIR;", 'CLAUDE_CONFIG_DIR.replace(/\\/$/, "");'));
+    const hooks = createAgentHooks({ herdrBin: path.join(home, "herdr"), homeDir: "/nonexistent", env: { PATH: process.env.PATH, CLAUDE_CONFIG_DIR: `${claude}/` } });
+    const preview = await previewOf(hooks);
+    expect(preview.files[0]!.path).toBe(script);
+    expect(await hooks.install("claude", preview.previewId)).toMatchObject({ ok: true });
+  });
+
   it("refuses a yes to something else: another preview, a changed file, or another agent", async () => {
     const { hooks, tree, settings, home } = world();
     const preview = await previewOf(hooks);
@@ -224,9 +234,12 @@ describe("the backend routes", () => {
     expect((await call("local", "GET", "/api/health")).body).not.toHaveProperty("embeddedHerdr");
   });
 
-  it("show in health that Herdr needs a restart", async () => {
+  it("show in health that Herdr needs a restart, on the Mac only", async () => {
     const { call } = await start();
     expect((await call("local", "GET", "/api/health")).body).toMatchObject({ embeddedHerdr: { state: "running", restartNeeded: true } });
+    const remote = await call("remote", "GET", "/api/health");
+    expect(remote.body).toMatchObject({ ok: true, portKind: "remote" });
+    expect(remote.body).not.toHaveProperty("embeddedHerdr");
   });
 
   it("refresh on a wake with a new read, share it between callers, and serve a paired phone too", async () => {

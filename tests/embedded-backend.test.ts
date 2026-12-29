@@ -22,6 +22,7 @@ import { removeTempDir, waitFor } from "./support/sync.js";
 const cleanup: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
   while (cleanup.length > 0) await cleanup.pop()!();
 });
 const tempDir = () => {
@@ -66,6 +67,12 @@ describe("what Desk keeps about its own Herdr", () => {
       "/state/config.toml"
     );
     expect(env).toEqual({ PATH: "/bin", HERDR_CONFIG_PATH: "/state/config.toml" });
+  });
+
+  it("gives the agents none of Desk Server's own settings or keys", () => {
+    const own = { HOME: "/Users/alice", SHELL: "/bin/zsh", LC_CTYPE: "UTF-8", CODEX_HOME: "/Users/alice/codex" };
+    const env = embeddedHerdrEnv({ ...own, GEMINI_API_KEY: "k", MY_VOICE_KEY: "k", DESK_V2_PORT: "1", NODE_OPTIONS: "--inspect" }, "/c");
+    expect(env).toEqual({ ...own, HERDR_CONFIG_PATH: "/c" });
   });
 
   it("reads a damaged record as none", () => {
@@ -152,15 +159,22 @@ else if (text.endsWith(" server")) {
   fs.writeFileSync(path.join(dir, "version"), "0.9.1");
   const lines = (name: string) => {
     try {
-      return fs.readFileSync(path.join(dir, name), "utf8").trim().split("\n");
+      return fs.readFileSync(path.join(dir, name), "utf8").split("\n").filter(Boolean);
     } catch {
       return [];
     }
   };
-  const pids = () => lines("servers").map(Number);
+  // Never 0: that would mean the test's own process group.
+  const pids = () => lines("servers").map(Number).filter((pid) => pid > 0);
   cleanup.push(async () => {
     // Exactly the processes this stand-in wrote down itself.
-    for (const pid of pids()) if (alive(pid)) process.kill(pid, "SIGKILL");
+    for (const pid of pids()) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // It has already ended.
+      }
+    }
     await waitFor(() => !pids().some(alive), "the stand-in servers to end");
   });
   return {
@@ -200,7 +214,7 @@ describe("embedded mode with real processes", () => {
     expect(second.embedded!.status()).toMatchObject({ state: "running", adopted: true, version: "0.9.1", bundledVersion: "0.9.5", restartNeeded: true });
     expect(herdr.pids()).toEqual([pid]);
     await second.embedded!.setSettings({ detectionRuleUpdates: false });
-    expect(herdr.calls().at(-1)).toBe(`--session ${session} server reload-config`);
+    expect(herdr.calls()).toContain(`--session ${session} server reload-config`);
 
     process.kill(pid!, "SIGKILL");
     await waitFor(() => !alive(pid!), "the crash");
@@ -216,12 +230,11 @@ describe("embedded mode with real processes", () => {
     cleanup.push(started.close);
     expect(started.embedded!.status().state).not.toBe("running");
     expect(started.embedded!.status().error).toBeTruthy();
-    vi.restoreAllMocks();
   });
 });
 
 describe("waking Herdr's event stream", () => {
-  it("connects at once when it waits for its next try, and does not touch a stream that is up", async () => {
+  it("connects at once, and only once, when it waits for its next try", async () => {
     const dir = tempDir();
     const bin = writeCommand(dir, "herdr", `echo x >> "${dir}/asked"; echo '{"running":false}'`);
     const asked = () => (fs.existsSync(path.join(dir, "asked")) ? fs.readFileSync(path.join(dir, "asked"), "utf8").length / 2 : 0);

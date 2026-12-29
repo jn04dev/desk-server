@@ -242,6 +242,19 @@ describe("refreshing on Herdr's events", () => {
     expect(t.refreshes()).toBeLessThanOrEqual(5);
   });
 
+  it("leaves a stream that is up alone on a wake", async () => {
+    const herdr = new FakeHerdr();
+    await herdr.listen();
+    const t = watch(herdr, []);
+    expect(await until(() => t.refreshes() === 1)).toBe(true);
+    t.events.wake();
+    await pause(300);
+    expect(herdr.count("events.subscribe")).toBe(1);
+    expect(herdr.openConnections()).toBe(1);
+    herdr.emit("workspace_created");
+    expect(await until(() => t.refreshes() === 2)).toBe(true);
+  });
+
   it("refreshes again when the event arrived during a refresh that had already read Herdr", async () => {
     const herdr = new FakeHerdr();
     await herdr.listen();

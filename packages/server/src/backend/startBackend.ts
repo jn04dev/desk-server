@@ -29,10 +29,20 @@ export interface StartedBackend {
   readonly close: () => void;
 }
 
-/** The environment for an embedded Herdr: nothing that points at another session, or that says "inside Herdr". */
+/** What Herdr itself needs, and where the agents keep their settings. */
+const PASSED_ENV = new Set([
+  "HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "TZ", "TMPDIR", "SSH_AUTH_SOCK",
+  "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
+  "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+]);
+
+/**
+ * The environment for an embedded Herdr. Every agent in it inherits this, so Desk's own settings and keys stay out,
+ * and so does everything that points at another Herdr. The login shell in a pane adds the rest.
+ */
 export function embeddedHerdrEnv(env: NodeJS.ProcessEnv, configPath: string): NodeJS.ProcessEnv {
-  const clean = Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("HERDR_")));
-  return { ...clean, HERDR_CONFIG_PATH: configPath };
+  const passed = Object.entries(env).filter(([name]) => PASSED_ENV.has(name) || name.startsWith("LC_"));
+  return { ...Object.fromEntries(passed), HERDR_CONFIG_PATH: configPath };
 }
 
 /** `lstart` in a fixed zone and language, so it stays the same text while the process lives. */

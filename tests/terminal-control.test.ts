@@ -272,6 +272,25 @@ describe("one stream for all viewers of a terminal", () => {
     expect(world.last()).toMatchObject({ role: "control", takeover: false });
   });
 
+  it("takes the terminal from another program when two viewers want that before the stream is up", async () => {
+    const { world, join } = fakeStreams();
+    const a = join();
+    const b = join();
+    a.requestControl(size(90), true);
+    b.requestControl(size(60), true);
+    await settle();
+    expect(world.last()).toMatchObject({ role: "control", cols: 60, takeover: true });
+
+    const next = fakeStreams();
+    const c = next.join();
+    const d = next.join();
+    c.requestControl(size(90), true);
+    d.requestControl(size(60), true);
+    d.leave();
+    await settle();
+    expect(next.world.last(), "the first one asked for it too").toMatchObject({ role: "control", cols: 90, takeover: true });
+  });
+
   it("does not mistake its own old controller for another program", async () => {
     const { world, join } = fakeStreams();
     const reasons: unknown[] = [];

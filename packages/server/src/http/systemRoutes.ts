@@ -28,11 +28,13 @@ export function registerSystemRoutes(
 
   app.get("/api/health", (c) => {
     const snap = getShownSnapshot();
+    // Remotely this route also answers devices that are not paired, and an error can name local files.
+    const embedded = portKind === "local" ? ctx.control?.embedded : null;
     return c.json({
       ok: true,
       service: "desk-v2",
       ...identity,
-      ...(ctx.control?.embedded ? { embeddedHerdr: ctx.control.embedded.status() } : {}),
+      ...(embedded ? { embeddedHerdr: embedded.status() } : {}),
       portKind,
       port,
       herdrOnline: snap.herdrOnline,

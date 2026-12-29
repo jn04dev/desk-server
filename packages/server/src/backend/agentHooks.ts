@@ -106,7 +106,8 @@ export function createAgentHooks(opts: {
     const { env: name, folder } = TARGETS[agent];
     const set = env[name];
     if (!set) return path.join(homeDir, folder);
-    return set === "~" || set.startsWith("~/") ? path.join(homeDir, set.slice(1)) : set;
+    // Without a slash at the end, as Herdr writes it.
+    return path.resolve(set === "~" || set.startsWith("~/") ? path.join(homeDir, set.slice(1)) : set);
   };
   const runInstaller = (agent: HookAgent, folder: string) =>
     execFileAsync(opts.herdrBin, ["integration", "install", agent], {

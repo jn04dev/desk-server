@@ -34,7 +34,9 @@ Everything about it is in `embedded-herdr/` in the state folder:
 - **Herdr is alive but silent:** Desk reports it and does nothing. It never ends a Herdr process, because agents may still work in it.
 - **New version in Desk.app:** the old Herdr runs on, and Desk talks to it with the copied command. It is replaced when it ends.
 
-`GET /api/health` has `embeddedHerdr` with `state` (`starting`, `running`, `backing_off`, `unresponsive`, `failed`), both versions, `restartNeeded`, `restarts`, `adopted` and `error`.
+`GET /api/health` has `embeddedHerdr` with `state` (`starting`, `running`, `backing_off`, `unresponsive`, `failed`), both versions, `restartNeeded`, `restarts`, `adopted` and `error`. Only this Mac gets it.
+
+Agents in the embedded Herdr get the user's home, path, shell and language, and the rest from the login shell. Desk Server's own settings and keys do not reach them.
 
 Herdr does not look for new versions of itself. It may fetch new rules for telling what an agent is doing; `PATCH /api/settings/backend` with `{"detectionRuleUpdates": false}` turns that off, on this Mac only.
 

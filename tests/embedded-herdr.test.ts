@@ -208,7 +208,7 @@ describe("the embedded Herdr", () => {
     const { machine, herdr } = await started((m) => (m.startFails = true));
     await pass(3_600_000);
     expect(machine.startTimes).toHaveLength(MAX_STARTS);
-    expect(herdr.status()).toMatchObject({ state: "failed", error: "spawn ENOENT" });
+    expect(herdr.status()).toMatchObject({ state: "failed", error: "spawn ENOENT", adopted: false });
   });
 
   it("comes back at once on a wake, and wakes share one look", async () => {
