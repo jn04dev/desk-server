@@ -127,6 +127,7 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
       script(`const patch = ${JSON.stringify(patch("*** Update File: a.sh", "@@", "+run \\", "*** Delete File: ~/05 Health/a.md"))};`),
       script('const p = "  *** Delete File: ~/05 Health/a.md";'),
       script('const p = "*** Delete File: " + "~/05 Health/a.md";'),
+      script('p = "*** Begin Patch\\n*** Delete File: " "~/05 Health/a.md"'),
       script("const p = '*** Delete File: ~/O\\'Brien/05 Health/a.md';"),
       script(`const p = \`${"${intro}"}*** Delete File: ~/05 Health/a.md\`;`),
       script('const p = "*** Delete File: ~/05\\u0020Health/a.md";'),
@@ -188,6 +189,10 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
       shell(`cd "$DIR" && ${heredoc(body)}`),
       shell(`cd -P /somewhere && ${heredoc(body)}`),
       shell(`python3 -c 'import os; os.chdir("/somewhere")'; ${heredoc(body)}`),
+      // The folder comes after the patch.
+      script(`await sh({ cmd: \`${heredoc(body)}\`, workdir: "/somewhere" });`),
+      script(`subprocess.run("""${heredoc(body)}""", shell=True, cwd="/somewhere")`),
+      shell(`for i in 1 2; do ${heredoc(body)}\ncd ~/'05 Health'; done`),
       // The first patch has no end marker of its own.
       shell(`${heredoc("*** Begin Patch\n*** Delete File: src/a.ts")}\ncd ~/'05 Health' && ${heredoc(body)}`),
     ];
@@ -196,7 +201,7 @@ describe("tiered memory: a Codex patch that touches a sealed folder", () => {
 
   it("does not need the folder for a path that is not relative", async () => {
     const body = heredoc(update("~/Code/cx/a.md"));
-    const calls = [shell(`cd "$DIR" && ${body}`), script(`await sh({ cmd: ${JSON.stringify(`cd "$DIR" && ${body}`)} });`)];
+    const calls = [shell(`cd "$DIR" && ${body}`), shell(`${heredoc(update("a.md"))}\ncd src && ls`), script(`await sh({ cmd: ${JSON.stringify(`cd "$DIR" && ${body}`)} });`)];
     expect(await sealedAmong(calls)).toEqual([]);
   });
 

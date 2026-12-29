@@ -180,7 +180,7 @@ export function createSealCheck(
   const patchSealed = (node: object, text: unknown): boolean => {
     if (Array.isArray(text)) return text.some((part) => typeof part === "string" && patchSealed(node, part));
     if (typeof text !== "string" || !mentionsPatchHeader(text)) return false;
-    const { files, possibleFiles, around, before } = readPatchHeaders(text);
+    const { files, possibleFiles, around } = readPatchHeaders(text);
     const start = callFolder(node);
     const isRelative = (file: string) => !path.isAbsolute(file) && !/^[~${]/.test(file);
     // A backslash left in a path is an escape that was not read.
@@ -189,9 +189,10 @@ export function createSealCheck(
     if (possibleFiles.some((file) => check("file_path", file, start))) return true;
 
     const relative = files.filter(isRelative);
-    const folders = relative.length > 0 ? foldersMovedTo(before) : [];
+    const folders = relative.length > 0 ? foldersMovedTo(around) : [];
     if (folders === null) return true;
-    // A `cd` may fail, or be undone when a subshell ends, so each one either counts or does not.
+    // A `cd` may fail, be undone when a subshell ends, or come after the patch and still apply, as in a loop,
+    // so each one either counts or does not.
     const bases = new Set([start]);
     for (const to of folders) {
       for (const from of [...bases]) bases.add(absolute(to, from));

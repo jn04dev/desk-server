@@ -13,7 +13,7 @@ const LINE_RE = /^\s*\*\*\* (?:(Begin Patch|End Patch|End of File)|(Update File|
 const HEREDOC_RE = /<<-?\s*(?:\\?\w|["'])/;
 /** A header after a quote, a bracket or a line break, however deeply that is escaped. */
 const LOOSE_HEADER_RE = new RegExp(
-  String.raw`(^|[\n\r"'\x60}(]|\\(?:[nrt]|x0[aAdD]|u000[aAdD]))(?:[ \t]|\\+t)*${HEADER}`,
+  String.raw`(^|[\n\r"'\x60}(]|\\(?:[nr]|x0[aAdD]|u000[aAdD]))(?:[ \t]|\\+t)*${HEADER}`,
   "g"
 );
 const LINE_BREAK_RE = /[\n\r]|\\(?:[nr]|x0[aAdD]|u000[aAdD])/;
@@ -24,9 +24,8 @@ export interface PatchHeaders {
   readonly files: ReadonlyArray<string>;
   /** Files that text in a script may name. One can appear in several forms, where its end is unclear. */
   readonly possibleFiles: ReadonlyArray<string>;
-  /** The text around the exact patches, and the part of it before the last of them. */
+  /** The text around the exact patches. */
   readonly around: string;
-  readonly before: string;
 }
 
 export function mentionsPatchHeader(text: string): boolean {
@@ -76,7 +75,7 @@ function possiblePaths(rest: string, quote: string): string[] {
   if (first) {
     text = text.slice(first.length);
     // The string ended before any path, so the script adds one: written out next, or not known here.
-    if (first === quote || /^\s*(?:[+,);\]}]|$)/.test(text)) {
+    if (first === quote || /^\s*(?:[+,);\]}]|\\*["'\x60]|$)/.test(text)) {
       const next = /^[\s+,]*\\*["'`]/.exec(text)?.[0];
       if (!next) return [];
       text = text.slice(next.length);
@@ -97,7 +96,6 @@ function possiblePaths(rest: string, quote: string): string[] {
 export function readPatchHeaders(text: string): PatchHeaders {
   const files: string[] = [];
   let around = "";
-  let before = "";
   let done = 0;
   const first = text.search(/\S/);
   const starts = new RegExp(String.raw`^[ \t]*(?=\*\*\* Begin Patch|${HEADER})`, "gm");
@@ -109,7 +107,6 @@ export function readPatchHeaders(text: string): PatchHeaders {
       if (patch.stop === "marker" || (alone && patch.stop === "end")) {
         files.push(...patch.files);
         around += `${text.slice(done, match.index)}\n`;
-        before = around;
         done = starts.lastIndex = patch.end;
         continue;
       }
@@ -130,7 +127,7 @@ export function readPatchHeaders(text: string): PatchHeaders {
     const from = match.index + match[0].length;
     possibleFiles.push(...possiblePaths(around.slice(from, from + MAX_PATH_CHARS), quote));
   }
-  return { files, possibleFiles, around, before };
+  return { files, possibleFiles, around };
 }
 
 const MOVE = String.raw`\b(?:cd|pushd|chdir|cwd|workdir|working_directory)\b`;
