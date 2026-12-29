@@ -8,6 +8,7 @@ import {
   createDeskServer,
   createFilePreviewService,
   createSqliteEventStore,
+  extractReferencedHtmlAssets,
   isDenylistedPreviewPath,
   makeAskJakeAdapter,
   makeFleetTelemetryAdapter,
@@ -485,6 +486,179 @@ describe("File preview HTTP routes, remote unlock gating, and headers", () => {
     } finally {
       await localSrv.close();
       await remoteSrv.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("HTML preview responsive & dynamic assets (JND-192)", () => {
+  const scope = { portKind: "local" as const, deviceId: null, unlockHash: null };
+
+  /** Writes `files` (paths relative to the page's folder, contents = their own path) and opens `html` as index.html. */
+  function openPage(html: string, files: ReadonlyArray<string>) {
+    const tmp = makeTempDir("desk-v2-fp-responsive-");
+    const root = path.join(tmp, "scratch");
+    const pageDir = path.join(root, "site");
+    fs.mkdirSync(pageDir, { recursive: true });
+    for (const rel of files) {
+      fs.mkdirSync(path.dirname(path.join(pageDir, rel)), { recursive: true });
+      fs.writeFileSync(path.join(pageDir, rel), rel);
+    }
+    const htmlPath = path.join(pageDir, "index.html");
+    fs.writeFileSync(htmlPath, html);
+    const svc = createFilePreviewService({ allowedRoots: [root], homeDir: tmp });
+    const token = svc.resolveFile(htmlPath, scope).body.token!;
+    const status = (rel: string): number => {
+      const [get, head] = [false, true].map((headOnly) => {
+        const res = svc.openViewAsset(svc.lookupToken(token)!, rel, { headOnly });
+        if (res.ok && res.mode === "stream") fs.closeSync(res.fd);
+        return res.ok ? 200 : res.status;
+      });
+      expect(head, `HEAD and GET must agree for ${rel}`).toBe(get);
+      return get!;
+    };
+    return { root, pageDir, htmlPath, svc, status, cleanup: () => fs.rmSync(tmp, { recursive: true, force: true }) };
+  }
+
+  it("extracts every srcset, imagesrcset, data-src and data-srcset candidate, and nothing unsafe", () => {
+    const refs = extractReferencedHtmlAssets(`
+      <link rel="preload" as="image" imagesrcset="pre/a-800.webp 800w, pre/a-1400.webp 1400w">
+      <img srcset="img/b-800.webp 800w, img/b-1400.webp 1400w,img/b-2400.webp 2400w" sizes="100vw">
+      <img SRCSET='img/c.webp, img/c@2x.webp 2x'>
+      <img srcset="
+        img/d%20one.webp?v=3#frag 1x,
+        ./img/e.webp 1.5x">
+      <img srcset=img/unquoted.webp>
+      <img data-src="lazy/f.webp" data-srcset="lazy/g-800.webp 800w, lazy/g-1400.webp 1400w">
+      <img srcset="data:image/png;base64,iVBORw0KGgo=,AAAA 1x, img/after-data.webp 2x">
+      <img srcset="img/w,h/crop,1.webp 1x, img/paren.webp 100w (a, b), img/after-paren.webp 2x">
+      <img srcset="https://cdn.example/x.webp 1x, http://cdn.example/y.webp 2x, //cdn.example/z.webp 3x,
+        blob:abc 4x, #frag 5x, /etc/abs.webp 6x, ../up.webp 7x, img/../../up2.webp 8x, %2e%2e/up3.webp 9x">
+    `);
+    expect([...refs].sort()).toEqual(
+      [
+        "pre/a-800.webp", "pre/a-1400.webp",
+        "img/b-800.webp", "img/b-1400.webp", "img/b-2400.webp",
+        "img/c.webp", "img/c@2x.webp",
+        "img/d one.webp", "img/e.webp", "img/unquoted.webp",
+        "lazy/f.webp", "lazy/g-800.webp", "lazy/g-1400.webp",
+        "img/after-data.webp",
+        "img/w,h/crop,1.webp", "img/paren.webp", "img/after-paren.webp",
+      ].sort()
+    );
+  });
+
+  it("keeps src/href/url() references when a page has more srcset candidates than the reference cap", () => {
+    const many = Array.from({ length: 600 }, (_, i) => `many/${i}.webp ${i + 1}w`).join(", ");
+    const refs = extractReferencedHtmlAssets(
+      `<img srcset="${many}"><a href="docs/report.pdf">r</a><style>b{background:url(css/bg.png)}</style>`
+    );
+    expect(refs.size).toBe(512);
+    expect(refs.has("docs/report.pdf")).toBe(true);
+    expect(refs.has("css/bg.png")).toBe(true);
+  });
+
+  it("parses hostile comma and whitespace runs in linear time", () => {
+    const started = performance.now();
+    extractReferencedHtmlAssets(`<img srcset="x${",".repeat(500_000)}y ${" ".repeat(500_000)}(${",".repeat(500_000)}">`);
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
+  it("serves safe static assets a script builds inside a referenced folder, and only there", () => {
+    const allowed = ["hero-2400.webp", "icon.svg", "face.woff2", "clip.mp4", "note.mp3", "late.css", "late.js", "late.mjs"];
+    const refused = [
+      "data.json", "app.js.map", "notes.txt", "notes.md", "page.html", "page.htm", "report.pdf",
+      ".env", ".env.png", "run.sh", "server.pem", "auth.json", "noext",
+    ];
+    const page = openPage(
+      "<script>el.innerHTML = `<img src=\"assets/${file}-${widths[1]}.webp\">`; img.src = 'folder/' + name;</script>" +
+        "<a href='docs/readme.md'>r</a><img src='deep/one/a.png'><img src='assets/named.json'><img src='gone/../kept/k.png'>",
+      [
+        ...[...allowed, ...refused, "named.json"].map((f) => `assets/${f}`),
+        "assets/nested/x.png", "folder/made.png", "docs/readme.md", "docs/private.png",
+        "deep/one/a.png", "deep/one/b.png", "deep/c.png", "deep/two/d.png", "gone/g.png", "kept/k2.png",
+        "other-dir/secret.png", "other-dir/clip.mp4",
+      ]
+    );
+    try {
+      for (const f of allowed) expect(page.status(`assets/${f}`), f).toBe(200);
+      for (const f of refused) expect(page.status(`assets/${f}`), f).toBe(403);
+      // A refused type is still served when the page names that exact file
+      expect(page.status("assets/named.json")).toBe(200);
+      expect(page.status("assets/missing.webp")).toBe(404);
+      // A folder named on its own ('folder/' + name) is referenced too
+      expect(page.status("folder/made.png")).toBe(200);
+      // Only the exact folder opens: not its parent, its siblings or its subfolders
+      expect(page.status("deep/one/b.png")).toBe(200);
+      expect(page.status("kept/k2.png")).toBe(200);
+      for (const f of ["deep/c.png", "deep/two/d.png", "assets/nested/x.png", "gone/g.png", "other-dir/secret.png", "other-dir/clip.mp4"]) {
+        expect(page.status(f), f).toBe(403);
+      }
+      // A link to a document serves that document but does not open its folder
+      expect(page.status("docs/readme.md")).toBe(200);
+      expect(page.status("docs/private.png")).toBe(403);
+      for (const f of ["assets/../other-dir/secret.png", "../outside.png", "assets/./hero-2400.webp", "assets//hero-2400.webp", "assets\\hero-2400.webp"]) {
+        expect(page.status(f), f).toBe(403);
+      }
+    } finally {
+      page.cleanup();
+    }
+  });
+
+  it("refuses every symlink reached through a referenced folder, and keeps the size cap", () => {
+    const page = openPage("<img src='assets/a.png'><img src='linked/a.png'>", ["assets/a.png", "other-dir/secret.png", "other-dir/a.png"]);
+    try {
+      const outside = path.join(page.root, "outside.png");
+      fs.writeFileSync(outside, "outside");
+      fs.symlinkSync(outside, path.join(page.pageDir, "assets", "escape.png"));
+      fs.symlinkSync(path.join(page.pageDir, "other-dir", "secret.png"), path.join(page.pageDir, "assets", "sideways.png"));
+      fs.symlinkSync(path.join(page.pageDir, "assets", "a.png"), path.join(page.pageDir, "assets", "same-folder.png"));
+      fs.symlinkSync(path.join(page.pageDir, "other-dir"), path.join(page.pageDir, "linked"));
+      for (const f of ["assets/escape.png", "assets/sideways.png", "assets/same-folder.png", "linked/secret.png"]) {
+        expect(page.status(f), f).toBe(403);
+      }
+      const huge = path.join(page.pageDir, "assets", "huge.png");
+      fs.writeFileSync(huge, "");
+      fs.truncateSync(huge, 25 * 1024 * 1024 + 1);
+      expect(page.status("assets/huge.png")).toBe(413);
+    } finally {
+      page.cleanup();
+    }
+  });
+
+  it("serves responsive candidates over HTTP under the page's own CSP, and refuses traversal", async () => {
+    const files = ["assets/p-800.webp", "assets/p-1400.webp", "assets/p-2400.webp", "assets/p@2x.webp", "lazy/l.webp", "lazy/l-800.webp", "other-dir/secret.png"];
+    const page = openPage(
+      `<link rel="preload" as="image" imagesrcset="assets/p-800.webp 800w, assets/p-2400.webp 2400w">
+       <img src="assets/p-1400.webp" srcset="assets/p-800.webp 800w, assets/p-1400.webp 1400w, assets/p-2400.webp 2400w, assets/p@2x.webp 2x, ../up.png 3x">
+       <img data-src="lazy/l.webp" data-srcset="lazy/l-800.webp 800w">`,
+      files
+    );
+    fs.writeFileSync(path.join(page.root, "up.png"), "up");
+    const tmp = makeTempDir("desk-v2-fp-responsive-srv-");
+    const srv = await startTestServer(tmp, "local", page.svc);
+    try {
+      const resolved = await fetch(`${srv.baseUrl}/api/files/resolve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: srv.baseUrl },
+        body: JSON.stringify({ path: page.htmlPath }),
+      });
+      const { token, viewUrl } = (await resolved.json()) as { token: string; viewUrl: string };
+      const prefix = `${srv.baseUrl}/api/files/view/${token}/`;
+      const csp = (await fetch(`${srv.baseUrl}${viewUrl}`)).headers.get("content-security-policy") ?? "";
+      expect(csp).toContain(`img-src ${prefix} data: blob:`);
+      for (const rel of files.slice(0, -1)) {
+        const res = await fetch(prefix + rel);
+        expect(res.status, rel).toBe(200);
+        expect(res.headers.get("content-type")).toBe("image/webp");
+        expect(await res.text()).toBe(rel);
+      }
+      for (const rel of ["other-dir/secret.png", "assets/..%2F..%2Fup.png", "..%2Fup.png", "assets/%2e%2e%2fother-dir%2fsecret.png"]) {
+        expect((await fetch(prefix + rel)).status, rel).toBe(403);
+      }
+    } finally {
+      await srv.close();
+      page.cleanup();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
