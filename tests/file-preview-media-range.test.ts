@@ -142,7 +142,8 @@ describe("Streamed HTTP Range 206 media previews & 100 MiB cap", () => {
     const htmlPath = path.join(allowedRoot, "gallery", "index.html");
     const embeddedMp4Path = path.join(allowedRoot, "gallery", "assets", "sample-clip.mp4");
     const embeddedM4aPath = path.join(allowedRoot, "gallery", "assets", "sample-audio.m4a");
-    const unreferencedMp4Path = path.join(allowedRoot, "gallery", "assets", "unreferenced.mp4");
+    const unlistedMp4Path = path.join(allowedRoot, "gallery", "assets", "unlisted.mp4");
+    const unreferencedMp4Path = path.join(allowedRoot, "gallery", "other", "unreferenced.mp4");
 
     fs.writeFileSync(clipPath, videoBytes);
     fs.writeFileSync(mp3Path, mp3Bytes);
@@ -150,6 +151,8 @@ describe("Streamed HTTP Range 206 media previews & 100 MiB cap", () => {
     fs.writeFileSync(emptyMp4Path, Buffer.alloc(0));
     fs.writeFileSync(embeddedMp4Path, videoBytes);
     fs.writeFileSync(embeddedM4aPath, mp3Bytes);
+    fs.writeFileSync(unlistedMp4Path, videoBytes);
+    fs.mkdirSync(path.dirname(unreferencedMp4Path));
     fs.writeFileSync(unreferencedMp4Path, videoBytes);
     fs.writeFileSync(
       htmlPath,
@@ -393,9 +396,18 @@ describe("Streamed HTTP Range 206 media previews & 100 MiB cap", () => {
     expect(htmlViewRes.status).toBe(200);
     expect(htmlViewRes.headers.get("x-frame-options")).toBeNull();
 
-    // Unreferenced sibling .mp4 in HTML subdirectory MUST be blocked with 403 (S9 allowedAssetRelPaths)
+    // JND-192: media a script may load from a folder the page references streams like any other media
+    const unlistedRes = await fetch(
+      `${localSrv.baseUrl}/api/files/view/${htmlMeta.token}/assets/unlisted.mp4`,
+      { headers: { Range: "bytes=0-1" } }
+    );
+    expect(unlistedRes.status).toBe(206);
+    assertMediaSecurityHeaders(unlistedRes.headers);
+    expect(Buffer.from(await unlistedRes.arrayBuffer()).equals(videoBytes.subarray(0, 2))).toBe(true);
+
+    // An .mp4 in a folder the page never references MUST be blocked with 403 (S9)
     const unrefRes = await fetch(
-      `${localSrv.baseUrl}/api/files/view/${htmlMeta.token}/assets/unreferenced.mp4`,
+      `${localSrv.baseUrl}/api/files/view/${htmlMeta.token}/other/unreferenced.mp4`,
       { headers: { Range: "bytes=0-1" } }
     );
     expect(unrefRes.status).toBe(403);

@@ -6,6 +6,12 @@ import type { FilePreviewKind, FileResolveResponse } from "@desk-v2/schema";
 import { compilePrivatePathPatterns, debugCatch, isPrivatePath, refuseControlChars } from "../privacy.js";
 import type { PortKind } from "../security/guard.js";
 import {
+  extractReferencedHtmlAssets,
+  htmlAssetMimeType,
+  isStaticAssetInReferencedDir,
+  referencedHtmlAssetDirs,
+} from "./filePreviewHtmlAssets.js";
+import {
   isStreamableMediaMime,
   isWithinRoot,
   maxBytesForPreviewMime,
@@ -21,6 +27,8 @@ export {
   maxBytesForPreviewMime,
 } from "./filePreviewSafeOpen.js";
 
+export { extractReferencedHtmlAssets } from "./filePreviewHtmlAssets.js";
+
 export const FILE_PREVIEW_INLINE_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const FILE_PREVIEW_TTL_MS = 30 * 60 * 1000; // 30 minutes
 export const FILE_PREVIEW_MAX_TOKENS = 128;
@@ -28,53 +36,6 @@ export const FILE_PREVIEW_MAX_TOKENS = 128;
 export const FILE_PREVIEW_TOKEN_RE = /^[0-9a-f]{64}$/;
 
 export const DEFAULT_ALLOWED_PREVIEW_ROOTS: ReadonlyArray<string> = [];
-
-const HTML_ATTR_REF_RE = /\b(?:src|href|poster)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi;
-const CSS_URL_REF_RE = /\burl\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)/gi;
-const JS_IMPORT_REF_RE = /\b(?:from|import)\s*\(?\s*(?:"([^"]+)"|'([^']+)')/gi;
-const MAX_HTML_ASSET_REFS = 512;
-
-function normalizeRelativeAssetRef(rawRef: string): string | null {
-  const trimmed = rawRef.trim();
-  if (!trimmed || trimmed.length > 1024) return null;
-  if (/^(?:https?:|data:|blob:|mailto:|tel:|javascript:|#|\/\/)/i.test(trimmed)) return null;
-  const withoutHash = trimmed.split("#")[0] ?? "";
-  const withoutQuery = withoutHash.split("?")[0] ?? "";
-  if (!withoutQuery || withoutQuery.startsWith("/") || withoutQuery.includes("\\")) return null;
-  let decoded = withoutQuery;
-  try {
-    decoded = decodeURIComponent(withoutQuery);
-  } catch {
-    return null;
-  }
-  const normalized = path.posix.normalize(decoded).replace(/^\.\//, "");
-  if (!normalized || normalized === "." || normalized === ".." || normalized.startsWith("../") || normalized.startsWith("/")) {
-    return null;
-  }
-  return normalized;
-}
-
-/**
- * Extracts explicit relative asset paths referenced by an HTML document so S9 can allow
- * referenced subdirectory assets (e.g. `assets/style.css`) while blocking arbitrary unreferenced files.
- */
-export function extractReferencedHtmlAssets(htmlText: string): ReadonlySet<string> {
-  const refs = new Set<string>();
-  const addMatch = (raw: string | undefined) => {
-    if (!raw || refs.size >= MAX_HTML_ASSET_REFS) return;
-    const rel = normalizeRelativeAssetRef(raw);
-    if (rel) refs.add(rel);
-  };
-  for (const rx of [HTML_ATTR_REF_RE, CSS_URL_REF_RE, JS_IMPORT_REF_RE]) {
-    rx.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = rx.exec(htmlText)) !== null) {
-      addMatch(m[1] ?? m[2] ?? m[3]);
-      if (refs.size >= MAX_HTML_ASSET_REFS) break;
-    }
-  }
-  return refs;
-}
 
 const DENY_EXACT_SEGMENTS = new Set<string>([
   ".ssh",
@@ -158,44 +119,6 @@ const PRIMARY_KIND_BY_EXT: Record<string, { readonly kind: FilePreviewKind; read
   ".weba": { kind: "audio", mimeType: "audio/webm" },
 };
 
-const HTML_ASSET_MIME_BY_EXT: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".htm": "text/html; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".mjs": "application/javascript; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".map": "application/json; charset=utf-8",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-  ".svg": "image/svg+xml",
-  ".ico": "image/x-icon",
-  ".woff": "font/woff",
-  ".woff2": "font/woff2",
-  ".ttf": "font/ttf",
-  ".otf": "font/otf",
-  ".txt": "text/plain; charset=utf-8",
-  ".md": "text/markdown; charset=utf-8",
-  ".pdf": "application/pdf",
-  ".mp4": "video/mp4",
-  ".m4v": "video/mp4",
-  ".mov": "video/quicktime",
-  ".webm": "video/webm",
-  ".ogv": "video/ogg",
-  ".mp3": "audio/mpeg",
-  ".m4a": "audio/mp4",
-  ".wav": "audio/wav",
-  ".ogg": "audio/ogg",
-  ".oga": "audio/ogg",
-  ".aac": "audio/aac",
-  ".flac": "audio/flac",
-  ".opus": "audio/opus",
-  ".weba": "audio/webm",
-};
-
 export interface FilePreviewTokenEntry {
   readonly token: string;
   readonly realPath: string;
@@ -212,6 +135,8 @@ export interface FilePreviewTokenEntry {
   readonly deviceSource?: "sqlite" | "legacy_v1" | null;
   readonly deviceTokenHash?: string | null;
   readonly allowedAssetRelPaths?: ReadonlySet<string>;
+  /** Folders whose static assets may be served without being named one by one (`referencedHtmlAssetDirs`). */
+  readonly allowedAssetDirs?: ReadonlySet<string>;
 }
 
 export interface FileResolveScope {
@@ -618,7 +543,9 @@ export function createFilePreviewService(opts: {
       unlockHash: scope.unlockHash,
       deviceSource: scope.deviceSource ?? null,
       deviceTokenHash: scope.deviceTokenHash ?? null,
-      ...(allowedAssetRelPaths ? { allowedAssetRelPaths } : {}),
+      ...(allowedAssetRelPaths
+        ? { allowedAssetRelPaths, allowedAssetDirs: referencedHtmlAssetDirs(allowedAssetRelPaths) }
+        : {}),
     };
     storeToken(entry);
 
@@ -703,16 +630,19 @@ export function createFilePreviewService(opts: {
       if (segments.some((s) => !s || s === "." || s === "..")) {
         return { ok: false, status: 403, error: "Path traversal is not allowed." };
       }
-      // S9: Restrict HTML preview asset serving to the HTML file's own immediate directory
-      // OR relative paths explicitly referenced in the served HTML document.
+      // S9: Restrict HTML preview asset serving to the HTML file's own immediate directory,
+      // relative paths explicitly referenced in the served HTML document, OR static assets directly
+      // inside a folder that document references (paths its scripts build, JND-192).
       const normalizedRel = segments.join("/");
       const inOwnDir = segments.length === 1;
       const explicitlyReferenced = Boolean(entry.allowedAssetRelPaths?.has(normalizedRel));
-      if (!inOwnDir && !explicitlyReferenced) {
+      const inReferencedDir =
+        !inOwnDir && !explicitlyReferenced && isStaticAssetInReferencedDir(normalizedRel, entry.allowedAssetDirs);
+      if (!inOwnDir && !explicitlyReferenced && !inReferencedDir) {
         return {
           ok: false,
           status: 403,
-          error: "Asset must reside in the HTML file directory or be explicitly referenced by the HTML document.",
+          error: "Asset must reside in the HTML file directory or be referenced by the HTML document.",
         };
       }
       const joined = path.join(entry.baseDir, ...segments);
@@ -735,11 +665,14 @@ export function createFilePreviewService(opts: {
       if (inOwnDir && !explicitlyReferenced && path.dirname(targetReal) !== entry.baseDir) {
         return { ok: false, status: 403, error: "Asset escapes HTML file directory." };
       }
+      // No symlinks at all here: one could lead to a folder or file type the page never referenced.
+      if (inReferencedDir && targetReal !== joined) {
+        return { ok: false, status: 403, error: "Asset escapes the referenced directory." };
+      }
       if (isBlockedPreviewPath(targetReal)) {
         return { ok: false, status: 403, error: "Access to sensitive or private files is blocked." };
       }
-      const ext = path.extname(targetReal).toLowerCase();
-      const assetMime = HTML_ASSET_MIME_BY_EXT[ext];
+      const assetMime = htmlAssetMimeType(targetReal);
       if (!assetMime) {
         return { ok: false, status: 403, error: "Unsupported asset file type." };
       }
