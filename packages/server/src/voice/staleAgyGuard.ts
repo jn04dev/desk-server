@@ -17,7 +17,7 @@ import type { VoiceDiagnosticsLogger } from "./voiceDiagnostics.js";
 export const DEFAULT_AGY_BIN_PATH = path.join(os.homedir(), ".local", "bin", "agy");
 export const DEFAULT_LSOF_BIN = "/usr/sbin/lsof";
 export const STALE_AGY_ROLLOVER_REASON =
-  "Running a pre-update agy binary replaced on disk; roll over to restore Live Voice";
+  "Updated Gemini CLI installed. Refresh this session to enable Live Voice.";
 
 const OLD_AGY_PATH_RE = /(?:^|\/)agy(?:\.[^/]+)?\.old(?:\s+\((?:deleted|unlinked)\))?$/i;
 const OLD_SUFFIX_RE = /\.old(?:\s+\((?:deleted|unlinked)\))?$/i;
