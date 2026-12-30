@@ -697,6 +697,9 @@ async function runOnBackend(
     }
   }
 
+  // Both listeners are up and Herdr is started, so the first scan delays neither.
+  if (!useDemo) void masterFileIndex.warm();
+
   const origClose = handle.close;
   const close = async () => {
     serverClosed = true;

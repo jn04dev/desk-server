@@ -10,7 +10,7 @@ import type {
   MasterFileProject,
   MasterFileRecencyBucket,
 } from "@desk-v2/schema";
-import { refuseControlChars, stripBidi } from "../privacy.js";
+import { debugCatch, refuseControlChars, stripBidi } from "../privacy.js";
 import { classifyPreviewFile, maxBytesForPreviewMime } from "./filePreview.js";
 import { createMasterFilePinStore, masterFilePinId, type PinWriteResult } from "./masterFilePins.js";
 import {
@@ -33,7 +33,9 @@ export {
 } from "./masterFileScan.js";
 
 export const MASTER_FILE_DEFAULT_LIMIT = 500;
-const DEFAULT_CACHE_TTL_MS = 60_000;
+const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
+/** A scan with a partial root is replaced sooner: its disk is warmer now, so the next one gets further. */
+const PARTIAL_SCAN_TTL_MS = 60_000;
 export const MASTER_FILE_DEFAULT_LIMITS: MasterFileScanLimits = {
   lookbackDays: 180,
   maxDepth: 5,
@@ -50,7 +52,7 @@ export interface MasterFileIndexQuery {
   /** `pinned` also matches the files of pinned projects; the others match `MasterFileEntry.bucket`. */
   readonly bucket?: MasterFileRecencyBucket;
   readonly limit?: number;
-  /** Scan again even if the cached scan is still fresh. */
+  /** Wait for a new scan (or the one already running) even if the cached scan is still fresh. */
   readonly refresh?: boolean;
 }
 
@@ -64,6 +66,8 @@ export type MasterFilePinResult =
   | { readonly ok: false; readonly status: 400 | 403 | 404 | 409 | 500; readonly error: string };
 
 export interface MasterFileIndexApi {
+  /** Scans ahead of the first query. Never rejects. */
+  readonly warm: () => Promise<void>;
   readonly query: (query?: MasterFileIndexQuery) => Promise<MasterFileIndexResponse>;
   readonly addPin: (request: MasterFilePinRequest) => Promise<MasterFilePinResult>;
   readonly removePin: (id: string) => Promise<MasterFilePinResult>;
@@ -123,25 +127,48 @@ export function createMasterFileIndexService(opts: {
   readonly limits?: Partial<MasterFileScanLimits>;
   readonly cacheTtlMs?: number;
   readonly clock?: () => number;
+  /** The disk walk; tests replace it to hold or fail a scan. */
+  readonly scan?: typeof scanMasterFiles;
 }): MasterFileIndexApi {
   const clock = opts.clock ?? Date.now;
+  const scanDisk = opts.scan ?? scanMasterFiles;
   const cacheTtlMs = opts.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
   const limits: MasterFileScanLimits = { ...MASTER_FILE_DEFAULT_LIMITS, ...opts.limits };
   const policy = createMasterFilePolicy(opts.privatePathPatterns);
   const pinStore = createMasterFilePinStore(opts.stateDir);
 
-  let cachedScan: MasterFileScan | null = null;
+  /** The last good scan. It lives only as long as this service, so never outlasts its roots and patterns. */
+  let lastScan: MasterFileScan | null = null;
   let runningScan: Promise<MasterFileScan> | null = null;
   let cachedView: IndexView | null = null;
 
-  const getScan = (refresh: boolean): Promise<MasterFileScan> => {
-    if (!refresh && cachedScan && clock() - cachedScan.generatedAt < cacheTtlMs) return Promise.resolve(cachedScan);
-    runningScan ??= scanMasterFiles(opts.roots, limits, policy, clock())
-      .then((scan) => (cachedScan = scan))
+  /** The one scan in progress, starting it if there is none. */
+  const startScan = (): Promise<MasterFileScan> => {
+    if (runningScan) return runningScan;
+    runningScan = scanDisk(opts.roots, limits, policy, clock(), lastScan ?? undefined)
+      .then(async (scan) => {
+        await buildView(scan); // ready before it replaces the old one, so no caller waits for it
+        return (lastScan = scan);
+      })
       .finally(() => {
         runningScan = null;
       });
+    runningScan.catch((err: NodeJS.ErrnoException) => {
+      // The code only: a message can carry a path.
+      console.warn(`[desk-server] File index scan failed (${err.code ?? err.name}).`);
+      debugCatch("masterFileIndex.scan", err);
+    });
     return runningScan;
+  };
+
+  /** Only the first scan and `refresh` make a caller wait. An expired scan is served while a new one runs. */
+  const getScan = async (refresh: boolean): Promise<MasterFileScan> => {
+    const last = lastScan;
+    if (!last) return startScan();
+    if (refresh) return startScan().catch(() => last);
+    const ttlMs = last.partialRoots.length > 0 ? Math.min(cacheTtlMs, PARTIAL_SCAN_TTL_MS) : cacheTtlMs;
+    if (clock() - last.generatedAt >= ttlMs) void startScan();
+    return last;
   };
 
   /** Pins read back from disk are checked again: rules and roots may have changed since they were made. */
@@ -300,5 +327,11 @@ export function createMasterFileIndexService(opts: {
     return pinResult(pinStore.remove(id), pin, false);
   };
 
-  return { query, addPin, removePin };
+  const warm = (): Promise<void> =>
+    startScan().then(
+      () => undefined,
+      () => undefined // logged by `startScan`; the next query tries again
+    );
+
+  return { warm, query, addPin, removePin };
 }
