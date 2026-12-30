@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import type { LocalLockMode } from "@desk-v2/schema";
 import { compilePrivatePathPatterns, refuseControlChars } from "./privacy.js";
@@ -7,6 +8,7 @@ export const DEFAULT_LOCAL_LOCK_MODE: LocalLockMode = "off";
 export interface ParsedSecurityConfig {
   readonly requireHardwareKeys: boolean;
   readonly localLockMode?: LocalLockMode;
+  readonly requireBiometricForRemoteShell?: boolean;
 }
 
 export interface ParsedPrivacyConfig {
@@ -58,10 +60,20 @@ export function resolveSecurityAndPrivacyConfig(opts: {
       "[desk-server] The Face ID lock is retired. The configured localLockMode is ignored; paired devices can open private Spaces."
     );
   }
+  const rawShellGate = sRaw.requireBiometricForRemoteShell ?? false;
+  if (typeof rawShellGate !== "boolean") {
+    // A misspelt value must not leave the gate open without a word.
+    return {
+      ok: false,
+      key: "security.requireBiometricForRemoteShell",
+      message: "security.requireBiometricForRemoteShell must be a boolean",
+    };
+  }
   const security: ParsedSecurityConfig = securityOverride
     ? {
         ...securityOverride,
         localLockMode: securityOverride.localLockMode ?? DEFAULT_LOCAL_LOCK_MODE,
+        requireBiometricForRemoteShell: securityOverride.requireBiometricForRemoteShell ?? rawShellGate,
       }
     : {
         requireHardwareKeys:
@@ -70,6 +82,7 @@ export function resolveSecurityAndPrivacyConfig(opts: {
           sRaw.requireHardwareKeys === true ||
           sRaw.require_hardware_keys === true,
         localLockMode: DEFAULT_LOCAL_LOCK_MODE,
+        requireBiometricForRemoteShell: rawShellGate,
       };
 
   const pRaw =
@@ -132,23 +145,70 @@ export function resolveSecurityAndPrivacyConfig(opts: {
   return { ok: true, security, privacy };
 }
 
+/**
+ * Writes one key of the `security` block of `<stateDir>/config.json` and leaves everything else in the file
+ * as it is. Throws, and changes nothing, when the file cannot be read, understood or written.
+ */
+export function saveRequireBiometricForRemoteShell(stateDir: string, value: boolean): void {
+  let file = path.join(stateDir, "config.json");
+  let config: Record<string, unknown> = {};
+  let mode = 0o600;
+  if (fs.existsSync(file)) {
+    // The user may keep the real file elsewhere and link to it. Replace that one, not the link.
+    file = fs.realpathSync(file);
+    mode = fs.statSync(file).mode & 0o777;
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("config.json is not a JSON object");
+    config = parsed as Record<string, unknown>;
+  } else {
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  }
+  const { security } = config;
+  const block = security && typeof security === "object" && !Array.isArray(security) ? security : {};
+  const next = { ...config, security: { ...block, requireBiometricForRemoteShell: value } };
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode });
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
 export interface SecuritySettingsController {
   readonly getLocalLockMode: () => LocalLockMode;
+  readonly getRequireBiometricForRemoteShell: () => boolean;
+  /** Throws when it cannot be saved, and then changes nothing. */
+  readonly setRequireBiometricForRemoteShell: (value: boolean) => void;
   readonly getRevision: () => number;
 }
 
 /**
- * Read-only security state sent to clients in `Snapshot.security`. Nothing at runtime can turn the
- * lock on. `initialMode` exists for code that must start a server with private Spaces sealed.
+ * The security state sent to clients. Nothing at runtime can turn the retired lock on: `initialMode` exists
+ * for code that must start a server with private Spaces sealed. Without `save` a change lasts until the server
+ * stops. Both listeners must get the same controller.
  */
 export function createSecuritySettingsController(
-  opts: { readonly initialMode?: LocalLockMode } = {}
+  opts: {
+    readonly initialMode?: LocalLockMode;
+    readonly requireBiometricForRemoteShell?: boolean;
+    readonly save?: (requireBiometricForRemoteShell: boolean) => void;
+  } = {}
 ): SecuritySettingsController {
   const mode = opts.initialMode ?? DEFAULT_LOCAL_LOCK_MODE;
+  let shellGate = opts.requireBiometricForRemoteShell ?? false;
   // Epoch-ms revision never goes backwards across restarts, so clients accept the newest state.
-  const revision = Date.now();
+  let revision = Date.now();
   return {
     getLocalLockMode: () => mode,
+    getRequireBiometricForRemoteShell: () => shellGate,
+    setRequireBiometricForRemoteShell(value) {
+      if (value === shellGate) return;
+      opts.save?.(value);
+      shellGate = value;
+      revision = Math.max(Date.now(), revision + 1);
+    },
     getRevision: () => revision,
   };
 }

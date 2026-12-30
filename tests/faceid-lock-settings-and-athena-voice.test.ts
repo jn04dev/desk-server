@@ -366,7 +366,11 @@ describe("Config Defaults, Atomic Persistence & Client-Core", () => {
         const raw = JSON.stringify({ security: { requireHardwareKeys: true, ...lock }, features: { vaultBackup: true } });
         fs.writeFileSync(path.join(dir, "config.json"), raw);
         const loaded = await load();
-        expect(loaded.security).toEqual({ requireHardwareKeys: true, localLockMode: "off" });
+        expect(loaded.security).toEqual({
+          requireHardwareKeys: true,
+          localLockMode: "off",
+          requireBiometricForRemoteShell: false,
+        });
         expect(loaded.features?.vaultBackup).toBe(true);
         expect(fs.readFileSync(path.join(dir, "config.json"), "utf8")).toBe(raw);
       }
@@ -861,7 +865,13 @@ describe("Lean Security & Retired Lock Backward Compatibility", () => {
       }
       const confirmed = await rawHttpRequest(port, "PATCH", "/api/settings/security", hdrs, { localLockMode: "off" });
       expect(confirmed.status).toBe(200);
-      expect(confirmed.json).toEqual({ ok: true, localLockMode: "off", requireBiometricStepUp: false, revision });
+      expect(confirmed.json).toEqual({
+        ok: true,
+        localLockMode: "off",
+        requireBiometricStepUp: false,
+        requireBiometricForRemoteShell: false,
+        revision,
+      });
     }
     expect(
       (await rawHttpRequest(remotePort, "PATCH", "/api/settings/security", phoneHdrs, { localLockMode: "never" })).status

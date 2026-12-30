@@ -139,10 +139,16 @@ describe("input to a pane with no agent", () => {
   const noAgent = (paneId: string) => `No agent is running in pane ${paneId}. Start one in Herdr first.`;
   const notActive = (paneId: string) => `pane ${paneId} is not an active pane in the latest snapshot`;
 
-  it.each(["w1:p1", "w1:p2"])("refuses text, keys and prompts to shell pane %s and says why", async (paneId) => {
+  it.each(["w1:p1", "w1:p2"])("types text and keys into shell pane %s", async (paneId) => {
+    const desk = await startFleet();
+    expect(await desk.type(paneId)).toMatchObject({ ok: true });
+    expect(await Effect.runPromise(desk.herdr.sendTerminalInput(paneId, { keys: ["ctrl+c"] }))).toMatchObject({ ok: true });
+    expect(desk.read("herdr.log")).toContain(`pane send-text ${paneId} ls\npane send-keys ${paneId} ctrl+c`);
+  });
+
+  it.each(["w1:p1", "w1:p2"])("refuses what is meant for an agent in shell pane %s and says why", async (paneId) => {
     const desk = await startFleet();
     const answers = [
-      await desk.type(paneId),
       await Effect.runPromise(desk.herdr.sendTerminalInput(paneId, { keys: ["enter"], verifyLiveAgent: true })),
       await Effect.runPromise(desk.herdr.sendPrompt(paneId, "hello", `r-${paneId}`)),
     ];

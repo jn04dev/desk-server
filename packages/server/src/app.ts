@@ -215,6 +215,7 @@ export function createDeskServer(
     deps.securitySettings ??
     createSecuritySettingsController({
       initialMode: deps.cfg.security?.localLockMode ?? DEFAULT_LOCAL_LOCK_MODE,
+      requireBiometricForRemoteShell: deps.cfg.security?.requireBiometricForRemoteShell,
     });
   const currentSecurityState = () => ({
     localLockMode: securitySettings.getLocalLockMode(),
@@ -284,6 +285,9 @@ export function createDeskServer(
   const liveSnapshot = () => withoutHeldSpaces(latestSnapshot);
   const findPaneOwner = (paneId: string) =>
     liveSnapshot().spaces.find((s) => s.panes.some((p) => p.paneId === paneId));
+
+  const isDeviceCredentialActive = (id: string, source: "sqlite" | "legacy_v1", tokenHash?: string | null) =>
+    deps.guard.isDeviceCredentialActive(id, source, deviceLookup, tokenHash);
 
   const clientSnapshot = createClientSnapshotView(portKind);
 
@@ -468,8 +472,9 @@ export function createDeskServer(
   registerSecuritySettingsRoutes(app, {
     portKind,
     securitySettings,
-    isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
-      deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
+    hardwareAuth,
+    store: deps.store,
+    isDeviceCredentialActive,
   });
 
   registerAuthHandshakeRoutes(app, {
@@ -652,6 +657,8 @@ export function createDeskServer(
     findPaneOwner,
     localUnlock,
     hardwareAuth,
+    securitySettings,
+    isDeviceCredentialActive,
     deskWorkspaceLabel: deps.cfg.deskWorkspaceLabel,
     triggerRefresh,
   });
@@ -668,8 +675,8 @@ export function createDeskServer(
     herdr: deps.herdr,
     localUnlock,
     hardwareAuth,
-    isDeviceCredentialActive: (deviceId, source, expectedTokenHash) =>
-      deps.guard.isDeviceCredentialActive(deviceId, source, deviceLookup, expectedTokenHash),
+    securitySettings,
+    isDeviceCredentialActive,
     deskWorkspaceLabel: deps.cfg.deskWorkspaceLabel,
     getSnapshot: liveSnapshot,
     refreshSnapshot,
@@ -775,6 +782,7 @@ export function createDeskServer(
     voice: deps.voice,
     localUnlock,
     hardwareAuth,
+    securitySettings,
     isStopping: () => stopping,
     getSnapshot: () => latestSnapshot,
     clientSnapshot,

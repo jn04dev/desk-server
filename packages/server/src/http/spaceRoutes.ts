@@ -9,10 +9,12 @@ import {
 } from "@desk-v2/schema";
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
 import { DEFAULT_SPACE_FEED_ITEMS } from "../adapters/herdrArtifacts.js";
+import type { SecuritySettingsController } from "../configPersistence.js";
 import { isSpacePrivateForRemote, redactSpaceFeedForRemote } from "../remotePrivacy.js";
 import type { HardwareAuthController } from "../security/cryptoAuth.js";
 import type { PortKind } from "../security/guard.js";
 import type { LocalUnlockController } from "./deviceAuthRoutes.js";
+import { refuseRemoteShellRequest } from "./remoteShellGate.js";
 
 export function registerSpaceRoutes(
   app: Hono,
@@ -21,6 +23,7 @@ export function registerSpaceRoutes(
     readonly herdr: HerdrAdapterApi;
     readonly localUnlock: LocalUnlockController;
     readonly hardwareAuth?: HardwareAuthController;
+    readonly securitySettings?: SecuritySettingsController;
     readonly isDeviceCredentialActive?: (
       deviceId: string,
       source: "sqlite" | "legacy_v1",
@@ -148,9 +151,14 @@ export function registerSpaceRoutes(
         403
       );
     }
+    const shellRefusal = decoded.right.mode === "shell" ? refuseRemoteShellRequest(c, ctx) : null;
+    if (shellRefusal) {
+      return c.json({ ok: false, refused: true, ...shellRefusal }, 403);
+    }
     const deviceId = (c.get("authDeviceId" as never) as string | null) ?? null;
     const res = await Effect.runPromise(
       herdr.createSpace({
+        mode: decoded.right.mode,
         label: decoded.right.label,
         cwd: decoded.right.cwd,
         brief: decoded.right.brief,

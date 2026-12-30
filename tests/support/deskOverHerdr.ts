@@ -10,8 +10,10 @@ import {
   createAttendance,
   createDeskServer,
   createFleetRefresh,
+  createHardwareAuthController,
   createPromptQueueService,
   createReviewQueueService,
+  createSecuritySettingsController,
   createSpaceGroups,
   createSpaceInbox,
   createSpaceStateTracker,
@@ -22,6 +24,7 @@ import {
   makeRolloverAdapter,
   makeSecurityGuard,
   makeVoiceService,
+  saveRequireBiometricForRemoteShell,
   spaceKey,
   startDecisionThreads,
   type ApprovalService,
@@ -171,7 +174,13 @@ esac
     herdr,
     askJake,
   });
-  const deps = { cfg, guard, store, herdr, askJake, rollover, voice, agenda, reviewQueue, attendance, inbox, spaceGroups, decisionThreads, fleetRefresh, spaceState, promptQueue, backendControl: opts.backendControl, approvals: opts.approvals };
+  const hardwareAuth = createHardwareAuthController({ store });
+  const securitySettings = createSecuritySettingsController({
+    initialMode: cfg.security?.localLockMode,
+    requireBiometricForRemoteShell: cfg.security?.requireBiometricForRemoteShell,
+    save: (value) => saveRequireBiometricForRemoteShell(dir, value),
+  });
+  const deps = { cfg, guard, store, hardwareAuth, securitySettings, herdr, askJake, rollover, voice, agenda, reviewQueue, attendance, inbox, spaceGroups, decisionThreads, fleetRefresh, spaceState, promptQueue, backendControl: opts.backendControl, approvals: opts.approvals };
   local = createDeskServer(
     { ...deps, onSnapshot: (s) => remote.pushExternalSnapshot(s) },
     { portKind: "local", pollMs: 0, wsHeartbeatMs: 0 }
@@ -208,6 +217,9 @@ esac
     /** What the ask-jake queue holds; change it in place. */
     decisions,
     reviewQueue,
+    store,
+    hardwareAuth,
+    configFile: file("config.json"),
     herdr,
     local,
     remote,

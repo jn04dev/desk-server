@@ -284,11 +284,22 @@ describe("a terminal over WebSocket", () => {
     const { desk, connect, open } = await startStreamingDesk();
     desk.writeFleet({ others: [{ label: "BUILD", shell: true }] });
     await desk.refresh();
+    await desk.request("local", "PATCH", "/api/settings/security", { requireBiometricForRemoteShell: true });
     const phone = await connect("remote", "w2A:p1");
     phone.send({ type: "control", cols: 45, rows: 40, takeover: true });
     await waitFor(() => phone.control.length > 0, "an answer");
     expect(phone.control[0]).toMatchObject({ role: "observer", reason: "not_allowed" });
     expect(open().every((s) => s.role === "observe")).toBe(true);
+  });
+
+  it("lets a phone set the size of a plain shell", async () => {
+    const { desk, connect, open } = await startStreamingDesk();
+    desk.writeFleet({ others: [{ label: "BUILD", shell: true }] });
+    await desk.refresh();
+    const phone = await connect("remote", "w2A:p1");
+    phone.send({ type: "control", cols: 45, rows: 40 });
+    await waitFor(() => phone.control.at(-1)?.role === "controller", "the phone in control");
+    await waitFor(() => open().some((s) => s.role === "control"), "a controlling stream");
   });
 
   it("takes the size away from a phone while Herdr does not say whose pane it is", async () => {

@@ -11,16 +11,19 @@ import {
 import type { HerdrAdapterApi } from "../adapters/herdr.js";
 import { MAX_SNAPSHOT_AGE_MS } from "../adapters/herdrTerminal.js";
 import type { PaneViewer } from "../backend/livePanes.js";
+import type { SecuritySettingsController } from "../configPersistence.js";
 import { isSpacePrivateForRemote, redactTerminalForRemote } from "../remotePrivacy.js";
+import type { HardwareAuthController } from "../security/cryptoAuth.js";
 import type { DeviceLookup, PortKind, SecurityGuardApi } from "../security/guard.js";
 import type { LocalUnlockController } from "./deviceAuthRoutes.js";
+import { createShellUpgradeCheck } from "./remoteShellGate.js";
 import {
   buildTerminalWsPayload,
   hasTerminalDiffCapability,
   normalizeTerminalOutput,
   splitTerminalLines,
 } from "./terminalLineDiff.js";
-import { checkRemoteTerminalInputPolicy, PANE_ID_RE } from "./terminalRoutes.js";
+import { checkRemoteTerminalInputPolicy, isPlainShellIn, PANE_ID_RE, remoteInputTarget } from "./terminalRoutes.js";
 import type { WsLiveCheck } from "../security/wsLiveCheck.js";
 import { createTerminalControl, isTerminalControlType, type TerminalControl } from "./terminalControl.js";
 
@@ -77,6 +80,8 @@ export async function handleTerminalWsUpgrade(args: {
   readonly deviceLookup: DeviceLookup;
   readonly herdr: HerdrAdapterApi;
   readonly localUnlock: LocalUnlockController;
+  readonly hardwareAuth?: HardwareAuthController;
+  readonly securitySettings?: SecuritySettingsController;
   readonly terminalWss: WebSocketServer;
   readonly terminalClients: Map<WebSocket, TerminalClientMeta>;
   readonly maxTerminalBufferedBytes: number;
@@ -169,6 +174,21 @@ export async function handleTerminalWsUpgrade(args: {
   const supportsLineDiff = hasTerminalDiffCapability(qs, hdrs);
   const deviceId = checked.right.deviceId;
   const liveCheck = makeLiveCheck(hdrs, deviceId);
+  const shellRefusal = createShellUpgradeCheck(args, {
+    headers: hdrs,
+    paths: [urlPath, `/api/terminal/${paneId}/ws`],
+    deviceId,
+    deviceSource: checked.right.deviceSource ?? null,
+  });
+  /** Why a remote client may not type into this pane, or set its size, now. */
+  const refuseRemote = (text?: string, keys?: ReadonlyArray<string>): string | null => {
+    if (portKind !== "remote") return null;
+    const owner = findPaneOwner(paneId);
+    return (
+      checkRemoteTerminalInputPolicy(owner, paneId, text, keys, deskWorkspaceLabel) ??
+      (isPlainShellIn(owner, paneId) ? (shellRefusal()?.error ?? null) : null)
+    );
+  };
 
   terminalWss.handleUpgrade(req, socket, head, (ws) => {
     const sock = socket as Duplex & { setKeepAlive?: (enable?: boolean, initialDelay?: number) => void };
@@ -542,12 +562,7 @@ export async function handleTerminalWsUpgrade(args: {
       }
       if (isTerminalControlType(msg.type)) {
         // The same rules as for typing below.
-        let refusal: string | null = null;
-        if (access === "paused") refusal = "Herdr is not answering.";
-        else if (portKind === "remote") {
-          refusal = checkRemoteTerminalInputPolicy(findPaneOwner(paneId), paneId, undefined, undefined, deskWorkspaceLabel);
-        }
-        control?.handle(msg, refusal);
+        control?.handle(msg, access === "paused" ? "Herdr is not answering." : refuseRemote());
         return;
       }
       if (msg.type === "input") {
@@ -568,18 +583,10 @@ export async function handleTerminalWsUpgrade(args: {
           );
           return;
         }
-        if (portKind === "remote") {
-          const policyError = checkRemoteTerminalInputPolicy(
-            findPaneOwner(paneId),
-            paneId,
-            decoded.right.text,
-            decoded.right.keys,
-            deskWorkspaceLabel
-          );
-          if (policyError) {
-            ws.send(JSON.stringify({ type: "input_result", ok: false, paneId, error: policyError }));
-            return;
-          }
+        const refusal = refuseRemote(decoded.right.text, decoded.right.keys);
+        if (refusal) {
+          ws.send(JSON.stringify({ type: "input_result", ok: false, paneId, error: refusal }));
+          return;
         }
         const curSpace = findPaneOwner(paneId);
         void Effect.runPromise(
@@ -588,7 +595,7 @@ export async function handleTerminalWsUpgrade(args: {
             keys: decoded.right.keys,
             requestId: decoded.right.requestId,
             dedupeScope: deviceId ?? "local",
-            verifyLiveAgent: portKind === "remote",
+            ...(portKind === "remote" ? remoteInputTarget(curSpace, paneId) : {}),
             deviceId,
             portKind,
             spaceKey: curSpace?.spaceKey ?? null,

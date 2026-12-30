@@ -85,6 +85,34 @@ A script that is there but fails is not tried again the other way.
 
 An agent that first wants a sign-in or a trusted folder keeps its Space. The answer then has `needsAttention: true` and says what to do, and Desk does not type the brief into that screen.
 
+## Plain shell Spaces
+
+`POST /api/spaces/create` with `{"label": "Scratch", "mode": "shell"}` opens a Space with a login shell and no agent, in `cwd` or else the home folder. The answer has `mode: "shell"` and the `paneId`. Label, folder and privacy rules are the same as for any other Space. `model` and `agent` are ignored, and a `brief` is refused, because nobody would read it.
+
+This Mac and every paired device can type into plain shells, also into ones that Desk did not open: over `POST /api/terminal/:paneId/input` and the terminal WebSocket. In a shell pane (`agent` is `shell` or `unknown`):
+
+- `!`, `ctrl+d` and `ctrl+z` are allowed. On an agent's pane they stay blocked for remote devices, because there they lead from the agent to a shell. Here the caller already has one, and `!` starts ordinary lines such as `! grep -q x file`.
+- Escape sequences and other control characters inside `text` are refused, as everywhere.
+- Just before Desk types for a remote device, it asks Herdr again what runs in the pane. When an agent has started there meanwhile, nothing is typed.
+
+The Space of Desk itself, retired panes, and panes with an agent that Desk does not know take no input.
+
+### Asking for a biometric check first
+
+`requireBiometricForRemoteShell` is off by default. `PATCH /api/settings/security` with `{"requireBiometricForRemoteShell": true}` turns it on, and Desk keeps it in the `security` block of `config.json`. From then on a remote device needs a biometric proof to open a plain shell Space, and to type into a shell or set its size. Without a valid one the answer is 403 with a `reason`:
+
+| `reason` | Meaning |
+| --- | --- |
+| `biometric_required` | No proof was sent |
+| `biometric_invalid` | The proof is wrong, was used before, or is older than a minute |
+| `hardware_key_required` | This device has no biometric key and has to be paired again |
+
+A proof is made as follows: get `challengeId` and `nonce` from `POST /api/auth/challenge`, sign `challengeId:nonce:METHOD:path` with the biometric key, and send `X-Desk-Biometric-Challenge` and `X-Desk-Biometric-Signature`. It works once.
+
+A terminal WebSocket takes its proof with the upgrade request (`GET` and its path) and then needs no more for as long as it is open, which is at most the 15 minutes of the session token. Without a proof it still shows the terminal, and answers input with an error.
+
+A remote device needs a proof to turn the setting off too. This Mac never does.
+
 ## Stop all agents
 
 `POST /api/system/stop-all-agents` with `{"confirmed": true, "requestId": "..."}` ends the agents that Herdr lists. It has the same access rules as every other change: this Mac, or a paired device.

@@ -161,7 +161,9 @@ export interface HerdrAdapterApi {
       keys?: ReadonlyArray<TerminalAllowedKey>;
       requestId?: string;
       dedupeScope?: string;
+      /** Look again just before typing, and refuse unless an agent, or a plain shell, still has the pane. */
       verifyLiveAgent?: boolean;
+      verifyPlainShell?: boolean;
       deviceId?: string | null;
       portKind?: "local" | "remote";
       spaceKey?: string | null;
@@ -457,7 +459,9 @@ export function makeHerdrAdapter(opts: {
           const title = sanitizeForDisplay(String(rawPane.title ?? ag?.title ?? ""));
           const retired = isRetiredPane({ role, title });
           // Herdr names no agent at all for a bare shell; an unrecognised agent name is not one of these.
-          if ((agent === "shell" || !rawAgent) && !retired) nextShellPanes.add(paneId);
+          // The pane that runs Desk Server is one too, and ctrl+c there would stop the server.
+          const isOwn = deskWorkspaceIds.has(workspaceId) || workspaceId === opts.protectedWorkspaceId;
+          if ((agent === "shell" || !rawAgent) && !retired && !isOwn) nextShellPanes.add(paneId);
           if (agent !== "shell" && agent !== "unknown" && !retired) {
             nextLivePanes.add(paneId);
             if ((agent === "claude" || agent === "codex") && !deskWorkspaceIds.has(workspaceId)) {

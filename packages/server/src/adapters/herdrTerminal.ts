@@ -23,6 +23,7 @@ import {
 import { markTerminalCredentialsScrubbed } from "../remotePrivacy.js";
 import type { SessionBackend } from "../backend/sessionBackend.js";
 import type { EventStoreApi } from "../store/sqlite.js";
+import { isPlainShellPane, isStillPlainShell } from "./herdrPanes.js";
 import { extractExecErrorDetail } from "./permissionKeys.js";
 import {
   makePermissionResponder,
@@ -57,6 +58,9 @@ export const BLOCKED_BY_PERMISSION_ERROR =
 const BLOCKED_ERROR_RE =
   /\bagent_blocked\b|waiting for (?:input|approval|permission)|permission approval|approval prompt|pane is (?:currently )?blocked|already blocked|not ready/i;
 
+const notAShellError = (paneId: string): string =>
+  `pane ${paneId} could not be confirmed as a plain shell. An agent may have started in it. Try again in a moment.`;
+
 export function isBlockedByPermissionError(detail: string): boolean {
   return BLOCKED_ERROR_RE.test(detail);
 }
@@ -73,7 +77,7 @@ function formatSentWrapper(userName: string, text: string, automatic = false): s
 
 export interface HerdrRuntimeState {
   livePaneIds: Set<string>;
-  /** Live panes with no agent. Never writable; only picks the refusal message. */
+  /** Live panes with a plain shell, without those of Desk's own Space. They take keys, but never a prompt. */
   shellPaneIds: Set<string>;
   blockedPermissionPaneIds: Set<string>;
   paneStateSeqs: Map<string, string>;
@@ -454,6 +458,7 @@ export function makeHerdrTerminalActions(ctx: {
         requestId?: string;
         dedupeScope?: string;
         verifyLiveAgent?: boolean;
+        verifyPlainShell?: boolean;
         deviceId?: string | null;
         portKind?: "local" | "remote";
         spaceKey?: string | null;
@@ -462,7 +467,7 @@ export function makeHerdrTerminalActions(ctx: {
     ): Effect.Effect<TerminalInputResponse> {
       const auditActor = {
         deviceId: input.deviceId ?? null,
-        portKind: input.portKind ?? (input.verifyLiveAgent ? "remote" : "local"),
+        portKind: input.portKind ?? (input.verifyLiveAgent || input.verifyPlainShell ? "remote" : "local"),
         isPrivate: input.isPrivate ?? true,
       } as const;
       const auditSpaceKey = input.spaceKey ?? null;
@@ -506,11 +511,11 @@ export function makeHerdrTerminalActions(ctx: {
           if (!matchedPane) {
             return { ok: false, paneId, refused: true, error: `pane ${paneId} is not live` };
           }
-          if (
-            input.verifyLiveAgent &&
-            (matchedPane.agent === "shell" || matchedPane.agent === "unknown" || matchedPane.status === "stopped")
-          ) {
+          if (input.verifyLiveAgent && (isPlainShellPane(matchedPane) || matchedPane.status === "stopped")) {
             return { ok: false, paneId, refused: true, error: `pane ${paneId} is not a live agent process` };
+          }
+          if (input.verifyPlainShell && !isPlainShellPane(matchedPane)) {
+            return { ok: false, paneId, refused: true, error: notAShellError(paneId) };
           }
           const res: TerminalInputResponse = { ok: true, paneId };
           if (dedupeKey) store.setDedupe("terminal_input", dedupeKey, res);
@@ -528,13 +533,26 @@ export function makeHerdrTerminalActions(ctx: {
           return res;
         }
 
-        if (Date.now() - state.lastLiveSnapshotAt > MAX_SNAPSHOT_AGE_MS || !state.livePaneIds.has(paneId)) {
+        const isKnown =
+          (!input.verifyPlainShell && state.livePaneIds.has(paneId)) ||
+          (!input.verifyLiveAgent && state.shellPaneIds.has(paneId));
+        if (Date.now() - state.lastLiveSnapshotAt > MAX_SNAPSHOT_AGE_MS || !isKnown) {
           return {
             ok: false,
             paneId,
             refused: true,
             error: refusedPaneError(paneId, "pane"),
           };
+        }
+
+        if (input.verifyPlainShell) {
+          const isShell = yield* Effect.promise(() =>
+            backend.listAgents().then(
+              (agents) => isStillPlainShell(agents, paneId),
+              () => false
+            )
+          );
+          if (!isShell) return { ok: false, paneId, refused: true, error: notAShellError(paneId) };
         }
 
         if (input.verifyLiveAgent) {
