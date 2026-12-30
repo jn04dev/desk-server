@@ -152,10 +152,15 @@ export function createMasterFileIndexService(opts: {
   const limits: MasterFileScanLimits = { ...MASTER_FILE_DEFAULT_LIMITS, ...opts.limits };
   const policy = createMasterFilePolicy(opts.privatePathPatterns);
   const pinStore = createMasterFilePinStore(opts.stateDir);
+  const rootDirs = (source: MasterFileScanRoot["sourceRoot"]) =>
+    opts.roots.filter((r) => r.sourceRoot === source).map((r) => r.path);
   const registry = createProjectRegistry({
     file: opts.registryFile ?? (opts.stateDir && path.join(opts.stateDir, PROJECT_REGISTRY_FILE)),
     isSealed: policy.isSealed,
-    vaultDirs: [...new Set(opts.roots.filter((r) => r.sourceRoot === "vault").map((r) => path.dirname(r.path)))],
+    // A vault path starts with its root folder's own name.
+    vaultDirs: [...new Set(rootDirs("vault").map((dir) => path.dirname(dir)))],
+    scratchDirs: rootDirs("scratch"),
+    devDirs: rootDirs("dev"),
   });
 
   /** The last good scan. It lives only as long as this service, so never outlasts its roots and patterns. */

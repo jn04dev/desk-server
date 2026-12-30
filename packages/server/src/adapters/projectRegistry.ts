@@ -111,22 +111,21 @@ interface CompiledProject {
 
 export interface RegistrySeal {
   readonly isSealed: (candidate: string) => boolean;
-  /** The folders that `vaultPaths` start from, so that they are judged as the full paths the scan sees. */
+  /**
+   * The folders that `vaultPaths`, `scratchPatterns` and `devPatterns` start from, so that each is also judged
+   * as the full path the scan sees.
+   */
   readonly vaultDirs?: ReadonlyArray<string>;
+  readonly scratchDirs?: ReadonlyArray<string>;
+  readonly devDirs?: ReadonlyArray<string>;
 }
 
 /**
- * Every way a sealing pattern may expect to see a folder: as written, between slashes, and in full. A
- * pattern of a folder entry is tried as a literal name.
+ * Every way a sealing pattern may expect to see a name or a folder: as written, between slashes, and in full
+ * below each folder it can start from. A glob is tried as a literal name.
  */
-function folderForms(
-  vaultPaths: ReadonlyArray<ReadonlyArray<string>>,
-  patterns: ReadonlyArray<ReadonlyArray<string>>,
-  vaultDirs: ReadonlyArray<string>
-): ReadonlyArray<string> {
-  const vault = vaultPaths.map((segments) => segments.join("/"));
-  const full = vaultDirs.flatMap((dir) => vault.flatMap((rel) => [`${dir}/${rel}`, `${dir}/${rel}/`]));
-  return [...vault, ...full, ...[...vault, ...patterns.map((p) => p.join("/"))].map((rel) => `/${rel}/`)];
+function sealForms(text: string, dirs: ReadonlyArray<string> = []): ReadonlyArray<string> {
+  return [text, `/${text}/`, ...dirs.flatMap((dir) => [`${dir}/${text}`, `${dir}/${text}/`])];
 }
 
 /** Null for an entry that is malformed, or that names anything sealed. */
@@ -142,11 +141,16 @@ function compileProject(raw: unknown, seal: RegistrySeal): CompiledProject | nul
   const vaultPaths = segmentLists(entry.vaultPaths);
   const scratchPatterns = segmentLists(entry.scratchPatterns);
   const devPatterns = segmentLists(entry.devPatterns);
+  // A root that is private as a whole is never scanned, so it must not take every project's entry with it.
+  const open = (dirs: ReadonlyArray<string> = []) => dirs.filter((dir) => !seal.isSealed(`${dir}/`));
+  const devDirs = open(seal.devDirs).flatMap((dir) => [dir, ...[...DEV_SHELVES].map((shelf) => `${dir}/${shelf}`)]);
+  const below = (folders: ReadonlyArray<ReadonlyArray<string>>, dirs: ReadonlyArray<string>) =>
+    folders.flatMap((segments) => sealForms(segments.join("/"), dirs));
   const named = [
-    id,
-    name,
-    ...(linearProject ? [linearProject] : []),
-    ...folderForms(vaultPaths, [...scratchPatterns, ...devPatterns], seal.vaultDirs ?? []),
+    ...[id, name, linearProject ?? name].flatMap((text) => sealForms(text)),
+    ...below(vaultPaths, open(seal.vaultDirs)),
+    ...below(scratchPatterns, open(seal.scratchDirs)),
+    ...below(devPatterns, devDirs),
   ];
   if (named.some(seal.isSealed)) return null;
   return { summary: { id, name, linearProject }, vaultPaths, scratchPatterns, devPatterns };

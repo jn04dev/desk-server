@@ -147,6 +147,33 @@ describe("shared project registry", () => {
     const service = w.service({ privatePathPatterns: ["/client-x/", "/vault/06 Work Projects/client-y(/|$)"] });
     expect(service.registryProjects().map((p) => p.name)).toEqual(["Garden Shed"]);
   });
+
+  it("tests a project's own names as folder names, and its patterns below their roots", () => {
+    const w = makeWorld();
+    writeRegistry(path.join(w.stateDir, "projects.json"), {
+      projects: [
+        // Each of the three names the API shows, sealed by a pattern that needs a slash on both sides.
+        { id: "client-x", name: "Alpha" },
+        { id: "a", name: "Client-X" },
+        { id: "b", name: "Beta", linearProject: "client-x" },
+        // Sealed by patterns that name a folder below the scratch root or a Dev shelf.
+        { id: "s", name: "Gamma", scratchPatterns: ["client-s"] },
+        { id: "d", name: "Delta", devPatterns: ["client-d"] },
+        PROJECT,
+      ],
+    });
+    const service = w.service({
+      privatePathPatterns: ["/client-x/", "/scratch/client-s(/|$)", "/Dev/parked/client-d(/|$)"],
+    });
+    expect(service.registryProjects().map((p) => p.name)).toEqual(["Garden Shed"]);
+  });
+
+  it("still reads the other projects when a whole root is private", () => {
+    const w = makeWorld();
+    writeRegistry(path.join(w.stateDir, "projects.json"), { projects: [PROJECT] });
+    const service = w.service({ privatePathPatterns: ["/Dev/"] });
+    expect(service.registryProjects().map((p) => p.name)).toEqual(["Garden Shed"]);
+  });
 });
 
 describe("GET /api/projects", () => {
