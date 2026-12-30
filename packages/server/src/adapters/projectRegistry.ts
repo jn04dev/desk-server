@@ -109,8 +109,28 @@ interface CompiledProject {
   readonly devPatterns: ReadonlyArray<ReadonlyArray<string>>;
 }
 
+export interface RegistrySeal {
+  readonly isSealed: (candidate: string) => boolean;
+  /** The folders that `vaultPaths` start from, so that they are judged as the full paths the scan sees. */
+  readonly vaultDirs?: ReadonlyArray<string>;
+}
+
+/**
+ * Every way a sealing pattern may expect to see a folder: as written, between slashes, and in full. A
+ * pattern of a folder entry is tried as a literal name.
+ */
+function folderForms(
+  vaultPaths: ReadonlyArray<ReadonlyArray<string>>,
+  patterns: ReadonlyArray<ReadonlyArray<string>>,
+  vaultDirs: ReadonlyArray<string>
+): ReadonlyArray<string> {
+  const vault = vaultPaths.map((segments) => segments.join("/"));
+  const full = vaultDirs.flatMap((dir) => vault.flatMap((rel) => [`${dir}/${rel}`, `${dir}/${rel}/`]));
+  return [...vault, ...full, ...[...vault, ...patterns.map((p) => p.join("/"))].map((rel) => `/${rel}/`)];
+}
+
 /** Null for an entry that is malformed, or that names anything sealed. */
-function compileProject(raw: unknown, isSealed: (candidate: string) => boolean): CompiledProject | null {
+function compileProject(raw: unknown, seal: RegistrySeal): CompiledProject | null {
   const decoded = Schema.decodeUnknownEither(RegistryProject)(raw);
   if (decoded._tag === "Left") return null;
   const entry = decoded.right;
@@ -120,30 +140,28 @@ function compileProject(raw: unknown, isSealed: (candidate: string) => boolean):
   const linearProject = linear === null ? null : cleanText(linear, MAX_NAME_CHARS);
   if (!id || !name || (linear !== null && !linearProject)) return null;
   const vaultPaths = segmentLists(entry.vaultPaths);
-  const named = [id, name, ...(linearProject ? [linearProject] : []), ...vaultPaths.map((p) => p.join("/"))];
-  if (named.some(isSealed)) return null;
-  return {
-    summary: { id, name, linearProject },
-    vaultPaths,
-    scratchPatterns: segmentLists(entry.scratchPatterns),
-    devPatterns: segmentLists(entry.devPatterns),
-  };
+  const scratchPatterns = segmentLists(entry.scratchPatterns);
+  const devPatterns = segmentLists(entry.devPatterns);
+  const named = [
+    id,
+    name,
+    ...(linearProject ? [linearProject] : []),
+    ...folderForms(vaultPaths, [...scratchPatterns, ...devPatterns], seal.vaultDirs ?? []),
+  ];
+  if (named.some(seal.isSealed)) return null;
+  return { summary: { id, name, linearProject }, vaultPaths, scratchPatterns, devPatterns };
 }
 
-function compileRegistry(
-  file: ProjectRegistryFile,
-  stamp: string,
-  isSealed: (candidate: string) => boolean
-): LoadedRegistry {
+function compileRegistry(file: ProjectRegistryFile, stamp: string, seal: RegistrySeal): LoadedRegistry {
   const excluded = (file.excludePatterns ?? []).slice(0, MAX_PATTERNS).flatMap((raw) => {
     const segments = relativeSegments(raw);
-    return segments ? [{ segments, directoryOnly: String(raw).trim().endsWith("/") }] : [];
+    return segments ? [{ segments, directoryOnly: cleanText(raw, MAX_PATTERN_CHARS)!.endsWith("/") }] : [];
   });
 
   const projects: CompiledProject[] = [];
   const taken = new Set<string>();
   for (const raw of (file.projects ?? []).slice(0, MAX_PROJECTS)) {
-    const project = compileProject(raw, isSealed);
+    const project = compileProject(raw, seal);
     if (!project) continue;
     const keys = [`id:${fold(project.summary.id)}`, `name:${fold(project.summary.name)}`];
     if (keys.some((key) => taken.has(key))) continue;
@@ -176,7 +194,7 @@ function compileRegistry(
       ),
     projectFor: (root, segments) => {
       if (root.layout === "projects" || root.layout === "mgh") return byVaultPath([root.folder, ...segments]);
-      const shelved = root.layout === "dev" && DEV_SHELVES.has(segments[0] ?? "");
+      const shelved = root.layout === "dev" && DEV_SHELVES.has(fold(segments[0] ?? ""));
       const path = shelved ? segments.slice(1) : segments;
       const patternsOf = (p: CompiledProject) => (root.layout === "dev" ? p.devPatterns : p.scratchPatterns);
       return projects.find((p) => patternsOf(p).some((pattern) => matchesAt(pattern, path, 0)))?.summary.name ?? null;
@@ -188,10 +206,7 @@ function compileRegistry(
  * A missing file is an empty registry. A file that cannot be read or parsed leaves the last good rules in
  * place, so a half-saved edit does not regroup the whole File Map.
  */
-export function createProjectRegistry(opts: {
-  readonly file?: string;
-  readonly isSealed: (candidate: string) => boolean;
-}): ProjectRegistryApi {
+export function createProjectRegistry(opts: RegistrySeal & { readonly file?: string }): ProjectRegistryApi {
   let loaded = EMPTY_PROJECT_REGISTRY;
   let seen = "";
 
@@ -208,7 +223,7 @@ export function createProjectRegistry(opts: {
       const text = fs.readFileSync(opts.file, "utf8");
       seen = stamp; // parsed once; only a changed file is worth another try
       const file = Schema.decodeUnknownSync(ProjectRegistryFile)(JSON.parse(text));
-      loaded = compileRegistry(file, stamp, opts.isSealed);
+      loaded = compileRegistry(file, stamp, opts);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOENT") {

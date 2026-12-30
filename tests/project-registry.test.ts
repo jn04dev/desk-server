@@ -108,6 +108,15 @@ describe("shared project registry", () => {
     expect(loaded.projectFor({ layout: "projects", folder: "06 Work Projects" }, ["alpha", "a.md"])).toBeNull();
   });
 
+  it("reads a rule the same way once it is cleaned, and ignores case on the Dev shelves", () => {
+    const w = makeWorld();
+    writeRegistry(w.file, { excludePatterns: ["only-folders/\u202e"], projects: [PROJECT] });
+    const loaded = w.registry().current();
+    expect(loaded.excludes(["only-folders"], true)).toBe(true);
+    expect(loaded.excludes(["only-folders"], false)).toBe(false);
+    expect(loaded.projectFor({ layout: "dev", folder: "Dev" }, ["Parked", "shed-old", "a.md"])).toBe("Garden Shed");
+  });
+
   it("ignores a project that names anything sealed", () => {
     const w = makeWorld();
     writeRegistry(w.file, {
@@ -120,6 +129,23 @@ describe("shared project registry", () => {
       ],
     });
     expect(w.registry().current().projects.map((p) => p.name)).toEqual(["Garden Shed"]);
+  });
+
+  it("tests a project's folders as the scan would see them", () => {
+    const w = makeWorld();
+    writeRegistry(path.join(w.stateDir, "projects.json"), {
+      projects: [
+        // Sealed by a pattern that needs a slash on both sides.
+        { id: "x", name: "Client X", vaultPaths: ["06 Work Projects/client-x"] },
+        // Sealed by a pattern that names the vault folder itself.
+        { id: "y", name: "Client Y", vaultPaths: ["06 Work Projects/client-y"] },
+        { id: "h", name: "Wellness", scratchPatterns: ["Health"] },
+        { id: "d", name: "Wellness Drive", devPatterns: ["client-x"] },
+        PROJECT,
+      ],
+    });
+    const service = w.service({ privatePathPatterns: ["/client-x/", "/vault/06 Work Projects/client-y(/|$)"] });
+    expect(service.registryProjects().map((p) => p.name)).toEqual(["Garden Shed"]);
   });
 });
 

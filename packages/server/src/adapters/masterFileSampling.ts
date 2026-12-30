@@ -3,7 +3,7 @@
  * scratch run push every other project out, so projects take turns instead.
  */
 
-/** How many of its newest files a registry or Vault project has before a raw folder gets its second. */
+/** Turns a preferred project takes alone: it has its 5 newest before a raw folder gets its first. */
 const HEAD_START = 4;
 
 export interface SampleTraits {

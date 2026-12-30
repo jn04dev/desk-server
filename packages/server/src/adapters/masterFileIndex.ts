@@ -155,6 +155,7 @@ export function createMasterFileIndexService(opts: {
   const registry = createProjectRegistry({
     file: opts.registryFile ?? (opts.stateDir && path.join(opts.stateDir, PROJECT_REGISTRY_FILE)),
     isSealed: policy.isSealed,
+    vaultDirs: [...new Set(opts.roots.filter((r) => r.sourceRoot === "vault").map((r) => path.dirname(r.path)))],
   });
 
   /** The last good scan. It lives only as long as this service, so never outlasts its roots and patterns. */

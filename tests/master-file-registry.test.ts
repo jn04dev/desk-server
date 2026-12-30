@@ -80,7 +80,7 @@ describe("File Map with the project registry", () => {
   it("never lets a registry name unseal a file", async () => {
     const w = makeWorld();
     writeRegistry(w.registryFile, {
-      projects: [{ id: "n", name: "Numbers", scratchPatterns: ["tax-*"], vaultPaths: ["06 Work Projects/Health"] }],
+      projects: [{ id: "n", name: "Numbers", scratchPatterns: ["tax-*"] }],
     });
     // Sealed by the folder's project name ("tax"), not by its path.
     const sealed = w.write(path.join(w.scratch, "tax-wt", "a.md"));
@@ -151,7 +151,7 @@ describe("balanced default view", () => {
   it("gives every project a share, Vault and registered projects first, newest first inside each", async () => {
     const w = flooded();
     const res = await w.service().query({ limit: 12 });
-    // A Vault project has its 5 newest before a raw folder has its second.
+    // A Vault project has its 5 newest before a raw folder has its first.
     expect(perProject(res.items)).toEqual({ "tools": 6, bakery: 3, "busy-run": 2, side: 1 });
     expect(res.totalCount).toBe(57);
     expect(names(res.items).filter((n) => n.startsWith("tool-"))).toEqual(

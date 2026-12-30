@@ -42,7 +42,8 @@ project claims keeps the name of its folder.
 
 With no search and no project chosen, projects take turns instead of the newest files filling the whole list.
 Pinned files come first. Registry, Vault and pinned projects show their five newest before an unclaimed folder
-shows its second. Searching, or choosing a project, lists the newest first as before.
+shows its first; after that each takes one more per turn. Searching, or choosing a project, lists the newest
+first as before.
 
 ## Rules
 
