@@ -31,6 +31,7 @@ import {
   type NativeCliExecDeps,
   type VoiceConfig,
 } from "@desk-v2/server";
+import { removeStandInDir } from "./support/deskOverHerdr.js";
 
 const cleanupHandles: Array<() => Promise<void> | void> = [];
 
@@ -67,7 +68,10 @@ const statePath = ${JSON.stringify(opts.statePath)};
 fs.appendFileSync(logPath, JSON.stringify(args) + "\\n");
 
 const loadState = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
-const saveState = (s) => fs.writeFileSync(statePath, JSON.stringify(s));
+const saveState = (s) => {
+  fs.writeFileSync(statePath + ".stub", JSON.stringify(s));
+  fs.renameSync(statePath + ".stub", statePath);
+};
 
 if (args[0] === "api" && args[1] === "snapshot") {
   const st = loadState();
@@ -350,7 +354,7 @@ describe("Fix 1: Reliable Permission Confirmation (resolveOptionSelection + post
 
   it("verifies post-send state: unhighlighted digit + identical fingerprint sends ONE fallback enter, changed fingerprint skips fallback, and still-blocked keeps blockedPermissionPaneIds and returns 409", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-v2-perm-verify-"));
-    cleanupHandles.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    cleanupHandles.push(() => removeStandInDir(tmpDir));
 
     const logPath = path.join(tmpDir, "calls.jsonl");
     const statePath = path.join(tmpDir, "state.json");
@@ -369,7 +373,10 @@ describe("Fix 1: Reliable Permission Confirmation (resolveOptionSelection + post
 
     const runScenario = async (initialState: Record<string, unknown>) => {
       if (fs.existsSync(logPath)) fs.unlinkSync(logPath);
-      fs.writeFileSync(statePath, JSON.stringify(initialState));
+      // Swapped in whole: an earlier server's background refresh may still be reading. Half a file
+      // fails that read, and its server then refuses the pane (400) until another read succeeds.
+      fs.writeFileSync(`${statePath}.test`, JSON.stringify(initialState));
+      fs.renameSync(`${statePath}.test`, statePath);
       const store = createSqliteEventStore(":memory:");
       const cfg = await Effect.runPromise(loadConfig({ port: 0 }));
       const herdr = makeHerdrAdapter({

@@ -51,10 +51,20 @@ export async function until(check: () => boolean, timeoutMs = 3000): Promise<boo
   return check();
 }
 
+/**
+ * A stand-in `herdr` can outlive the servers and still log its call into `dir`, which fails a plain
+ * removal with ENOTEMPTY. Renaming first leaves latecomers no path to write to.
+ */
+export async function removeStandInDir(dir: string): Promise<void> {
+  if (!fs.existsSync(dir)) return;
+  fs.renameSync(dir, `${dir}.gone`);
+  await fs.promises.rm(`${dir}.gone`, { recursive: true, force: true, maxRetries: 3 });
+}
+
 /** Both listeners over the real Herdr adapter, wired as in index.ts, with a stand-in `herdr` that can fail. */
 export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; down?: boolean; spaceGroups?: SpaceGroupsConfig; backend?: SessionBackend; backendControl?: BackendControl } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-over-herdr-"));
-  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  cleanup.push(() => removeStandInDir(dir));
   const file = (name: string) => path.join(dir, name);
   const cwd = file("project");
   const sealed = file("health");
@@ -75,8 +85,9 @@ export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; d
       };
     });
     const pane = { pane_id: "w1A:p1", workspace_id: "w1A", agent: "claude", agent_status: o.status ?? "working" };
+    // Swapped in whole below, so that a read already running never sees half a fleet.
     fs.writeFileSync(
-      file("snap.json"),
+      file("snap.json.next"),
       JSON.stringify({
         result: {
           snapshot: {
@@ -88,6 +99,7 @@ export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; d
         },
       })
     );
+    fs.renameSync(file("snap.json.next"), file("snap.json"));
   };
   const key = spaceKey("ALPHA");
   const appendFeed = (id: string, text: string) =>
