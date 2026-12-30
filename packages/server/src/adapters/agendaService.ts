@@ -24,6 +24,7 @@ import {
   type AgendaViewOptions,
 } from "./agendaProjection.js";
 import { reconcileAgenda } from "./agendaReconcile.js";
+import { completeSpaceItems } from "./agendaSettle.js";
 import { createAgendaStore, type AgendaRow, type AgendaStoreApi } from "./agendaStore.js";
 import {
   AgendaInputError,
@@ -132,6 +133,11 @@ export interface AgendaServiceApi {
     caller: AgendaCaller
   ) => AgendaMutationResult;
   readonly reconcile: (req: AgendaReconcileRequest, ctx: AgendaLiveContext) => AgendaReconcileResult;
+  /**
+   * A Space was settled as finished: its untouched agent items are done. Returns how many changed.
+   * `lockedCtx` is given for a locked remote caller, and then no item hidden from them changes.
+   */
+  readonly completeForSpace: (workspaceId: string, lockedCtx?: AgendaLiveContext) => number;
   /** Desk 1.5.x bridge: today's objectives as legacy review-queue items. */
   readonly reviewQueueItems: (
     ctx: AgendaLiveContext,
@@ -616,6 +622,15 @@ export function createAgendaService(opts: {
         if (err instanceof AgendaInputError) return { ok: false, status: err.status, error: err.message };
         throw err;
       }
+    },
+    completeForSpace: (workspaceId, lockedCtx) => {
+      const view = lockedCtx && viewOf(lockedCtx);
+      // As the Agenda routes hide them: the item itself, or the objective above it.
+      const hidden = (row: AgendaRow): boolean => {
+        const parent = row.parentId ? store.get(row.parentId) : null;
+        return view !== undefined && (isRowLocal(row, view) || (parent !== null && isRowLocal(parent, view)));
+      };
+      return completeSpaceItems(store, workspaceId, now(), hidden);
     },
     reviewQueueItems: (ctx, rqOpts = {}) =>
       projectAgendaToReviewQueue(store.list(), viewOf(ctx), clock(), rqOpts.includeDismissed === true),

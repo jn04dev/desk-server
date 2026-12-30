@@ -21,6 +21,8 @@ A Space that was settled in the middle of a turn does not wake for the lines of 
 
 Settling asks for an outcome: `finished`, `paused` or `dropped`. It writes one entry, from the start of this stretch of work until now. A Space that comes back and is settled again on the same day extends its entry; on a later day it gets a new one. Waking a Space keeps its history.
 
+Settling as `finished` also marks the Space's [Agenda](AGENDA-V2.md) items `done`: those an agent owns, that no person edited or dismissed, and that are `open`, `in_progress` or `waiting`. An objective with a person's open sub-task stays open. A locked remote device that settles changes no item that is hidden from it. Waking the Space does not reopen them.
+
 ## Decision threads
 
 `DeskSnapshot.decisionThreads` has one thread for each open ask-jake decision:

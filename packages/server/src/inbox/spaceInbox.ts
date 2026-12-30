@@ -38,7 +38,13 @@ export interface SpaceInbox {
   readonly observe: (fleet: InboxFleet) => void;
   readonly getSummary: () => SpaceInboxSummary;
   /** Takes the Space out of the inbox and writes the calendar entry. Never touches its agent or terminal. */
-  readonly settle: (space: Space, outcome: SpaceOutcome, fleet: InboxFleet) => { readonly entry: CalendarEntry };
+  readonly settle: (
+    space: Space,
+    outcome: SpaceOutcome,
+    fleet: InboxFleet,
+    /** True for a locked remote caller. */
+    locked?: boolean
+  ) => { readonly entry: CalendarEntry };
   /** False when the Space was not settled. */
   readonly wake: (workspaceId: string) => boolean;
   readonly setPinned: (space: Space, pinned: boolean) => void;
@@ -58,6 +64,11 @@ export function createSpaceInbox(opts: {
   readonly clock?: () => number;
   /** The open agenda objective of a Space, for the jump from the calendar. */
   readonly findAgendaItem?: (space: Space) => string | null;
+  /**
+   * Runs after a Space was saved as finished; a failure here does not undo the settle. `lockedFleet` is
+   * given when a locked remote caller settled it, to tell what is hidden from them.
+   */
+  readonly onFinished?: (space: Space, lockedFleet?: InboxFleet) => void;
 }): SpaceInbox {
   const clock = opts.clock ?? Date.now;
   const rows = createDocStore(opts.db, "space_inbox", InboxRow);
@@ -146,7 +157,7 @@ export function createSpaceInbox(opts: {
       };
     },
 
-    settle(space, outcome, fleet) {
+    settle(space, outcome, fleet, locked = false) {
       const row = rowOf(space);
       const now = clock();
       const nowIso = new Date(now).toISOString();
@@ -165,7 +176,8 @@ export function createSpaceInbox(opts: {
         startAt: extended?.startAt ?? began,
         // Changing the outcome of a Space that is settled already is not more work on it.
         endAt: row.settled && extended ? extended.endAt : nowIso,
-        agendaItemId: opts.findAgendaItem?.(space) ?? null,
+        // A finished Space has no open objective left, so settling it again keeps the link it had.
+        agendaItemId: opts.findAgendaItem?.(space) ?? extended?.agendaItemId ?? null,
         local,
         updatedAt: nowIso,
       };
@@ -189,6 +201,13 @@ export function createSpaceInbox(opts: {
         throw err;
       }
       calendarChanged();
+      if (outcome === "finished") {
+        try {
+          opts.onFinished?.(space, locked ? fleet : undefined);
+        } catch (err) {
+          console.warn(`[desk-server] inbox: ${String(err)}`);
+        }
+      }
       return { entry };
     },
 

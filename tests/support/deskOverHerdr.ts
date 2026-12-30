@@ -24,6 +24,7 @@ import {
   makeVoiceService,
   spaceKey,
   startDecisionThreads,
+  type ApprovalService,
   type DeskServerHandle,
   type SessionBackend,
   type SpaceGroupsConfig,
@@ -62,7 +63,7 @@ export async function removeStandInDir(dir: string): Promise<void> {
 }
 
 /** Both listeners over the real Herdr adapter, wired as in index.ts, with a stand-in `herdr` that can fail. */
-export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; down?: boolean; spaceGroups?: SpaceGroupsConfig; backend?: SessionBackend; backendControl?: BackendControl } = {}) {
+export async function startDesk(cleanup: Cleanup, opts: { voice?: VoiceConfig; down?: boolean; spaceGroups?: SpaceGroupsConfig; backend?: SessionBackend; backendControl?: BackendControl; approvals?: ApprovalService } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-over-herdr-"));
   cleanup.push(() => removeStandInDir(dir));
   const file = (name: string) => path.join(dir, name);
@@ -151,7 +152,12 @@ esac
   const spaceState = createSpaceStateTracker({ store, stateDir: dir });
   const promptQueue = createPromptQueueService({ store, herdr, onDrained: () => void local.refreshSnapshot() });
   const attendance = createAttendance({ onChanged: () => local.publishQueues() });
-  const inbox = createSpaceInbox({ db: store.db ?? null });
+  const inbox = createSpaceInbox({
+    db: store.db ?? null,
+    findAgendaItem: ({ workspaceId }) =>
+      agenda.getSummary({ spaces: [] }).items.find((i) => i.kind === "objective" && i.spaceId === workspaceId)?.id ?? null,
+    onFinished: ({ workspaceId }, lockedFleet) => void agenda.completeForSpace(workspaceId, lockedFleet),
+  });
   const spaceGroups = createSpaceGroups({ db: store.db ?? null, config: opts.spaceGroups ?? { autoAssign: false, categories: [] } });
   // Demo: these folders are no repositories, and no test may start `gh`.
   const decisionThreads = startDecisionThreads({ cfg, herdr, store, demo: true, onChanged: () => local.publishQueues() });
@@ -165,7 +171,7 @@ esac
     herdr,
     askJake,
   });
-  const deps = { cfg, guard, store, herdr, askJake, rollover, voice, agenda, reviewQueue, attendance, inbox, spaceGroups, decisionThreads, fleetRefresh, spaceState, promptQueue, backendControl: opts.backendControl };
+  const deps = { cfg, guard, store, herdr, askJake, rollover, voice, agenda, reviewQueue, attendance, inbox, spaceGroups, decisionThreads, fleetRefresh, spaceState, promptQueue, backendControl: opts.backendControl, approvals: opts.approvals };
   local = createDeskServer(
     { ...deps, onSnapshot: (s) => remote.pushExternalSnapshot(s) },
     { portKind: "local", pollMs: 0, wsHeartbeatMs: 0 }

@@ -3,6 +3,7 @@ import path from "node:path";
 import type { MasterFileKind, MasterFileSourceRoot } from "@desk-v2/schema";
 import { compilePrivatePathPatterns, debugCatch, DEFAULT_PRIVATE_PATH_PATTERN_SOURCES } from "../privacy.js";
 import { isDenylistedPreviewPath } from "./filePreview.js";
+import { EMPTY_PROJECT_REGISTRY, type LoadedRegistry } from "./projectRegistry.js";
 
 /**
  * Metadata-only walk behind the Master File Index. It lists folders and reads `lstat`, never file contents,
@@ -94,7 +95,12 @@ export interface ScannedFile {
   readonly path: string;
   readonly relPath: string;
   readonly name: string;
+  /** The registry's name for the project that claims the file, else `folderProject`. */
   readonly project: string;
+  /** The project name its folders give it. Sealing and older project pins go by this one too. */
+  readonly folderProject: string;
+  /** True when a registry project claims the file. */
+  readonly claimed: boolean;
   readonly kind: MasterFileKind;
   readonly sizeBytes: number;
   readonly mtimeMs: number;
@@ -188,6 +194,23 @@ export function inferMasterFileProject(layout: MasterFileRootLayout, segments: R
   }
 }
 
+function projectNames(
+  root: MasterFileScanRoot,
+  segments: ReadonlyArray<string>,
+  registry: LoadedRegistry
+): Pick<ScannedFile, "project" | "folderProject" | "claimed"> {
+  const folderProject = inferMasterFileProject(root.layout, segments);
+  const claimedBy = registry.projectFor({ layout: root.layout, folder: path.basename(root.path) }, segments);
+  return { project: claimedBy ?? folderProject, folderProject, claimed: claimedBy !== null };
+}
+
+/** True when the registry excludes the file or any folder above it, below the root. */
+const isExcluded = (segments: ReadonlyArray<string>, registry: LoadedRegistry): boolean =>
+  segments.some((_, i) => registry.excludes(segments.slice(0, i + 1), i < segments.length - 1));
+
+const isSealedProject = (file: ScannedFile, policy: MasterFilePolicy): boolean =>
+  policy.isSealedName(file.project) || policy.isSealedName(file.folderProject);
+
 export async function resolveScanRoots(
   roots: ReadonlyArray<MasterFileScanRoot>,
   policy: MasterFilePolicy
@@ -210,7 +233,11 @@ export function isInsideRoot(target: string, root: string): boolean {
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
-async function readScannedFile(root: ResolvedScanRoot, absPath: string): Promise<ScannedFile | null> {
+async function readScannedFile(
+  root: ResolvedScanRoot,
+  absPath: string,
+  registry: LoadedRegistry
+): Promise<ScannedFile | null> {
   const name = path.basename(absPath);
   const kind = classifyMasterFile(name);
   if (!kind) return null;
@@ -221,7 +248,7 @@ async function readScannedFile(root: ResolvedScanRoot, absPath: string): Promise
     path: absPath,
     relPath,
     name,
-    project: inferMasterFileProject(root.layout, relPath.split(path.sep)),
+    ...projectNames(root, relPath.split(path.sep), registry),
     kind,
     sizeBytes: stat.size,
     mtimeMs: Math.round(stat.mtimeMs),
@@ -239,7 +266,8 @@ export type InspectedFile =
 export async function inspectMasterFile(
   rawPath: string,
   configuredRoots: ReadonlyArray<MasterFileScanRoot>,
-  policy: MasterFilePolicy
+  policy: MasterFilePolicy,
+  registry: LoadedRegistry = EMPTY_PROJECT_REGISTRY
 ): Promise<InspectedFile> {
   const sealed = { ok: false, status: 403, error: "Access to sensitive or private files is blocked." } as const;
   const outside = { ok: false, status: 403, error: "File is outside the indexed folders." } as const;
@@ -264,8 +292,8 @@ export async function inspectMasterFile(
   if (path.relative(root.realPath, realPath).split(path.sep).some(isHiddenName) || policy.isSealed(realPath)) {
     return sealed;
   }
-  const file = await readScannedFile(root, realPath).catch(() => null);
-  if (file && policy.isSealedName(file.project)) return sealed;
+  const file = await readScannedFile(root, realPath, registry).catch(() => null);
+  if (file && isSealedProject(file, policy)) return sealed;
   return file ? { ok: true, file } : { ok: false, status: 400, error: "This file type is not indexed." };
 }
 
@@ -281,7 +309,12 @@ interface PendingDir {
  */
 async function walkRoot(
   root: ResolvedScanRoot,
-  opts: { readonly cutoffMs: number; readonly maxDepth: number; readonly signal: AbortSignal },
+  opts: {
+    readonly cutoffMs: number;
+    readonly maxDepth: number;
+    readonly signal: AbortSignal;
+    readonly registry: LoadedRegistry;
+  },
   policy: MasterFilePolicy,
   found: ScannedFile[]
 ): Promise<boolean> {
@@ -304,6 +337,7 @@ async function walkRoot(
       if (opts.signal.aborted) return;
       if (isHiddenName(entry.name)) continue;
       const child = path.join(dir, entry.name);
+      if (opts.registry.excludes(path.relative(root.realPath, child).split(path.sep), entry.isDirectory())) continue;
       if (entry.isDirectory()) {
         if (depth >= opts.maxDepth || isSkippedDir(root.layout, dir, depth, entry.name) || policy.isSealed(child)) {
           continue;
@@ -312,7 +346,7 @@ async function walkRoot(
       } else if (entry.isFile()) {
         const kind = classifyMasterFile(entry.name);
         if (!kind || (logDump && kind === "markdown")) continue;
-        const scanned = await readScannedFile(root, child).catch(() => null); // gone since the listing
+        const scanned = await readScannedFile(root, child, opts.registry).catch(() => null); // gone since the listing
         if (scanned && !scanned.cloudOnly && scanned.mtimeMs >= opts.cutoffMs && !opts.signal.aborted) {
           found.push(scanned);
         }
@@ -362,7 +396,8 @@ export async function scanMasterFiles(
   limits: MasterFileScanLimits,
   policy: MasterFilePolicy,
   nowMs: number,
-  previous?: MasterFileScan
+  previous?: MasterFileScan,
+  registry: LoadedRegistry = EMPTY_PROJECT_REGISTRY
 ): Promise<MasterFileScan> {
   const roots = await resolveScanRoots(configuredRoots, policy);
   const cutoffMs = nowMs - limits.lookbackDays * DAY_MS;
@@ -379,15 +414,19 @@ export async function scanMasterFiles(
         }, limits.rootBudgetMs);
         timer.unref(); // a scan in progress must not hold up a shutdown
       });
-      const walk = walkRoot(root, { cutoffMs, maxDepth: limits.maxDepth, signal: abort.signal }, policy, found);
+      const walkOpts = { cutoffMs, maxDepth: limits.maxDepth, signal: abort.signal, registry };
+      const walk = walkRoot(root, walkOpts, policy, found);
       const complete = await Promise.race([walk, outOfTime]);
       clearTimeout(timer);
       if (complete) return found;
       partialRoots.push(root.path);
       const seen = new Set(found.map((file) => file.path));
-      const kept = (previous?.files ?? []).filter(
-        (file) => !seen.has(file.path) && file.mtimeMs >= cutoffMs && isInsideRoot(file.path, root.realPath)
-      );
+      // Kept files were named under the registry of that scan, so they are judged again under this one.
+      const kept = (previous?.files ?? []).flatMap((file) => {
+        if (seen.has(file.path) || file.mtimeMs < cutoffMs || !isInsideRoot(file.path, root.realPath)) return [];
+        const segments = path.relative(root.realPath, file.path).split(path.sep);
+        return isExcluded(segments, registry) ? [] : [{ ...file, ...projectNames(root, segments, registry) }];
+      });
       return found.concat(kept);
     })
   );
@@ -399,7 +438,7 @@ export async function scanMasterFiles(
   for (const file of ranked) {
     if (files.length >= limits.maxEntries) break;
     // Every listed file passes the full path policy here, whatever the walk already pruned.
-    if (!policy.isSealed(file.path) && !policy.isSealedName(file.project)) files.push(file);
+    if (!policy.isSealed(file.path) && !isSealedProject(file, policy)) files.push(file);
     checked++;
     if (checked % POLICY_CHECKS_PER_TURN === 0) await new Promise((resolve) => setImmediate(resolve));
   }

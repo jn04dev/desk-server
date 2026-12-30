@@ -48,18 +48,21 @@ export function registerInboxRoutes(
     }
   };
 
-  const changeSpace = (c: Context, run: (space: Space, snap: DeskSnapshot) => CalendarEntry | void) => {
+  const changeSpace = (
+    c: Context,
+    run: (space: Space, snap: DeskSnapshot, locked: boolean) => CalendarEntry | void
+  ) => {
     const caller = readCaller(c, ctx);
     const snap = getSnapshot();
     const found = findSpaceToChange(c.req.param("spaceKey"), snap, caller);
     if (!found.ok) return refuse(c, found.refusal);
-    return change(c, caller, () => run(found.space, snap));
+    return change(c, caller, () => run(found.space, snap, !caller.isUnlocked()));
   };
 
   app.post("/api/spaces/:spaceKey/settle", async (c) => {
     const body = await readBody(c, SettleSpaceRequest);
     if (!body.ok) return refuse(c, body.refusal);
-    return changeSpace(c, (space, snap) => inbox.settle(space, body.value.outcome, snap).entry);
+    return changeSpace(c, (space, snap, locked) => inbox.settle(space, body.value.outcome, snap, locked).entry);
   });
 
   app.post("/api/spaces/:spaceKey/wake", (c) =>

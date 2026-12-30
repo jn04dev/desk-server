@@ -1,18 +1,22 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type {
-  MasterFileEntry,
-  MasterFileIndexResponse,
-  MasterFileKind,
-  MasterFilePin,
-  MasterFilePinRequest,
-  MasterFileProject,
-  MasterFileRecencyBucket,
+import {
+  PROJECT_REGISTRY_FILE,
+  type MasterFileEntry,
+  type MasterFileIndexResponse,
+  type MasterFileKind,
+  type MasterFilePin,
+  type MasterFilePinRequest,
+  type MasterFileProject,
+  type MasterFileRecencyBucket,
+  type ProjectSummary,
 } from "@desk-v2/schema";
 import { debugCatch, refuseControlChars, stripBidi } from "../privacy.js";
 import { classifyPreviewFile, maxBytesForPreviewMime } from "./filePreview.js";
 import { createMasterFilePinStore, masterFilePinId, type PinWriteResult } from "./masterFilePins.js";
+import { sampleByProject } from "./masterFileSampling.js";
+import { createProjectRegistry } from "./projectRegistry.js";
 import {
   createMasterFilePolicy,
   inspectMasterFile,
@@ -26,6 +30,7 @@ import {
 } from "./masterFileScan.js";
 
 export {
+  createMasterFilePolicy,
   defaultMasterFileRoots,
   inferMasterFileProject,
   type MasterFileRootLayout,
@@ -71,6 +76,8 @@ export interface MasterFileIndexApi {
   readonly query: (query?: MasterFileIndexQuery) => Promise<MasterFileIndexResponse>;
   readonly addPin: (request: MasterFilePinRequest) => Promise<MasterFilePinResult>;
   readonly removePin: (id: string) => Promise<MasterFilePinResult>;
+  /** The projects of the shared registry, as it is on disk now. */
+  readonly registryProjects: () => ReadonlyArray<ProjectSummary>;
 }
 
 /** A scan with the pins applied, ready to filter. */
@@ -78,7 +85,14 @@ interface IndexView {
   readonly scan: MasterFileScan;
   readonly storedPins: ReadonlyArray<MasterFilePin>;
   readonly pins: ReadonlyArray<MasterFilePin>;
-  readonly rows: ReadonlyArray<{ readonly entry: MasterFileEntry; readonly searchText: string }>;
+  readonly rows: ReadonlyArray<{
+    readonly entry: MasterFileEntry;
+    readonly searchText: string;
+    /** Lower case, as the `project` filter compares it. */
+    readonly folderProject: string;
+    /** A registry, Vault or pinned project rather than a folder that happened to hold files. */
+    readonly preferred: boolean;
+  }>;
   readonly projects: ReadonlyArray<MasterFileProject>;
 }
 
@@ -121,6 +135,8 @@ function summarizeProjects(
 export function createMasterFileIndexService(opts: {
   readonly roots: ReadonlyArray<MasterFileScanRoot>;
   readonly stateDir?: string;
+  /** The shared project registry; `projects.json` in `stateDir` unless a test says otherwise. */
+  readonly registryFile?: string;
   /** `privacy.previewRoots`: the folders `POST /api/files/resolve` can open files from. */
   readonly previewRoots?: ReadonlyArray<string>;
   readonly privatePathPatterns?: ReadonlyArray<string>;
@@ -136,18 +152,32 @@ export function createMasterFileIndexService(opts: {
   const limits: MasterFileScanLimits = { ...MASTER_FILE_DEFAULT_LIMITS, ...opts.limits };
   const policy = createMasterFilePolicy(opts.privatePathPatterns);
   const pinStore = createMasterFilePinStore(opts.stateDir);
+  const rootDirs = (source: MasterFileScanRoot["sourceRoot"]) =>
+    opts.roots.filter((r) => r.sourceRoot === source).map((r) => r.path);
+  const registry = createProjectRegistry({
+    file: opts.registryFile ?? (opts.stateDir && path.join(opts.stateDir, PROJECT_REGISTRY_FILE)),
+    isSealed: policy.isSealed,
+    // A vault path starts with its root folder's own name.
+    vaultDirs: [...new Set(rootDirs("vault").map((dir) => path.dirname(dir)))],
+    scratchDirs: rootDirs("scratch"),
+    devDirs: rootDirs("dev"),
+  });
 
   /** The last good scan. It lives only as long as this service, so never outlasts its roots and patterns. */
   let lastScan: MasterFileScan | null = null;
+  /** The registry that `lastScan` was made under. */
+  let lastStamp = "";
   let runningScan: Promise<MasterFileScan> | null = null;
   let cachedView: IndexView | null = null;
 
   /** The one scan in progress, starting it if there is none. */
   const startScan = (): Promise<MasterFileScan> => {
     if (runningScan) return runningScan;
-    runningScan = scanDisk(opts.roots, limits, policy, clock(), lastScan ?? undefined)
+    const rules = registry.current();
+    runningScan = scanDisk(opts.roots, limits, policy, clock(), lastScan ?? undefined, rules)
       .then(async (scan) => {
         await buildView(scan); // ready before it replaces the old one, so no caller waits for it
+        lastStamp = rules.stamp;
         return (lastScan = scan);
       })
       .finally(() => {
@@ -162,11 +192,19 @@ export function createMasterFileIndexService(opts: {
     return runningScan;
   };
 
-  /** Only the first scan and `refresh` make a caller wait. An expired scan is served while a new one runs. */
+  /**
+   * Only the first scan, `refresh` and an edited registry make a caller wait. An expired scan is served
+   * while a new one runs.
+   */
   const getScan = async (refresh: boolean): Promise<MasterFileScan> => {
     const last = lastScan;
     if (!last) return startScan();
-    if (refresh) return startScan().catch(() => last);
+    if (refresh || registry.current().stamp !== lastStamp) {
+      // A scan that was already running may have begun under the old registry: then one more.
+      return startScan()
+        .then((scan) => (registry.current().stamp === lastStamp ? scan : startScan()))
+        .catch(() => last);
+    }
     const ttlMs = last.partialRoots.length > 0 ? Math.min(cacheTtlMs, PARTIAL_SCAN_TTL_MS) : cacheTtlMs;
     if (clock() - last.generatedAt >= ttlMs) void startScan();
     return last;
@@ -201,7 +239,7 @@ export function createMasterFileIndexService(opts: {
       [...pinnedFiles]
         .filter((target) => !scanned.has(target))
         .map(async (target) => {
-          const inspected = await inspectMasterFile(target, opts.roots, policy);
+          const inspected = await inspectMasterFile(target, opts.roots, policy, registry.current());
           return inspected.ok && inspected.file.path === target ? inspected.file : null;
         })
     );
@@ -220,9 +258,10 @@ export function createMasterFileIndexService(opts: {
     const rows = [...scan.files, ...unscannedPins.filter((file) => file !== null)]
       .map((file) => {
         const filePinned = pinnedFiles.has(file.path);
+        const folderProject = file.folderProject.toLowerCase();
         const pinKind = filePinned
           ? ("file" as const)
-          : pinnedProjects.has(file.project.toLowerCase())
+          : pinnedProjects.has(file.project.toLowerCase()) || pinnedProjects.has(folderProject)
             ? ("project" as const)
             : undefined;
         const entry: MasterFileEntry = {
@@ -239,7 +278,12 @@ export function createMasterFileIndexService(opts: {
           sourceRoot: file.sourceRoot,
           previewable: isPreviewable(file),
         };
-        return { entry, searchText: foldText(`${file.project}\n${file.kind}\n${file.relPath}`) };
+        return {
+          entry,
+          searchText: foldText(`${file.project}\n${file.kind}\n${file.relPath}`),
+          folderProject,
+          preferred: file.claimed || file.sourceRoot === "vault" || pinKind === "project",
+        };
       })
       .sort(
         (a, b) =>
@@ -257,19 +301,29 @@ export function createMasterFileIndexService(opts: {
     const words = foldText(request.q ?? "").split(/\s+/).filter(Boolean);
     const project = request.project?.trim().toLowerCase();
     const matches = view.rows.filter(
-      ({ entry, searchText }) =>
-        (!project || entry.project.toLowerCase() === project) &&
+      ({ entry, searchText, folderProject }) =>
+        (!project || entry.project.toLowerCase() === project || folderProject === project) &&
         (!request.kind || entry.kind === request.kind) &&
         (!request.bucket || (request.bucket === "pinned" ? entry.pinned : entry.bucket === request.bucket)) &&
         words.every((word) => searchText.includes(word))
     );
+    const limit = request.limit ?? MASTER_FILE_DEFAULT_LIMIT;
+    // Somebody who names a project or searches gets the newest; the plain view gives every project a turn.
+    const shown =
+      project || words.length > 0
+        ? matches.slice(0, limit)
+        : sampleByProject(matches, limit, ({ entry, preferred }) => ({
+            filePinned: entry.bucket === "pinned",
+            group: entry.project.toLowerCase(),
+            preferred,
+          }));
     return {
       ok: true,
       generatedAt: scan.generatedAt,
       totalCount: matches.length,
       projects: view.projects,
       pins: view.pins,
-      items: matches.slice(0, request.limit ?? MASTER_FILE_DEFAULT_LIMIT).map(({ entry }) => entry),
+      items: shown.map(({ entry }) => entry),
       rootsScanned: scan.roots.map((root) => root.path),
       devDriveMounted: scan.roots.some((root) => root.sourceRoot === "dev"),
       ...(scan.omittedCount > 0 ? { omittedCount: scan.omittedCount } : {}),
@@ -294,7 +348,7 @@ export function createMasterFileIndexService(opts: {
     let target: string;
     let defaultLabel: string;
     if (request.targetType === "file") {
-      const inspected = await inspectMasterFile(request.target, opts.roots, policy);
+      const inspected = await inspectMasterFile(request.target, opts.roots, policy, registry.current());
       if (!inspected.ok) return inspected;
       target = inspected.file.path;
       defaultLabel = inspected.file.name;
@@ -334,5 +388,7 @@ export function createMasterFileIndexService(opts: {
       () => undefined // logged by `startScan`; the next query tries again
     );
 
-  return { warm, query, addPin, removePin };
+  const registryProjects = (): ReadonlyArray<ProjectSummary> => registry.current().projects;
+
+  return { warm, query, addPin, removePin, registryProjects };
 }
