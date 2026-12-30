@@ -12,7 +12,11 @@ import { isDenylistedPreviewPath } from "./filePreview.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const RECENT_MS = 7 * DAY_MS;
-const DIR_CONCURRENCY = 32;
+/**
+ * Folders one root reads at once, each with at most one file call in flight. Node runs file calls on four
+ * threads shared by the whole server, so a root takes few: a slow disk must not starve the others.
+ */
+const DIRS_PER_ROOT = 2;
 const POLICY_CHECKS_PER_TURN = 250;
 
 const SKIPPED_DIRS: ReadonlySet<string> = new Set([
@@ -22,6 +26,24 @@ const SKIPPED_DIRS: ReadonlySet<string> = new Set([
   "venv",
   "__pycache__",
 ]); // Dot folders (.git, .next, .build, .venv, .cache, token stores) are all skipped by `isHiddenName`.
+
+/**
+ * Folders of notes that tools write about their own runs, thousands at a time. Their markdown is not listed,
+ * at any depth below; a report, PDF, deck, sheet or image in them still is.
+ */
+const LOG_DUMP_DIRS: ReadonlySet<string> = new Set(["checkpoint-history", "ctx"]);
+
+const DEV_SHELVES: ReadonlySet<string> = new Set(["archive", "parked"]);
+/** Shelved transcripts, agent histories and proof logs on the Dev drive: many folders, no deliverables. */
+const DEV_LOG_ARCHIVE = /^(?:claude-transcripts|claude-projects-remote|codex-sessions|agent-history|verify-evidence)(?:-|$)/;
+
+/** `name` is a folder inside `parent`, which is `depth` levels down (the root is 1). */
+function isSkippedDir(layout: MasterFileRootLayout, parent: string, depth: number, name: string): boolean {
+  if (SKIPPED_DIRS.has(name)) return true;
+  if (layout !== "dev") return false;
+  if (depth === 1) return name === "cache";
+  return depth === 2 && DEV_SHELVES.has(path.basename(parent)) && DEV_LOG_ARCHIVE.test(name);
+}
 
 /** Keynote `.key` is absent on purpose: privacy.ts seals every `*.key` as a private key file. */
 const KIND_BY_EXT: Readonly<Record<string, MasterFileKind>> = {
@@ -247,53 +269,64 @@ export async function inspectMasterFile(
   return file ? { ok: true, file } : { ok: false, status: 400, error: "This file type is not indexed." };
 }
 
-/** Adds the indexable files below `root` to `found` until done or `signal` aborts. */
+interface PendingDir {
+  readonly dir: string;
+  readonly depth: number;
+  readonly logDump: boolean;
+}
+
+/**
+ * Adds the indexable files below `root` to `found` until done or `signal` aborts.
+ * False if the root folder itself could not be listed.
+ */
 async function walkRoot(
   root: ResolvedScanRoot,
   opts: { readonly cutoffMs: number; readonly maxDepth: number; readonly signal: AbortSignal },
   policy: MasterFilePolicy,
   found: ScannedFile[]
-): Promise<void> {
-  let queue: Array<{ readonly dir: string; readonly depth: number }> = [{ dir: root.realPath, depth: 1 }];
+): Promise<boolean> {
+  const queue: PendingDir[] = [{ dir: root.realPath, depth: 1, logDump: false }];
+  let listedRoot = true;
 
-  const visit = async (dir: string, depth: number) => {
+  const visit = async ({ dir, depth, logDump }: PendingDir) => {
     let entries: fs.Dirent[];
     try {
       entries = await fs.promises.readdir(dir, { withFileTypes: true });
     } catch (err) {
       debugCatch("masterFileScan.readdir", err);
+      if (depth === 1) listedRoot = false;
       return;
     }
     // A git checkout stamps every file with the checkout time, so its repo docs would pose as recent work.
     if (depth > 1 && entries.some((entry) => entry.name === ".git")) return;
-    const files: string[] = [];
     // Dirent types come from the folder itself, so a symlink is neither a directory nor a file here.
     for (const entry of entries) {
+      if (opts.signal.aborted) return;
       if (isHiddenName(entry.name)) continue;
       const child = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        const devCache = root.layout === "dev" && depth === 1 && entry.name === "cache";
-        if (depth >= opts.maxDepth || devCache || SKIPPED_DIRS.has(entry.name) || policy.isSealed(child)) continue;
-        queue.push({ dir: child, depth: depth + 1 });
-      } else if (entry.isFile() && classifyMasterFile(entry.name)) {
-        files.push(child);
-      }
-    }
-    await Promise.all(
-      files.map(async (file) => {
-        const scanned = await readScannedFile(root, file).catch(() => null); // gone since the listing
+        if (depth >= opts.maxDepth || isSkippedDir(root.layout, dir, depth, entry.name) || policy.isSealed(child)) {
+          continue;
+        }
+        queue.push({ dir: child, depth: depth + 1, logDump: logDump || LOG_DUMP_DIRS.has(entry.name) });
+      } else if (entry.isFile()) {
+        const kind = classifyMasterFile(entry.name);
+        if (!kind || (logDump && kind === "markdown")) continue;
+        const scanned = await readScannedFile(root, child).catch(() => null); // gone since the listing
         if (scanned && !scanned.cloudOnly && scanned.mtimeMs >= opts.cutoffMs && !opts.signal.aborted) {
           found.push(scanned);
         }
-      })
-    );
+      }
+    }
   };
 
-  while (queue.length > 0 && !opts.signal.aborted) {
-    const batch = queue.slice(0, DIR_CONCURRENCY);
-    queue = queue.slice(DIR_CONCURRENCY);
-    await Promise.all(batch.map(({ dir, depth }) => visit(dir, depth)));
+  let head = 0;
+  while (head < queue.length && !opts.signal.aborted) {
+    const batch = queue.slice(head, head + DIRS_PER_ROOT);
+    head += batch.length; // not DIRS_PER_ROOT: a short batch is followed by the folders it finds
+    await Promise.all(batch.map(visit));
   }
+  return listedRoot;
 }
 
 /**
@@ -320,11 +353,16 @@ function rankForCap(files: ReadonlyArray<ScannedFile>, nowMs: number): ReadonlyA
   return [recent, ...rounds].flat();
 }
 
+/**
+ * A root that runs out of time, or cannot be listed, is named in `partialRoots` and keeps the files
+ * `previous` had for it, so a slow disk does not empty the index. A root that is gone keeps nothing.
+ */
 export async function scanMasterFiles(
   configuredRoots: ReadonlyArray<MasterFileScanRoot>,
   limits: MasterFileScanLimits,
   policy: MasterFilePolicy,
-  nowMs: number
+  nowMs: number,
+  previous?: MasterFileScan
 ): Promise<MasterFileScan> {
   const roots = await resolveScanRoots(configuredRoots, policy);
   const cutoffMs = nowMs - limits.lookbackDays * DAY_MS;
@@ -334,17 +372,23 @@ export async function scanMasterFiles(
       const found: ScannedFile[] = [];
       const abort = new AbortController();
       let timer: NodeJS.Timeout | undefined;
-      const outOfTime = new Promise<void>((resolve) => {
+      const outOfTime = new Promise<false>((resolve) => {
         timer = setTimeout(() => {
           abort.abort();
-          partialRoots.push(root.path);
-          resolve();
+          resolve(false);
         }, limits.rootBudgetMs);
+        timer.unref(); // a scan in progress must not hold up a shutdown
       });
       const walk = walkRoot(root, { cutoffMs, maxDepth: limits.maxDepth, signal: abort.signal }, policy, found);
-      await Promise.race([walk, outOfTime]);
+      const complete = await Promise.race([walk, outOfTime]);
       clearTimeout(timer);
-      return found;
+      if (complete) return found;
+      partialRoots.push(root.path);
+      const seen = new Set(found.map((file) => file.path));
+      const kept = (previous?.files ?? []).filter(
+        (file) => !seen.has(file.path) && file.mtimeMs >= cutoffMs && isInsideRoot(file.path, root.realPath)
+      );
+      return found.concat(kept);
     })
   );
 
