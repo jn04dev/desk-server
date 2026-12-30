@@ -377,6 +377,7 @@ export async function scanMasterFiles(
           abort.abort();
           resolve(false);
         }, limits.rootBudgetMs);
+        timer.unref(); // a scan in progress must not hold up a shutdown
       });
       const walk = walkRoot(root, { cutoffMs, maxDepth: limits.maxDepth, signal: abort.signal }, policy, found);
       const complete = await Promise.race([walk, outOfTime]);

@@ -153,9 +153,10 @@ export function createMasterFileIndexService(opts: {
       .finally(() => {
         runningScan = null;
       });
-    runningScan.catch((err: NodeJS.ErrnoException) => {
-      // The code only: a message can carry a path.
-      console.warn(`[desk-server] File index scan failed (${err.code ?? err.name}).`);
+    runningScan.catch((err: unknown) => {
+      // The code or class only: a message can carry a path.
+      const reason = err instanceof Error ? ((err as NodeJS.ErrnoException).code ?? err.name) : typeof err;
+      console.warn(`[desk-server] File index scan failed (${reason}).`);
       debugCatch("masterFileIndex.scan", err);
     });
     return runningScan;
