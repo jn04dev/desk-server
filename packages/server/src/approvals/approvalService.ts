@@ -11,6 +11,7 @@ import {
 import { isHookHintPrivate, redactShellCommandSecrets, type PendingHookApprovalHint } from "../adapters/hookApprovals.js";
 import type { PrivacyPathPolicy } from "../privacy.js";
 import { isFinished, QUEUE_FULL, type ApprovalStore, type StoredApproval } from "./approvalStore.js";
+import { createClosedSpaceWatch } from "./closedSpaces.js";
 import type { CommandRunner, RunResult } from "./commandRunner.js";
 import { describeCommand } from "./describeCommand.js";
 import { gitPrint, readGitState } from "./gitState.js";
@@ -82,8 +83,13 @@ export interface ApprovalService {
   readonly notify: (id: string, text: string) => void;
   /** Drops an entry that a newer one replaces. False, and nothing happens, when somebody has just approved it. */
   readonly discard: (id: string) => boolean;
-  /** Called on every good Herdr read: sends waiting messages and refreshes the drift warnings. */
+  /**
+   * Called on every good Herdr read: sends waiting messages, dismisses what a closed Space left behind and
+   * refreshes the drift warnings.
+   */
   readonly observe: (spaces: ReadonlyArray<Space>) => void;
+  /** Called when a Herdr read failed. */
+  readonly interrupted: () => void;
   readonly close: () => Promise<void>;
 }
 
@@ -144,8 +150,9 @@ export function createApprovalService(opts: {
   const folderTail = new Map<string, Promise<void>>();
   let closing = false;
   let driftCheckedAt = 0;
+  const closedSpaces = createClosedSpaceWatch(clock);
 
-  const save = (id: string, patch: Partial<Omit<StoredApproval, "id">>): DeferredApproval => {
+  const save =(id: string, patch: Partial<Omit<StoredApproval, "id">>): DeferredApproval => {
     const saved = toPublic(store.update(id, { updatedAt: clock(), ...patch }));
     opts.onChanged();
     return saved;
@@ -397,6 +404,19 @@ export function createApprovalService(opts: {
     }
   };
 
+  /** Nobody is left to hear the outcome, so these leave the queue. An approved one still runs. */
+  const dismissClosed = (spaces: ReadonlyArray<Space>): void => {
+    const waiting = store.list().filter((a) => a.status === "pending" && !a.arming && !claimed.has(a.id));
+    for (const id of closedSpaces.gone(waiting, spaces)) {
+      try {
+        const item = save(id, { status: "dismissed", finishedAt: clock(), note: "Space closed", notice: null });
+        opts.audit(`${id} dismissed: Space closed`, item);
+      } catch (err) {
+        console.warn(`[desk-server] approvals: ${String(err)}`); // the next read tries again
+      }
+    }
+  };
+
   return {
     getSummary() {
       const all = store.list().filter((a) => !a.arming);
@@ -509,10 +529,13 @@ export function createApprovalService(opts: {
 
     observe(spaces) {
       notices.observe(spaces);
+      dismissClosed(spaces);
       if (clock() - driftCheckedAt < DRIFT_REFRESH_MS) return;
       driftCheckedAt = clock();
       void refreshDrift().catch((err) => console.warn(`[desk-server] approvals: ${String(err)}`));
     },
+
+    interrupted: closedSpaces.reset,
 
     async close() {
       closing = true;

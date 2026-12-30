@@ -92,6 +92,7 @@ export function createSnapshotBuilder(
   };
 
   const build = ({ startedAtMs, decisions, voice, herdr }: FleetRead, last: DeskSnapshot): DeskSnapshot => {
+    if (!herdr.online) deps.approvals?.interrupted();
     if (herdr.keepLastGood && last.spaces.length > 0) {
       const held = holdLastGoodSpaces(last, {
         herdrError: herdr.error,

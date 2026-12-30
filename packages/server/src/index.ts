@@ -93,6 +93,7 @@ export * from "./adapters/herdrAgentInfo.js";
 export * from "./adapters/promptQueue.js";
 export * from "./adapters/quotaBurn.js";
 export * from "./adapters/masterFileIndex.js";
+export * from "./adapters/projectRegistry.js";
 export * from "./adapters/reviewQueue.js";
 export * from "./adapters/agendaStore.js";
 export * from "./adapters/agendaService.js";
@@ -377,6 +378,7 @@ async function runOnBackend(
     db: store.db ?? null,
     findAgendaItem: ({ workspaceId }) =>
       agenda.getSummary({ spaces: [] }).items.find((i) => i.kind === "objective" && i.spaceId === workspaceId)?.id ?? null,
+    onFinished: ({ workspaceId }, lockedFleet) => void agenda.completeForSpace(workspaceId, lockedFleet),
   });
   const spaceGroups = createSpaceGroups({
     db: store.db ?? null,

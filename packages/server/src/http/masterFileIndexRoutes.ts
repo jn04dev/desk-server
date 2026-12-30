@@ -5,6 +5,7 @@ import {
   MasterFileKind,
   MasterFilePinRequest,
   MasterFileRecencyBucket,
+  type ProjectsResponse,
 } from "@desk-v2/schema";
 import {
   MASTER_FILE_DEFAULT_LIMIT,
@@ -69,6 +70,13 @@ export function registerMasterFileIndexRoutes(
     c.header("X-Content-Type-Options", "nosniff");
     c.header("Referrer-Policy", "no-referrer");
   };
+
+  // Names only, never a path or a pattern, so a paired device may read it without unlocking local access.
+  app.get("/api/projects", (c) => {
+    setPrivateHeaders(c);
+    const response: ProjectsResponse = { ok: true, version: 1, projects: masterFileIndex.registryProjects() };
+    return c.json(response);
+  });
 
   app.get("/api/files/index", async (c) => {
     setPrivateHeaders(c);

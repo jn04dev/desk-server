@@ -32,6 +32,10 @@ In this order: caller still allowed, built-in hard-deny rules, guard script, fol
 - **Exactly as asked.** The stored command runs unchanged through `zsh -c`, in its folder, with a small environment and no input. The shell reads no startup files such as `.zprofile`, so programs are found through the `PATH` that the server was started with. Commands in one folder run one after the other. When a command ends, whatever it left in the background is stopped, so do not queue something that must keep running, such as a dev server.
 - **Not runnable.** A command that held a secret, or was too long for its hint (2048 characters), is shown but cannot run from Desk (`replayable: false`).
 
+## When the Space closes
+
+A `pending` item whose Space is gone is dismissed with the note `Space closed`, so it does not wait forever. This includes commands that were queued ahead of time. The Space is found by its workspace id, or by its label when no id was stored; an item that never had a known Space is left alone. It has to be missing from at least two good Herdr reads that are more than 60 seconds apart. A failed read starts the count again, and a read with no Space at all counts for nothing. `stale`, approved and finished items are not touched.
+
 ## What a person reads
 
 Desk writes `title` and `plainSummary` from the command itself, never from what the agent says. It puts only plain words joined by `&&` into a sentence. For anything else the summary says to read the exact command. `category: "production"` marks pushes, merges, deploys, publishes and database tools, so the row can warn about them. It is a label, not a permission.
