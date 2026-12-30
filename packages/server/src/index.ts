@@ -49,6 +49,7 @@ import {
   loadConfig,
   type DeskConfig,
 } from "./config.js";
+import { saveRequireBiometricForRemoteShell } from "./configPersistence.js";
 import { buildDemoFixture } from "./fixtures.js";
 import { createHardwareAuthController } from "./security/cryptoAuth.js";
 import { createDeskV1DeviceLookup, makeSecurityGuard } from "./security/guard.js";
@@ -270,6 +271,9 @@ async function runOnBackend(
   });
   const securitySettings = createSecuritySettingsController({
     initialMode: cfg.security?.localLockMode ?? DEFAULT_LOCAL_LOCK_MODE,
+    requireBiometricForRemoteShell: cfg.security?.requireBiometricForRemoteShell,
+    // The demo shares the state folder with the real server and must not change its settings.
+    save: useDemo ? undefined : (value) => saveRequireBiometricForRemoteShell(cfg.stateDir, value),
   });
   const deviceLookup = createDeskV1DeviceLookup(cfg.deskV1StateDir, {
     lookupByRawKey: (rawKey) => store.lookupByRawKey(rawKey),

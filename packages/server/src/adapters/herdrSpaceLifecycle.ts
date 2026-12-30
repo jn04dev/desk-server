@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { Effect } from "effect";
-import type { AgentChoicesResponse, AgentCli } from "@desk-v2/schema";
+import type { AgentChoicesResponse, AgentCli, SpaceMode } from "@desk-v2/schema";
 import {
   createAgentDiscovery,
   DEFAULT_AGY_MODEL,
@@ -45,6 +45,8 @@ export interface SpaceLifecycleResult {
   readonly error?: string;
   /** The agent Desk started in a new Space. */
   readonly agent?: AgentCli;
+  /** Set for a new Space that is a plain terminal. */
+  readonly mode?: "shell";
   /** The new Space is there, but the user has to do something in it first. `output` says what. */
   readonly needsAttention?: boolean;
 }
@@ -56,6 +58,8 @@ export interface CreateSpaceInput {
   readonly model?: string;
   /** Without one, the model decides, and otherwise what is installed. */
   readonly agent?: AgentCli;
+  /** "shell" starts no agent: `model` and `agent` do not count then, and there is nobody to read a `brief`. */
+  readonly mode?: SpaceMode;
   readonly remotePort?: boolean;
   readonly deviceId?: string | null;
   readonly portKind?: "local" | "remote";
@@ -120,6 +124,17 @@ export function makeHerdrSpaceLifecycle(ctx: {
     };
   }
 
+  /** Leaves the new Space as Herdr made it, a login shell in its folder, and only names the tab. */
+  async function keepShell(
+    space: { readonly workspaceId: string; readonly tabId: string | null; readonly paneId: string | null },
+    tabLabel: string
+  ): Promise<Pick<SpaceLifecycleResult, "output" | "mode"> & { readonly paneId: string | null }> {
+    if (space.tabId) {
+      await backend.renameTab(space.tabId, tabLabel).catch((err) => debugCatch("herdrSpaceLifecycle.renameTab", err));
+    }
+    return { paneId: space.paneId, mode: "shell", output: `shell ready in ${space.paneId ?? space.workspaceId}` };
+  }
+
   return {
     listAgentChoices: async (): Promise<AgentChoicesResponse> =>
       toAgentChoices(isFixture ? DEMO_AGENTS : await discovery.list()),
@@ -161,10 +176,16 @@ export function makeHerdrSpaceLifecycle(ctx: {
           return { ok: false, refused: true, error: "private path cannot be launched remotely" } satisfies SpaceLifecycleResult;
         }
 
+        const isShell = input.mode === "shell";
+        if (isShell && input.brief?.trim()) {
+          return { ok: false, refused: true, error: "a plain shell Space has no agent to give a brief to" } satisfies SpaceLifecycleResult;
+        }
+
         // `ff-neon-lead` only starts Antigravity, so another agent goes the direct way even where it is installed.
-        const leadBin = input.agent && input.agent !== "agy" ? null : resolveLauncher("ff-neon-lead", launcher);
+        const leadBin =
+          isShell || (input.agent && input.agent !== "agy") ? null : resolveLauncher("ff-neon-lead", launcher);
         let pick: AgentPick | null = null;
-        if (!leadBin && !isFixture) {
+        if (!leadBin && !isFixture && !isShell) {
           pick = pickAgent(yield* Effect.promise(() => discovery.list()), { agent: input.agent, model });
           if (!pick.ok) return { ok: false, refused: true, error: pick.error } satisfies SpaceLifecycleResult;
         }
@@ -174,7 +195,9 @@ export function makeHerdrSpaceLifecycle(ctx: {
           .replace(/[^a-z0-9]+/g, "-")
           .replace(/^-+|-+$/g, "")
           .slice(0, 22);
-        const tabLabel = `${slugBase && /^[a-z]/.test(slugBase) ? slugBase : `space-${slugBase || "new"}`}-lead`.slice(0, 32);
+        const tabBase = slugBase && /^[a-z]/.test(slugBase) ? slugBase : `space-${slugBase || "new"}`;
+        const tabLabel = (isShell ? tabBase : `${tabBase}-lead`).slice(0, 32);
+        const shellMark = isShell ? ({ mode: "shell" } as const) : {};
 
         let briefPath = "";
         const rawBrief = input.brief?.trim() ?? "";
@@ -239,6 +262,7 @@ export function makeHerdrSpaceLifecycle(ctx: {
               workspaceId: fakeWs,
               label,
               cwd: resolvedCwd,
+              ...shellMark,
             },
             {
               deviceId: input.deviceId ?? null,
@@ -252,6 +276,7 @@ export function makeHerdrSpaceLifecycle(ctx: {
             label,
             spaceKey: spaceKey(label),
             paneId: fakePane,
+            ...shellMark,
             output: `created ${fakeWs} (${label}) in fixture mode`,
           } satisfies SpaceLifecycleResult;
         }
@@ -262,15 +287,17 @@ export function makeHerdrSpaceLifecycle(ctx: {
             const { workspaceId } = space;
             // From here the workspace exists, so any failure closes it rather than leave an empty Space.
             try {
-              const lead = await startLead(space, {
-                bin: leadBin,
-                pick,
-                tabLabel,
-                cwd: resolvedCwd,
-                briefPath,
-                model,
-              });
-              const { paneId } = lead;
+              const started = isShell
+                ? await keepShell(space, tabLabel)
+                : await startLead(space, {
+                    bin: leadBin,
+                    pick,
+                    tabLabel,
+                    cwd: resolvedCwd,
+                    briefPath,
+                    model,
+                  });
+              const { paneId } = started;
               store.logEvent(
                 "space_create",
                 spaceKey(label),
@@ -279,6 +306,7 @@ export function makeHerdrSpaceLifecycle(ctx: {
                   workspaceId,
                   paneId,
                   label,
+                  ...shellMark,
                 },
                 {
                   deviceId: input.deviceId ?? null,
@@ -291,7 +319,7 @@ export function makeHerdrSpaceLifecycle(ctx: {
                 workspaceId,
                 label,
                 spaceKey: spaceKey(label),
-                ...lead,
+                ...started,
               } satisfies SpaceLifecycleResult;
             } catch (err) {
               await backend.closeSpace(workspaceId, 5000).catch((closeErr) =>

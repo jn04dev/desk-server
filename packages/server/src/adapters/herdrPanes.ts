@@ -54,6 +54,21 @@ export function isRetiredPane(pane: Pick<Pane, "role" | "title">): boolean {
   return RETIRED_TITLE_RE.test(pane.title.trim());
 }
 
+/** No agent that Desk knows runs in it. Herdr names none at all for a bare shell, which reads as "unknown". */
+export function isPlainShellPane(pane: Pick<Pane, "agent">): boolean {
+  return pane.agent === "shell" || pane.agent === "unknown";
+}
+
+/** Whether the agents Herdr lists now leave this pane a plain shell. A shell pane is not in that list at all. */
+export function isStillPlainShell(agents: ReadonlyArray<Record<string, unknown>>, paneId: string): boolean {
+  return agents
+    .filter((rec) => String(rec.pane_id ?? rec.paneId ?? "") === paneId)
+    .every((rec) => {
+      const name = rec.agent ?? rec.kind ?? rec.program;
+      return (!name || normalizeAgent(name) === "shell") && extractPaneRole({}, rec) !== "retired";
+    });
+}
+
 export function isCoordinatorPane(pane: Pick<Pane, "role" | "title">): boolean {
   if (pane.role !== undefined) {
     return pane.role === "coordinator";

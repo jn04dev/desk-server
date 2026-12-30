@@ -12,6 +12,7 @@ export interface FakePane {
   exitsAfter: number;
   /** The text it shows. */
   screen?: string;
+  role?: "coordinator" | "retired";
 }
 
 interface FakeSpace {
@@ -84,6 +85,7 @@ export function createFakeBackend(cwd: string) {
           tab_id: pane.tabId,
           cwd: pane.cwd,
           ...(pane.agent ? { agent: pane.agent, agent_status: "idle" } : {}),
+          ...(pane.role ? { tokens: { role: pane.role } } : {}),
         })),
         agents: running().map(agentRecord),
       };
@@ -108,6 +110,9 @@ export function createFakeBackend(cwd: string) {
     },
     async promptAgent(paneId, text) {
       await record("promptAgent", paneId, text);
+    },
+    async sendText(paneId, text) {
+      await record("sendText", paneId, text);
     },
     async sendKeys(paneId, keys) {
       await record("sendKeys", paneId, ...keys);

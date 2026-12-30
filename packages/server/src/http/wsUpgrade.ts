@@ -13,6 +13,7 @@ import {
   parseActiveSpaceParam,
   parseDeskCapabilities,
 } from "../snapshotDelta.js";
+import type { SecuritySettingsController } from "../configPersistence.js";
 import type { HardwareAuthController } from "../security/cryptoAuth.js";
 import {
   extractRemoteDeviceCredential,
@@ -113,6 +114,7 @@ export function attachDeskWebSockets(
     readonly voice: VoiceServiceApi;
     readonly localUnlock: LocalUnlockController;
     readonly hardwareAuth?: HardwareAuthController;
+    readonly securitySettings?: SecuritySettingsController;
     readonly isStopping: () => boolean;
     readonly getSnapshot: () => DeskSnapshot;
     readonly clientSnapshot: (
@@ -749,6 +751,8 @@ export function attachDeskWebSockets(
         deviceLookup,
         herdr,
         localUnlock,
+        hardwareAuth: ctx.hardwareAuth,
+        securitySettings: ctx.securitySettings,
         terminalWss,
         terminalClients,
         maxTerminalBufferedBytes,

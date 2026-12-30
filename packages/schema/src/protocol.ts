@@ -378,10 +378,31 @@ export const LocalUnlockRequest = Schema.Struct({
 });
 export type LocalUnlockRequest = typeof LocalUnlockRequest.Type;
 
+/** Each setting may be sent alone. A request with neither is refused. */
 export const UpdateSecuritySettingsRequest = Schema.Struct({
-  localLockMode: LocalLockMode,
+  /** Retired. Older apps still send it. */
+  localLockMode: Schema.optional(LocalLockMode),
+  /** Ask a remote device for a biometric proof before it opens or types into a plain shell. */
+  requireBiometricForRemoteShell: Schema.optional(Schema.Boolean),
 });
 export type UpdateSecuritySettingsRequest = typeof UpdateSecuritySettingsRequest.Type;
+
+/** What `GET` and `PATCH /api/settings/security` answer. */
+export const SecuritySettingsResponse = Schema.Struct({
+  ok: Schema.Boolean,
+  localLockMode: LocalLockMode,
+  requireBiometricStepUp: Schema.Boolean,
+  /** Missing from servers without plain shell Spaces. */
+  requireBiometricForRemoteShell: Schema.optional(Schema.Boolean),
+  revision: Schema.optional(Schema.Number),
+  reason: Schema.optional(Schema.String),
+  error: Schema.optional(Schema.String),
+});
+export type SecuritySettingsResponse = typeof SecuritySettingsResponse.Type;
+
+/** "agent" starts an agent in the new Space. "shell" leaves it a plain terminal. */
+export const SpaceMode = Schema.Literal("agent", "shell");
+export type SpaceMode = typeof SpaceMode.Type;
 
 export const SpaceCreateRequest = Schema.Struct({
   label: Schema.String,
@@ -390,6 +411,8 @@ export const SpaceCreateRequest = Schema.Struct({
   model: Schema.optional(Schema.String),
   /** One of `GET /api/spaces/agents`. Left out, Desk goes by the model, then by what is installed. */
   agent: Schema.optional(AgentCli),
+  /** Left out, "agent". With "shell", `model` and `agent` are ignored and a `brief` is refused. */
+  mode: Schema.optional(SpaceMode),
 });
 export type SpaceCreateRequest = typeof SpaceCreateRequest.Type;
 

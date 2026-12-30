@@ -80,6 +80,7 @@ export interface ReleasesConfig {
 export interface SecurityConfig {
   readonly requireHardwareKeys: boolean;
   readonly localLockMode?: LocalLockMode;
+  readonly requireBiometricForRemoteShell?: boolean;
 }
 
 export interface PrivacyConfig {
