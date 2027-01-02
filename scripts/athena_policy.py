@@ -116,7 +116,7 @@ def assert_config_usable() -> None:
     """Refuse to index with a broken config or with the shipped example folder names."""
     if CONFIG_PROBLEM:
         raise ConfigRefused(f"ATHENA_CONFIG_REFUSED: {CONFIG_PROBLEM}")
-    unsafe = [d for d in CURATED_VAULT_DIRS if is_path_segment_denied(d)[0] or ".." in d.split("/") or d == "."]
+    unsafe = [d for d in CURATED_VAULT_DIRS if is_path_segment_denied(d)[0] or ".." in norm_slash(d).split("/") or d == "."]
     if unsafe:
         raise ConfigRefused(f"ATHENA_CONFIG_REFUSED: the folder list names {len(unsafe)} private or unsafe folder(s)")
     demo = [d for d in CURATED_VAULT_DIRS if d.split("/")[0].lower() in DEMO_VAULT_DIRS]

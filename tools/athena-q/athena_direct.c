@@ -124,6 +124,7 @@ static unsigned parse_lanes(const char *lanes, bool include_history) {
         if (!bit) return 0;
         mask |= bit;
     }
+    if (!mask) mask = 1; /* only spaces or commas */
     return include_history ? mask | 8 : mask;
 }
 
@@ -137,7 +138,8 @@ int athena_direct_recall(const char *query, const char *entity, const char *lane
     if (!db) return fail(why);
 
     const int limit = full ? 10 : 5;
-    sqlite3_int64 seen[2 * RANKED_PASSAGES]; /* every note either pass can return */
+    const int per_note = full ? 2 : 1;
+    struct { sqlite3_int64 doc, chunk; } seen[2 * RANKED_PASSAGES]; /* every passage either pass can return */
     int hits = 0, hidden[4] = {0, 0, 0, 0}, nseen = 0;
     printf("{\"ok\":true,\"source\":\"index-file\",\"note\":\"Desk Server was not reachable, so this read the index"
            " file: no cards, facts or exact-ID stage\",\"stages\":[\"any_word\"],\"hits\":[");
@@ -147,7 +149,7 @@ int athena_direct_recall(const char *query, const char *entity, const char *lane
         sqlite3_stmt *st = NULL;
         snprintf(sql, sizeof(sql),
                  "SELECT d.rel_path, c.start_line, c.end_line, d.title, d.lane, d.doc_type, d.doc_date, d.status,"
-                 " d.superseded_by, c.body, d.doc_id FROM chunks_fts JOIN chunks c ON c.chunk_id = chunks_fts.rowid"
+                 " d.superseded_by, c.body, d.doc_id, c.chunk_id FROM chunks_fts JOIN chunks c ON c.chunk_id = chunks_fts.rowid"
                  " JOIN documents d ON d.doc_id = c.doc_id WHERE chunks_fts MATCH ?1"
                  " AND (?2 IS NULL OR lower(d.entity) = lower(?2))%s%s%s%s%s"
                  " ORDER BY bm25(chunks_fts, 4.0, 2.0, 1.5, 1.0), d.rel_path, c.start_line LIMIT %d",
@@ -162,14 +164,19 @@ int athena_direct_recall(const char *query, const char *entity, const char *lane
             const char *lane = (const char *)sqlite3_column_text(st, 4);
             int li = 0;
             bool dup = false;
-            sqlite3_int64 doc = sqlite3_column_int64(st, 10);
+            sqlite3_int64 doc = sqlite3_column_int64(st, 10), chunk = sqlite3_column_int64(st, 11);
+            int of_note = 0;
             if (!path || !lane || athena_path_denied(path)) continue;
-            for (int i = 0; i < nseen; i++) dup = dup || seen[i] == doc;
-            if (dup) continue;
-            seen[nseen++] = doc;
+            for (int i = 0; i < nseen; i++) {
+                of_note += seen[i].doc == doc;
+                dup = dup || seen[i].chunk == chunk;
+            }
+            if (dup || of_note >= per_note) continue;
+            seen[nseen].doc = doc;
+            seen[nseen++].chunk = chunk;
             while (li < 3 && strcmp(lane, LANES[li]) != 0) li++;
             if (!(mask & (1u << li))) {
-                hidden[li]++;
+                hidden[li] += of_note == 0;
                 continue;
             }
             char where[64];

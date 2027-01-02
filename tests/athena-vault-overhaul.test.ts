@@ -166,6 +166,18 @@ describe("ATHENA: the folder list", () => {
   });
 });
 
+describe("ATHENA: removing passages", () => {
+  it("finds a passage's identifiers through an index, so a rebuild of a large file stays quick", () => {
+    const w = makeWorld();
+    w.note("07 Knowledge/a.md", "See ABC-12.");
+    w.mustIndex();
+    const db = new DatabaseSync(w.dbPath);
+    const plan = db.prepare("EXPLAIN QUERY PLAN SELECT 1 FROM identifiers WHERE chunk_id = 1").all() as Array<{ detail: string }>;
+    db.close();
+    expect(plan.map((p) => p.detail).join()).toContain("idx_identifiers_chunk");
+  });
+});
+
 describe("ATHENA: a folder that cannot be looked at", () => {
   const NESTED = ["01 Talks/01 Done", "07 Knowledge"];
   const seeded = () => {
@@ -364,6 +376,13 @@ describe("athena-q reads the index file when Desk Server cannot be reached", () 
     expect(res.hits.map((h) => h.handle)).toEqual(server.hits.map((h) => h.handle));
     expect(res.hidden).toMatchObject({ count: server.hidden!.count, by_lane: server.hidden!.by_lane });
     expect(res.hidden!.count).toBeLessThanOrEqual(90);
+
+    const full = cli(w)("--full", "zebra").body;
+    const serverFull = w.service().recall({ q: "zebra", detail: "full" }) as unknown as Recall;
+    expect(full.hits.map((h) => h.handle)).toEqual(serverFull.hits.map((h) => h.handle));
+    expect(full.hits).toHaveLength(4);
+    expect(full.hidden).toMatchObject({ count: serverFull.hidden!.count });
+    expect(cli(w)("--lane", " , ", "zebra").body.hits).toHaveLength(2);
   });
 
   it("prints one valid answer for a passage with no lines, a huge line number and a backwards range", () => {

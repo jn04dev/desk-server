@@ -177,7 +177,7 @@ def run_index_pass(
 
         def is_droppable(rel: str) -> bool:
             """An unseen row goes only when its folder was listed, or is no longer configured at all."""
-            if rel.startswith(tuple(unread_prefixes)):
+            if f"{rel}/".startswith(tuple(unread_prefixes)):
                 return False
             if rel.startswith(tuple(completed_prefixes)):
                 return True

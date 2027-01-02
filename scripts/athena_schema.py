@@ -106,6 +106,8 @@ CREATE TABLE IF NOT EXISTS identifiers (
 );
 CREATE INDEX IF NOT EXISTS idx_identifiers_key ON identifiers(norm_key);
 CREATE INDEX IF NOT EXISTS idx_identifiers_doc ON identifiers(doc_id);
+-- Deleting a passage cascades here; without this index each delete scans the whole table
+CREATE INDEX IF NOT EXISTS idx_identifiers_chunk ON identifiers(chunk_id);
 
 CREATE TABLE IF NOT EXISTS facts (
     fact_id INTEGER PRIMARY KEY,
