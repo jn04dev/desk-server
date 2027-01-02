@@ -274,7 +274,7 @@ def collect_allowlisted_files(
                         try:
                             st = entry.stat(follow_symlinks=False)
                         except OSError as ex:
-                            unread_prefixes.add(rel_key_of(entry.path))
+                            unread_prefixes.add(f"{rel_key_of(entry.path)}/")  # matches the entry and all under it
                             if ex.errno == errno.EDEADLK:
                                 stats["cloud_only_skipped"] += 1
                             continue

@@ -117,11 +117,11 @@ static bool is_personal_path(const char *path) {
 }
 
 static bool has_secret(const char *path) {
-    regex_t re;
-    if (regcomp(&re, SECRET_RE, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) return true;
-    bool found = regexec(&re, path, 0, NULL, 0) == 0;
-    regfree(&re);
-    return found;
+    static regex_t re; /* compiled once; the tool runs one query and exits */
+    static bool ready = false;
+    if (!ready && regcomp(&re, SECRET_RE, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) return true;
+    ready = true;
+    return regexec(&re, path, 0, NULL, 0) == 0;
 }
 
 bool athena_path_denied(const char *path) {
