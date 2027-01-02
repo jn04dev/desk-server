@@ -2,7 +2,7 @@
  * athena-q - Native arm64 loopback CLI shim for ATHENA Fast Index v1.
  * Connects strictly to 127.0.0.1:<port>/api/athena/ routes. When Desk Server cannot be reached it reads the
  * index file directly, read-only (athena_direct.c), through the SQLite that ships with the system.
- * Compile: clang -O2 -Wall -Wextra -Werror -o athena-q tools/athena-q/athena-q.c tools/athena-q/athena_direct.c -lsqlite3
+ * Compile in this folder: clang -O2 -Wall -Wextra -Werror -o athena-q *.c -lsqlite3
  */
 #include "athena_direct.h"
 

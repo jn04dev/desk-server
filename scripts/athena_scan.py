@@ -182,34 +182,30 @@ def _is_non_symlink_dir(p: str) -> bool:
         return False
 
 
-def _verify_no_symlink_subpath(root_dir: str, rel_subpath: str, stats: Dict[str, Any]) -> Optional[str]:
-    """Verify every directory component under root_dir is a real non-symlink dir with exact canonical path."""
-    if not _is_non_symlink_dir(root_dir):
-        if os.path.islink(root_dir):
-            stats["denied_skipped"] += 1
-        return None
-    canon_root = os.path.realpath(root_dir)
+def probe_subpath(root_dir: str, rel_subpath: str) -> str:
+    """What sits at rel_subpath, checking every component: "ok", "missing", "refused" (a symlink, a non-folder or
+    ".."), "cloud_only", or "unreadable". Only the first three prove what is there; the last two prove nothing,
+    so rows under them are kept."""
     cur = root_dir
-    parts = [p for p in rel_subpath.replace("\\", "/").split("/") if p and p != "."]
-    for part in parts:
+    for part in [p for p in rel_subpath.replace("\\", "/").split("/") if p and p != "."]:
         if part == "..":
-            stats["denied_skipped"] += 1
-            return None
+            return "refused"
         cur = os.path.join(cur, part)
         try:
             st = os.lstat(cur)
-        except OSError:
-            return None
-        if stat.S_ISLNK(st.st_mode):
-            stats["denied_skipped"] += 1
-            return None
-        if not stat.S_ISDIR(st.st_mode):
-            return None
-    expected_canon = os.path.join(canon_root, *parts) if parts else canon_root
-    if os.path.realpath(cur) != expected_canon:
-        stats["denied_skipped"] += 1
-        return None
-    return cur
+        except (FileNotFoundError, NotADirectoryError):
+            return "missing"
+        except OSError as ex:
+            return "cloud_only" if ex.errno == errno.EDEADLK else "unreadable"
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return "refused"
+        if is_stat_dataless(st):
+            return "cloud_only"
+    try:
+        real, want = os.path.realpath(cur), os.path.join(os.path.realpath(root_dir), os.path.relpath(cur, root_dir))
+    except OSError:
+        return "unreadable"
+    return "ok" if real == os.path.normpath(want) else "refused"
 
 
 WORK_PROJECTS_DIR = "06 Work Projects"
@@ -235,6 +231,19 @@ def collect_allowlisted_files(
     completed_prefixes: Set[str] = set()
     unread_prefixes: Set[str] = set()
     scan_errors: List[str] = []
+
+    def probe(root_dir: str, rel: str, label: str) -> str:
+        """probe_subpath, counted. A folder that could not be looked at goes to unread_prefixes as label/."""
+        state = probe_subpath(root_dir, rel)
+        if state == "refused":
+            stats["denied_skipped"] += 1
+        elif state in ("cloud_only", "unreadable"):
+            unread_prefixes.add(f"{label}/")
+            if state == "cloud_only":
+                stats["cloud_only_skipped"] += 1
+            else:
+                scan_errors.append(f"folder_unreadable:{os.path.basename(label)}")
+        return state
 
     def walk_md_tree(start_dir: str, root_base: str, prefix: str, root_kind: str) -> bool:
         if not _is_non_symlink_dir(start_dir):
@@ -312,13 +321,16 @@ def collect_allowlisted_files(
             # 1. Configured vault folders, then the work projects (every path component verified non-symlink)
             missing: List[str] = []
             for rel_dir in configured_folders():
-                if not os.path.lexists(os.path.join(vault_root, rel_dir)):
+                state = probe(vault_root, rel_dir, rel_dir)
+                if state == "missing":
                     missing.append(rel_dir)
+                if state in ("missing", "refused"):
                     completed_prefixes.add(f"{rel_dir}/")
-                    continue
-                verified = _verify_no_symlink_subpath(vault_root, rel_dir, stats)
-                if verified is None or walk_md_tree(verified, vault_root, "", "vault"):
-                    completed_prefixes.add(f"{rel_dir}/")
+                elif state == "ok":
+                    if walk_md_tree(os.path.join(vault_root, rel_dir), vault_root, "", "vault"):
+                        completed_prefixes.add(f"{rel_dir}/")
+                    else:  # it changed between the two looks
+                        unread_prefixes.add(f"{rel_dir}/")
             stats["missing_folders"] = missing
 
     # 2. Local House Oracles under ~/oracle-corpora/ (ONLY approved <corpus>/distilled/ subtrees)
@@ -326,13 +338,10 @@ def collect_allowlisted_files(
         if not _is_non_symlink_dir(oracle_root):
             scan_errors.append("oracle_root_unavailable")
         else:
-            forge_path = os.path.join(oracle_root, "oracle-forge-corpus")
-            if os.path.lexists(forge_path):
-                scan_base = _verify_no_symlink_subpath(oracle_root, "oracle-forge-corpus", stats)
-            else:
-                scan_base = oracle_root
-
-            if scan_base is not None:
+            forge = "oracle-forge-corpus"
+            state = probe(oracle_root, forge, "oracle")
+            if state in ("ok", "missing"):
+                scan_base = os.path.join(oracle_root, forge) if state == "ok" else oracle_root
                 oracle_ok = True
                 try:
                     with os.scandir(scan_base) as it:
@@ -344,8 +353,9 @@ def collect_allowlisted_files(
                             if lname in _ORACLE_EXCLUDED_DIRS or entry.name in EXCLUDED_DIR_NAMES or lname in EXCLUDED_DIR_NAMES:
                                 continue
                             if entry.is_dir(follow_symlinks=False):
-                                distilled = _verify_no_symlink_subpath(entry.path, "distilled", stats)
-                                if distilled is not None:
+                                distilled = os.path.join(entry.path, "distilled")
+                                label = "oracle/" + os.path.relpath(distilled, oracle_root).replace("\\", "/")
+                                if probe(entry.path, "distilled", label) == "ok":
                                     if not walk_md_tree(distilled, oracle_root, "oracle/", "oracle"):
                                         oracle_ok = False
                 except OSError as ex:
@@ -353,7 +363,7 @@ def collect_allowlisted_files(
                     scan_errors.append(f"oracle_scan_error:{ex.errno}")
                 if oracle_ok:
                     completed_prefixes.add("oracle/")
-            else:
+            elif state == "refused":
                 completed_prefixes.add("oracle/")
 
     candidates.sort(key=lambda x: x[0])

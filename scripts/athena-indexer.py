@@ -45,7 +45,6 @@ from athena_scan import (  # noqa: E402
     MAX_DOC_BYTES,
     SF_DATALESS,
     _is_non_symlink_dir,
-    _verify_no_symlink_subpath,
     collect_allowlisted_files,
     configured_folders,
     enforce_no_hydrate_policy,
@@ -66,7 +65,7 @@ from athena_schema import (  # noqa: E402
 def folder_report(
     conn: sqlite3.Connection,
     now_iso: str,
-    scan_errors: Sequence[str],
+    vault_listed: bool,
     unread_prefixes: Set[str],
     missing: Sequence[str],
 ) -> Dict[str, Dict[str, Any]]:
@@ -85,7 +84,7 @@ def folder_report(
             "SELECT COUNT(*), MAX(indexed_at) FROM documents WHERE substr(rel_path, 1, ?) = ?",
             (len(folder) + 1, f"{folder}/"),
         ).fetchone()
-        listed = "vault_root_unavailable" not in scan_errors and f"{folder}/" not in unread_prefixes
+        listed = vault_listed and f"{folder}/" not in unread_prefixes
         checked_at = now_iso if listed else (before.get(folder) or {}).get("checked_at")
         report[folder] = {"checked_at": checked_at, "documents": int(docs), "last_change_indexed_at": newest}
         if folder in missing:
@@ -441,7 +440,7 @@ def run_index_pass(
         }
         stats["counts"] = counts
 
-        stats["folders"] = folder_report(conn, now_iso, scan_errors, unread_prefixes, stats.get("missing_folders", []))
+        stats["folders"] = folder_report(conn, now_iso, vault_listed, unread_prefixes, stats.get("missing_folders", []))
         meta_entries = {
             "folders": json.dumps(stats["folders"], separators=(",", ":")),
             "schema_version": "athena-index-v1",

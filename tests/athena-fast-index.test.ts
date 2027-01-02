@@ -29,7 +29,7 @@ import {
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INDEXER_PY = path.join(REPO_ROOT, "scripts", "athena-indexer.py");
-const ATHENA_Q_SOURCES = ["athena-q.c", "athena_direct.c"].map((f) => path.join(REPO_ROOT, "tools", "athena-q", f));
+const ATHENA_Q_SOURCES = ["athena-q.c", "athena_direct.c", "athena_text.c"].map((f) => path.join(REPO_ROOT, "tools", "athena-q", f));
 const ATHENA_IDX_DIR = path.join(REPO_ROOT, "scripts");
 
 function makeTmpDir(prefix: string): string {

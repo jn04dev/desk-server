@@ -9,7 +9,7 @@ import { createAthenaIndexService, extractQueryKeywords, isAthenaPathDenied, isP
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const SCRIPTS = path.join(REPO_ROOT, "scripts");
 const INDEXER = path.join(SCRIPTS, "athena-indexer.py");
-const ATHENA_Q = ["athena-q.c", "athena_direct.c"].map((f) => path.join(REPO_ROOT, "tools", "athena-q", f));
+const ATHENA_Q = ["athena-q.c", "athena_direct.c", "athena_text.c"].map((f) => path.join(REPO_ROOT, "tools", "athena-q", f));
 const FOLDERS = ["00 Command Centre", "02 Acme", "07 Knowledge", "09 AI Tools", "98 Session Memory"];
 
 interface Hit { handle: string; lane: string; status: string; match?: string; snippet: string }
@@ -68,6 +68,14 @@ const PERSONAL = [
   "x/20260924__08 Personal__about.md", "8 Personal/x.md", "08  Personal/x.md", "08-Personal/x.md", "08%20Personal/x.md",
   "08\u200b Personal/x.md", "08Personal/x.md", "0８ Personal/x.md",
 ];
+const DENIED = [
+  "02 Acme/Tax/x.md", "02 Acme/TAXES/x.md", "a/health/x.md", "a/Payroll/x.md", "a/personal-finance/x.md", "a/tokens/x.md",
+  "a/credentials/x.md", "a/.ssh/x.md", "a/.aws/x.md", "a/.git/x.md", "a/.obsidian/x.md", "a/.smart-env/x.md",
+  "a/.m365-tokens/x.md", "a/node_modules/x.md", "a/Q3 Compensation plan.md", "a/commissions-2026/x.md", "a/.env", "a/.env.local",
+  "a/id_rsa.pub", "a/id_ed25519", "a/server.KEY", "a/x.pem", "a/x.p12", "a/x.pfx", "a/x.keychain", "a/../b.md", "a\\tax\\x.md",
+  `a/${"gh"}${"p_"}${"a1B2".repeat(6)}.md`,
+];
+const ALLOWED = ["02 Acme/Taxonomy/x.md", "a/healthy/x.md", "a/keys.md", "a/Café – plan é.md", "a/risk-assessment-of-the-north-field.md"];
 const NOT_PERSONAL = [
   "00 Command Centre/2026-12-08 personal note.md", "00 Command Centre/2026-08-08 Personal.md",
   "07 Knowledge/personal/x.md", "07 Knowledge/08 personalization.md", "07 Knowledge/18 Personal.md",
@@ -155,6 +163,58 @@ describe("ATHENA: the folder list", () => {
     expect(w.paths()).toEqual(["07 Knowledge/b.md", "07 Knowledge/locked/c.md"]);
     expect(stats.folders["07 Knowledge"]).toMatchObject({ documents: 2 });
     expect(stats.folders["07 Knowledge"]!.checked_at).toBeTruthy();
+  });
+});
+
+describe("ATHENA: a folder that cannot be looked at", () => {
+  const NESTED = ["01 Talks/01 Done", "07 Knowledge"];
+  const seeded = () => {
+    const w = makeWorld(NESTED);
+    w.note("01 Talks/01 Done/a.md", "alpha");
+    w.note("07 Knowledge/b.md", "bravo");
+    w.mustIndex();
+    const db = new DatabaseSync(w.dbPath);
+    db.exec("UPDATE meta SET value = replace(value, substr(value, instr(value, '20'), 20), '2020-01-01T00:00:00Z') WHERE key = 'folders'");
+    db.close();
+    return w;
+  };
+  const OLD = "2020-01-01T00:00:00Z";
+
+  it("keeps its rows and its old check time when a parent folder is unreadable", () => {
+    const w = seeded();
+    const parent = path.join(w.vault, "01 Talks");
+    fs.chmodSync(parent, 0o000);
+    cleanup.push(() => fs.chmodSync(parent, 0o700));
+    const { folders } = w.mustIndex();
+    expect(w.paths()).toEqual(["01 Talks/01 Done/a.md", "07 Knowledge/b.md"]);
+    expect(folders["01 Talks/01 Done"]).toMatchObject({ documents: 1, checked_at: OLD });
+    expect(folders["07 Knowledge"]!.checked_at).not.toBe(OLD);
+  });
+
+  it("tells a cloud-only folder from a missing one and from a symlink", () => {
+    const w = makeWorld(["01 Talks/01 Done", "02 Acme", "07 Knowledge", "09 AI Tools"]);
+    w.note("01 Talks/01 Done/a.md", "alpha");
+    w.note("07 Knowledge/b.md", "bravo");
+    fs.symlinkSync(path.join(w.vault, "07 Knowledge"), path.join(w.vault, "09 AI Tools"));
+    const script = `import os, sys, json; sys.path.insert(0, ${JSON.stringify(SCRIPTS)}); import athena_scan as s
+root = sys.argv[1]; cloud = os.lstat(root + "/01 Talks").st_ino
+s.is_stat_dataless = lambda st: st.st_ino == cloud
+files, done, unread, errors = s.collect_allowlisted_files(root, None, {"denied_skipped": 0, "cloud_only_skipped": 0})
+print(json.dumps([[f[0] for f in files], sorted(done), sorted(unread), errors]))`;
+    const out = execFileSync("python3", ["-c", script, w.vault], { encoding: "utf8", env: { ...process.env, ATHENA_ENTITIES_JSON: w.config } });
+    expect(JSON.parse(out)).toEqual([
+      ["07 Knowledge/b.md"], ["02 Acme/", "06 Work Projects/", "07 Knowledge/", "09 AI Tools/"], ["01 Talks/01 Done/"], [],
+    ]);
+  });
+
+  it("does not mark vault folders as checked in a pass without the vault", () => {
+    const w = seeded();
+    const res = spawnSync("python3", [INDEXER, "--db", w.dbPath, "--vault", "none", "--oracle", "none", "--once"], {
+      encoding: "utf8", env: { ...process.env, ATHENA_ENTITIES_JSON: w.config },
+    });
+    expect(res.status, res.stderr).toBe(0);
+    expect(w.paths()).toHaveLength(2);
+    expect(JSON.parse(res.stdout).folders["01 Talks/01 Done"].checked_at).toBe(OLD);
   });
 });
 
@@ -275,8 +335,64 @@ describe("athena-q reads the index file when Desk Server cannot be reached", () 
     expect(q("aquifer").body.hits).toHaveLength(1);
   });
 
+  it("refuses every path the server refuses", () => {
+    const w = makeWorld();
+    w.note("07 Knowledge/well.md", "aquifer");
+    w.mustIndex();
+    const q = cli(w);
+    const all = [...PERSONAL, ...DENIED, ...NOT_PERSONAL, ...ALLOWED];
+    const want = all.map((p) => PERSONAL.includes(p) || DENIED.includes(p));
+    expect(all.map(isAthenaPathDenied)).toEqual(want);
+    expect(all.map((p) => q("--open", `${p}:L1-L2`).body.error === "Invalid or denied handle")).toEqual(want);
+
+    const db = new DatabaseSync(w.dbPath);
+    db.exec("UPDATE documents SET rel_path = '02 Acme/Tax/well.md'");
+    db.close();
+    expect(q("aquifer").body).toMatchObject({ ok: true, hits: [] });
+  });
+
+  it("lists each note once and counts each hidden note once, however many rank ahead", () => {
+    const w = makeWorld();
+    const long = (word: string) => Array.from({ length: 6 }, (_, i) => `# Part ${i}\n\n${word} ${"filler words here ".repeat(70)}`).join("\n\n");
+    for (let i = 0; i < 90; i++) w.note(`98 Session Memory/s${i}.md`, i < 80 ? "zebra zebra zebra" : long("zebra"));
+    w.note("07 Knowledge/one.md", long("zebra"));
+    w.note("07 Knowledge/two.md", long("zebra"));
+    w.mustIndex();
+    const res = cli(w)("zebra").body;
+    const server = w.service().recall({ q: "zebra" }) as unknown as Recall;
+    expect(res.hits.map(noteOf).sort()).toEqual(["07 Knowledge/one.md", "07 Knowledge/two.md"]);
+    expect(res.hits.map((h) => h.handle)).toEqual(server.hits.map((h) => h.handle));
+    expect(res.hidden).toMatchObject({ count: server.hidden!.count, by_lane: server.hidden!.by_lane });
+    expect(res.hidden!.count).toBeLessThanOrEqual(90);
+  });
+
+  it("prints one valid answer for a passage with no lines, a huge line number and a backwards range", () => {
+    const w = makeWorld();
+    w.note("07 Knowledge/well.md", "aquifer\nsecond");
+    w.mustIndex();
+    const q = cli(w);
+    expect(q("--open", "07 Knowledge/well.md:L2").body.lines).toEqual(["2: second"]);
+    expect(q("--open", "07 Knowledge/well.md:L1-1").body.lines).toEqual(["1: aquifer"]);
+    expect(q("--open", "07 Knowledge/well.md:L99999999999999999999-L99999999999999999999").body.ok).toBe(false);
+    expect(q("--open", "07 Knowledge/well.md:L5-L2").body.error).toContain("denied handle");
+    expect(q("--open", `${"x".repeat(3000)}.md`).body.error).toContain("denied handle");
+    const db = new DatabaseSync(w.dbPath);
+    db.exec("UPDATE chunks SET body = ''");
+    db.close();
+    expect(q("--open", "07 Knowledge/well.md").body).toMatchObject({ ok: false, error: "Document or lines not found in the index" });
+  });
+
+  it("splits words and drops accented stop-words like the server", () => {
+    const w = makeWorld();
+    w.note("07 Knowledge/well.md", "bravo then alpha; inversión");
+    w.mustIndex();
+    const q = cli(w);
+    expect(q("¿qué está más también?").body.error).toContain("no searchable words");
+    for (const query of ["alpha—bravo", "¿alpha…", "“INVERSIO\u0301N”", "inversion\u00a0zulu"]) expect(q(query).body.hits, query).toHaveLength(1);
+  });
+
   it("drops the same stop-words as the server", () => {
-    const src = fs.readFileSync(ATHENA_Q[1]!, "utf8");
+    const src = fs.readFileSync(ATHENA_Q[2]!, "utf8");
     const block = /STOP_WORDS =([\s\S]*?);/.exec(src)![1]!;
     const words = [...block.matchAll(/"([^"]*)"/g)].map((m) => m[1]!).join("").trim().split(/\s+/);
     expect(extractQueryKeywords(words.join(" "))).toEqual([]);

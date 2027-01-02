@@ -95,7 +95,7 @@ List your own vault folders, entity path rules and dossier cards in `~/.desk-v2/
 ### Searching with `athena-q`
 
 ```bash
-clang -O2 -Wall -Wextra -Werror -o athena-q tools/athena-q/athena-q.c tools/athena-q/athena_direct.c -lsqlite3
+clang -O2 -Wall -Wextra -Werror -o athena-q tools/athena-q/*.c -lsqlite3
 athena-q "words from the question"          # ranked by any word; five notes
 athena-q --full --lane logs,oracles "words" # ten results from other lanes
 athena-q --open "<handle from a hit>"
