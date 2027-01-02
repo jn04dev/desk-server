@@ -1,6 +1,7 @@
 import type { Hono } from "hono";
 import type { DeskSnapshot } from "@desk-v2/schema";
 import type { AthenaIndexServiceApi } from "../athena/service.js";
+import { ATHENA_LANES, parseLanes } from "../athena/recallEngine.js";
 import type { PortKind } from "../security/guard.js";
 
 const LOOPBACK_ONLY_ERROR = "ATHENA index endpoints are restricted to local loopback (127.0.0.1) only.";
@@ -80,11 +81,15 @@ export function registerAthenaRoutes(
     const rawDetail = (c.req.query("detail") ?? "compact").trim().toLowerCase();
     const detail = rawDetail === "full" ? "full" : "compact";
     const includeHistory = c.req.query("include_history") === "1" || c.req.query("include_history") === "true";
+    const lanes = parseLanes(c.req.query("lane"));
+    if (!lanes) {
+      return c.json({ ok: false, error: `Query parameter 'lane' takes ${ATHENA_LANES.join(", ")} or all.` }, 400);
+    }
 
     if (!q.trim() && !(entity && entity.trim())) {
       return c.json({ ok: false, error: "Query parameter 'q' or 'entity' is required." }, 400);
     }
-    return c.json(athenaIndex.recall({ q, entity, detail, includeHistory }), 200);
+    return c.json(athenaIndex.recall({ q, entity, detail, includeHistory, lanes }), 200);
   });
 
   app.get("/api/athena/open", (c) => {

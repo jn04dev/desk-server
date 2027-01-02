@@ -10,8 +10,7 @@ const execFileAsync = promisify(execFile);
 import { describe, expect, it } from "vitest";
 import {
   buildDemoFixture,
-  buildFtsAndQuery,
-  buildFtsOrFallbackQuery,
+  buildAnyWordQuery,
   createAthenaIndexService,
   createDeskServer,
   createSqliteEventStore,
@@ -30,7 +29,7 @@ import {
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INDEXER_PY = path.join(REPO_ROOT, "scripts", "athena-indexer.py");
-const ATHENA_Q_C = path.join(REPO_ROOT, "tools", "athena-q", "athena-q.c");
+const ATHENA_Q_SOURCES = ["athena-q.c", "athena_direct.c", "athena_text.c"].map((f) => path.join(REPO_ROOT, "tools", "athena-q", f));
 const ATHENA_IDX_DIR = path.join(REPO_ROOT, "scripts");
 
 function makeTmpDir(prefix: string): string {
@@ -268,9 +267,7 @@ describe("ATHENA Fast Index v1 — Query Planner & Privacy Guards", () => {
 
     const kws = extractQueryKeywords("what did we decide about the Concepción water rights de la finca?");
     expect(kws).toEqual(["decide", "concepcion", "water", "rights", "finca"]);
-    expect(buildFtsAndQuery(kws)).toBe('"decide" AND "concepcion" AND "water" AND "rights" AND "finca"');
-    const orFallback = buildFtsOrFallbackQuery(kws, 3);
-    expect(orFallback).toBe('"concepcion" OR "decide" OR "rights"');
+    expect(buildAnyWordQuery(kws)).toBe('"decide" OR "concepcion" OR "water" OR "rights" OR "finca"');
 
     // Privacy denylist & handle parser (including segment-level Health/Tax parity, preserving hyphenated oracle slugs)
     expect(isAthenaPathDenied("08 Personal/Health/labs.md")).toBe(true);
@@ -486,7 +483,7 @@ describe("ATHENA Fast Index v1 — End-to-End Indexer, Loopback API, and arm64 a
         hits: Array<{ handle: string }>;
       };
       expect(cleanSec.hits).toHaveLength(1);
-      const oracleRes = (await (await fetch(`${localBase}/api/athena/recall?q=pg_dump+checksum`)).json()) as {
+      const oracleRes = (await (await fetch(`${localBase}/api/athena/recall?q=pg_dump+checksum&lane=oracles`)).json()) as {
         hits: Array<{ handle: string; doc_type: string }>;
       };
       expect(oracleRes.hits[0]?.doc_type).toBe("ORACLE");
@@ -622,7 +619,7 @@ describe("ATHENA Fast Index v1 — End-to-End Indexer, Loopback API, and arm64 a
 
       // 11. Compile native C athena-q binary & benchmark CLI + Python keep-alive helper
       const cliBin = path.join(tmp, "athena-q");
-      execFileSync("clang", ["-O2", "-Wall", "-Wextra", "-Werror", "-o", cliBin, ATHENA_Q_C]);
+      execFileSync("clang", ["-O2", "-Wall", "-Wextra", "-Werror", "-o", cliBin, ...ATHENA_Q_SOURCES, "-lsqlite3"]);
 
       const { stdout: cliRecallOut } = await execFileAsync(cliBin, ["--port", String(localPort), "HL-192"], {
         encoding: "utf8",

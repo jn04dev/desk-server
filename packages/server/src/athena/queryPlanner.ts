@@ -155,28 +155,30 @@ function escapeFtsPhrase(tok: string): string {
   return `"${tok.replace(/"/g, '""')}"`;
 }
 
-export function buildFtsAndQuery(keywords: ReadonlyArray<string>): string | null {
+const MAX_QUERY_WORDS = 16;
+
+/** Plain any-word match: BM25 then ranks by how many of the words a passage has and how rare they are. */
+export function buildAnyWordQuery(keywords: ReadonlyArray<string>): string | null {
   if (keywords.length === 0) return null;
-  return keywords.slice(0, 8).map(escapeFtsPhrase).join(" AND ");
+  return keywords.slice(0, MAX_QUERY_WORDS).map(escapeFtsPhrase).join(" OR ");
 }
 
 /**
- * Rarest 3 to 4 keywords OR fallback: prefers hyphenated/specific/longer terms
- * so spoken filler never hits FTS5 OR.
+ * The personal folder is refused wherever its name appears in a path: as a folder, inside an archived copy, or
+ * flattened into a file name. Dates such as "2026-12-08 personal note" are not the folder.
+ * Mirrors is_personal_path in scripts/athena_policy.py.
  */
-export function buildFtsOrFallbackQuery(
-  keywords: ReadonlyArray<string>,
-  maxTerms = 4
-): string | null {
-  if (keywords.length < 2) return null;
-  const scored = keywords.map((kw, idx) => ({
-    kw,
-    idx,
-    score: (kw.includes("-") || kw.includes("_") ? 20 : 0) + kw.length,
-  }));
-  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
-  const picked = scored.slice(0, Math.max(2, Math.min(4, maxTerms))).map((x) => x.kw);
-  return picked.map(escapeFtsPhrase).join(" OR ");
+const PERSONAL_FOLDER_RE = /(?<![0-9])(?<![0-9]{4} [0-9]{2} )0?8 ?personal(?![a-z])/;
+
+export function isPersonalPath(rawPath: string): boolean {
+  const folded = rawPath
+    .replace(/\\/g, "/")
+    .normalize("NFKC")
+    .replace(/%20/g, " ")
+    .replace(/\p{Cf}/gu, "")
+    .toLowerCase()
+    .replace(/[\s_.+-]+/g, " ");
+  return PERSONAL_FOLDER_RE.test(folded);
 }
 
 export function isAthenaPathDenied(rawPath: string): boolean {
@@ -185,14 +187,11 @@ export function isAthenaPathDenied(rawPath: string): boolean {
   const segs = norm.split("/").filter(Boolean).map((s) => s.toLowerCase());
   if (segs.length === 0) return true;
   if (segs.some((s) => s === "..")) return true;
-  for (let i = 0; i < segs.length; i++) {
-    const seg = segs[i]!;
+  if (isPersonalPath(rawPath)) return true;
+  for (const seg of segs) {
     if (DENIED_SEGMENTS.has(seg)) return true;
     for (const sub of DENIED_SUBSTRINGS) {
       if (seg.includes(sub)) return true;
-    }
-    if (seg === "08 personal" && i + 1 < segs.length && (segs[i + 1] === "health" || segs[i + 1] === "tax")) {
-      return true;
     }
   }
   const base = segs[segs.length - 1]!;
@@ -244,7 +243,7 @@ export function parseAthenaHandle(rawHandle: string): ParsedHandle | null {
   return { relPath, startLine, endLine };
 }
 
-export const ATHENA_PRIVACY_VERSION = "athena-privacy-v1.7";
+export const ATHENA_PRIVACY_VERSION = "athena-privacy-v1.8";
 
 const SECRET_TOKEN_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\b(?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_(?:live|test)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|lpt_[A-Za-z0-9._~+/-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16})\b|\bBearer\s+[A-Za-z0-9._~+/=-]{24,}\b/i;

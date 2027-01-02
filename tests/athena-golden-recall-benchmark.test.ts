@@ -66,6 +66,7 @@ interface GoldenQueryCase {
   readonly q: string;
   readonly entity?: string;
   readonly includeHistory?: boolean;
+  readonly lanes?: ReadonlyArray<"notes" | "logs" | "oracles" | "history">;
   readonly expectHandleIncludes?: string;
   readonly expectDocType?: string;
   readonly expectStatus?: string;
@@ -569,7 +570,7 @@ describe("Track 2: ATHENA Fast Index Context Upgrades & 56-Query Golden Recall B
       { id: "D04", category: "work_reports", q: "Median snapshot broadcast latency Tailscale", expectHandleIncludes: "06 Work Projects/desk-server/RE - Latency Audit.md", expectDocType: "RE" },
       { id: "D05", category: "work_reports", q: "240 requests per minute staging-db staging", expectHandleIncludes: "06 Work Projects/erp-v2/reports/RE - Staging Load Profile.md", expectDocType: "RE" },
       { id: "D06", category: "work_reports", q: "Direct cottage reservations 6.4 percent", expectHandleIncludes: "06 Work Projects/northwind-booking/reports/RE - Peak Season Conversion.md", expectDocType: "RE" },
-      { id: "D07", category: "work_reports", q: "rammed earth walls 48 decibels", expectHandleIncludes: "oracle/oracle-forge-corpus/hospitality-design/distilled/biophilic-acoustics.md", expectDocType: "ORACLE" },
+      { id: "D07", category: "work_reports", q: "rammed earth walls 48 decibels", lanes: ["oracles"], expectHandleIncludes: "oracle/oracle-forge-corpus/hospitality-design/distilled/biophilic-acoustics.md", expectDocType: "ORACLE" },
       { id: "D08", category: "work_reports", q: "csvsentinel", expectZeroMatches: true },
       { id: "D09", category: "work_reports", q: "pdfsentinel", expectZeroMatches: true },
       { id: "D10", category: "work_reports", q: "scratchjunksentinel", expectZeroMatches: true },
@@ -600,6 +601,7 @@ describe("Track 2: ATHENA Fast Index Context Upgrades & 56-Query Golden Recall B
         q: tc.q,
         entity: tc.entity,
         includeHistory: tc.includeHistory,
+        lanes: tc.lanes,
       }) as unknown as RecallResponse;
       expect(res.ok, `${tc.id} (${tc.category}) ok`).toBe(true);
 

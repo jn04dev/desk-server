@@ -14,5 +14,10 @@ export default defineConfig({
     environment: "node",
     include: ["tests/**/*.test.ts"],
     testTimeout: 15000,
+    // The synthetic vaults use the shipped example folder names, which the indexer refuses anywhere else
+    env: {
+      ATHENA_ENTITIES_JSON: path.resolve(rootDir, "tests/fixtures/athena-entities.json"),
+      ATHENA_ALLOW_DEMO_FOLDERS: "1",
+    },
   },
 });

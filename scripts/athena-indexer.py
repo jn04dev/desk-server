@@ -33,11 +33,11 @@ from athena_extract import (  # noqa: E402
     extract_identifiers,
     fact_contains_secret,
     is_path_denied,
-    is_path_in_excluded_dir,
     make_l0_abstract,
     parse_frontmatter,
     strip_private_key_blocks,
 )
+from athena_policy import ConfigRefused, assert_config_usable, is_path_in_excluded_dir  # noqa: E402
 from athena_scan import (  # noqa: E402
     IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
     IOPOL_SCOPE_PROCESS,
@@ -45,8 +45,8 @@ from athena_scan import (  # noqa: E402
     MAX_DOC_BYTES,
     SF_DATALESS,
     _is_non_symlink_dir,
-    _verify_no_symlink_subpath,
     collect_allowlisted_files,
+    configured_folders,
     enforce_no_hydrate_policy,
     is_stat_dataless,
     safe_read_local_file,
@@ -62,6 +62,36 @@ from athena_schema import (  # noqa: E402
 )
 
 
+def folder_report(
+    conn: sqlite3.Connection,
+    now_iso: str,
+    vault_listed: bool,
+    unread_prefixes: Set[str],
+    missing: Sequence[str],
+) -> Dict[str, Dict[str, Any]]:
+    """Per configured folder: when it was last checked, how many notes it holds and when one last changed.
+
+    A folder that was not listed in this pass keeps its earlier checked_at, so a frozen folder shows its age.
+    """
+    row = conn.execute("SELECT value FROM meta WHERE key = 'folders'").fetchone()
+    try:
+        before = json.loads(row[0]) if row else {}
+    except ValueError:
+        before = {}
+    report: Dict[str, Dict[str, Any]] = {}
+    for folder in configured_folders():
+        docs, newest = conn.execute(
+            "SELECT COUNT(*), MAX(indexed_at) FROM documents WHERE substr(rel_path, 1, ?) = ?",
+            (len(folder) + 1, f"{folder}/"),
+        ).fetchone()
+        listed = vault_listed and f"{folder}/" not in unread_prefixes
+        checked_at = now_iso if listed else (before.get(folder) or {}).get("checked_at")
+        report[folder] = {"checked_at": checked_at, "documents": int(docs), "last_change_indexed_at": newest}
+        if folder in missing:
+            report[folder]["missing"] = True
+    return report
+
+
 def run_index_pass(
     db_path: str,
     vault_root: Optional[str],
@@ -70,6 +100,8 @@ def run_index_pass(
     vacuum: bool = False,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
+    if vault_root:
+        assert_config_usable()
     iopol = enforce_no_hydrate_policy()
     if sys.platform == "darwin" and not iopol.get("applied"):
         raise RuntimeError(
@@ -134,11 +166,22 @@ def run_index_pass(
         except OSError:
             pass
 
-        candidates, completed_prefixes, scan_errors = collect_allowlisted_files(vault_root, oracle_root, stats)
+        candidates, completed_prefixes, unread_prefixes, scan_errors = collect_allowlisted_files(vault_root, oracle_root, stats)
         stats["incomplete_scan"] = len(scan_errors) > 0
         stats["scan_errors"] = scan_errors[:10]
         if full_rebuild and scan_errors:
             raise RuntimeError(f"INCOMPLETE_SCAN: aborting full rebuild before wiping index ({scan_errors[:3]})")
+
+        vault_listed = bool(vault_root) and "vault_root_unavailable" not in scan_errors
+        folder_prefixes = tuple(f"{d}/" for d in configured_folders())
+
+        def is_droppable(rel: str) -> bool:
+            """An unseen row goes only when its folder was listed, or is no longer configured at all."""
+            if rel.startswith(tuple(unread_prefixes)):
+                return False
+            if rel.startswith(tuple(completed_prefixes)):
+                return True
+            return vault_listed and not rel.startswith("oracle/") and not rel.startswith(folder_prefixes)
 
         seen_rel_paths: Set[str] = set()
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -161,7 +204,7 @@ def run_index_pass(
                 # except always purge rows residing in excluded directories (e.g. checkpoint-history/)
                 for rel_p, (d_id, _, _, _) in list(existing.items()):
                     excluded_row = is_path_in_excluded_dir(rel_p)
-                    if excluded_row or any(rel_p.startswith(pref) for pref in completed_prefixes):
+                    if excluded_row or is_droppable(rel_p):
                         conn.execute("DELETE FROM documents WHERE doc_id = ?", (d_id,))
                         del existing[rel_p]
                         if excluded_row:
@@ -267,9 +310,9 @@ def run_index_pass(
                 """
                 INSERT INTO documents(
                     rel_path, abs_path, source_root, sha256, size_bytes, mtime_ns,
-                    entity, doc_type, status, authority_rank, title, doc_date,
+                    entity, doc_type, status, lane, authority_rank, title, doc_date,
                     valid_from, superseded_by, l0_abstract, indexed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rel_path,
@@ -281,6 +324,7 @@ def run_index_pass(
                     doc_info["entity"],
                     doc_info["doc_type"],
                     doc_info["status"],
+                    doc_info["lane"],
                     doc_info["authority_rank"],
                     doc_info["title"],
                     doc_info["doc_date"],
@@ -370,7 +414,7 @@ def run_index_pass(
                 conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
                 stats["deleted"] += 1
             elif rel_path not in seen_rel_paths:
-                if any(rel_path.startswith(pref) for pref in completed_prefixes):
+                if is_droppable(rel_path):
                     conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
                     stats["deleted"] += 1
 
@@ -396,7 +440,9 @@ def run_index_pass(
         }
         stats["counts"] = counts
 
+        stats["folders"] = folder_report(conn, now_iso, vault_listed, unread_prefixes, stats.get("missing_folders", []))
         meta_entries = {
+            "folders": json.dumps(stats["folders"], separators=(",", ":")),
             "schema_version": "athena-index-v1",
             "schema_revision": SCHEMA_REVISION,
             "privacy_version": PRIVACY_RULES_VERSION,
@@ -416,7 +462,10 @@ def run_index_pass(
             conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')")
         if vacuum:
             conn.execute("VACUUM")
+        if vacuum or stats["indexed"] > 0 or stats["deleted"] > 0:
+            # Without this the write-ahead log keeps the size of the largest pass it ever held
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        if vacuum:
             try:
                 os.chmod(db_path, 0o600)
             except OSError:
@@ -462,13 +511,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     vault_arg = args.vault if args.vault and args.vault != "none" else None
     oracle_arg = args.oracle if args.oracle and args.oracle != "none" else None
 
-    result = run_index_pass(
-        db_path=args.db,
-        vault_root=vault_arg,
-        oracle_root=oracle_arg,
-        full_rebuild=args.full,
-        vacuum=args.vacuum,
-    )
+    try:
+        result = run_index_pass(
+            db_path=args.db,
+            vault_root=vault_arg,
+            oracle_root=oracle_arg,
+            full_rebuild=args.full,
+            vacuum=args.vacuum,
+        )
+    except ConfigRefused as ex:
+        print(str(ex), file=sys.stderr)
+        return 78  # EX_CONFIG
     print(json.dumps(result, separators=(",", ":")))
     return 0
 

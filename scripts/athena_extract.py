@@ -6,66 +6,17 @@ Python 3.9+ stdlib only. Zero external dependencies.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-
-def _load_entities_config() -> Dict[str, Any]:
-    """Load optional local entity/directory configuration from ATHENA_ENTITIES_JSON."""
-    cfg_path = os.environ.get("ATHENA_ENTITIES_JSON", "").strip()
-    if not cfg_path or not os.path.isfile(cfg_path):
-        return {}
-    try:
-        with open(cfg_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-_ENTITIES_CFG = _load_entities_config()
-
-# Curated vault allowlist (relative to vault root; override via ATHENA_ENTITIES_JSON)
-_DEFAULT_CURATED_VAULT_DIRS: Tuple[str, ...] = (
-    "00 Command Centre", "01 Meetings & Comms/01 Processed", "01 Meetings & Comms/02 Comms Log",
-    "02 Acme", "03 Northwind", "04 Aurora", "07 Knowledge", "09 AI Tools/Agent Setup",
-)
-CURATED_VAULT_DIRS: Tuple[str, ...] = tuple(
-    str(d) for d in _ENTITIES_CFG.get("curated_vault_dirs", _DEFAULT_CURATED_VAULT_DIRS) if isinstance(d, str) and d.strip()
-) or _DEFAULT_CURATED_VAULT_DIRS
-
-_EXTRA_DENIED = frozenset(
-    str(s).strip().lower()
-    for s in list(_ENTITIES_CFG.get("extra_denied_segments", []))
-    + [x for x in os.environ.get("ATHENA_EXTRA_DENIED_DIRS", "").split(",") if x.strip()]
-    if isinstance(s, str) and s.strip()
+from athena_policy import (
+    ENTITIES_CFG as _ENTITIES_CFG,
+    classify_lane,
+    is_path_segment_denied,
+    norm_slash as _norm_slash,
 )
 
-EXCLUDED_DIR_NAMES = frozenset({
-    ".git", ".obsidian", ".smart-env", ".ssh", ".aws", ".m365-tokens",
-    "node_modules", "__pycache__", "checkpoint-history",
-}) | _EXTRA_DENIED
-
-DENIED_SEGMENTS = frozenset({
-    "health", "tax", "taxes", "payroll", "personal-finance", "credentials", "tokens",
-    ".ssh", ".aws", ".git", ".obsidian", ".smart-env", ".m365-tokens", "node_modules",
-}) | _EXTRA_DENIED
-
-DENIED_SUBSTRINGS_IN_SEGMENT: Tuple[str, ...] = ("commissions", "compensation")
-DENIED_SUFFIXES: Tuple[str, ...] = (".key", ".pem", ".p12", ".pfx", ".keychain")
-DENIED_BASENAME_PREFIXES: Tuple[str, ...] = (".env", "id_rsa", "id_ed25519")
-
-# SQL LIKE patterns for post-index fail-closed invariant verification
-SQL_DENIED_LIKE_PATTERNS: Tuple[str, ...] = (
-    "%/health/%", "health/%", "%/tax/%", "tax/%", "%/taxes/%", "taxes/%",
-    "%/payroll/%", "payroll/%", "%/personal-finance/%", "personal-finance/%",
-    "%/credentials/%", "credentials/%", "%/tokens/%", "tokens/%",
-    "%commissions%", "%compensation%", "%/.env", "%/.env.%", ".env", ".env.%",
-    "%/id\\_rsa%", "%/id\\_ed25519%", "%.key", "%.pem", "%.p12", "%.pfx", "%.keychain",
-    "%/.ssh/%", "%/.aws/%", "%/.m365-tokens/%",
-)
 
 # Secret / credential / payment-card drop patterns
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
@@ -134,41 +85,6 @@ CARD_SPECS: Tuple[Dict[str, Any], ...] = tuple(
 _ENTITY_PATH_RULES: Tuple[Dict[str, Any], ...] = tuple(
     r for r in _ENTITIES_CFG.get("entity_path_rules", ()) if isinstance(r, dict) and r.get("entity")
 )
-
-
-def _norm_slash(p: str) -> str:
-    return p.replace("\\", "/")
-
-
-def _path_segments_lower(p: str) -> List[str]:
-    return [seg.lower() for seg in _norm_slash(p).split("/") if seg]
-
-
-def is_path_in_excluded_dir(p: str) -> bool:
-    """Return True if any directory component of relative path p is in EXCLUDED_DIR_NAMES."""
-    segs = _path_segments_lower(p)
-    return any(seg in EXCLUDED_DIR_NAMES for seg in segs[:-1])
-
-
-def is_path_segment_denied(p: str) -> Tuple[bool, str]:
-    segs = _path_segments_lower(p)
-    if not segs:
-        return True, "empty_path"
-    for i, seg in enumerate(segs):
-        if seg in DENIED_SEGMENTS:
-            return True, f"denied_dir:{seg}"
-        for sub in DENIED_SUBSTRINGS_IN_SEGMENT:
-            if sub in seg:
-                return True, f"denied_segment:{sub}"
-        if seg == "08 personal" and i + 1 < len(segs) and segs[i + 1] in ("health", "tax"):
-            return True, f"denied_personal:{segs[i + 1]}"
-    base = segs[-1]
-    if base == ".env" or base.startswith(".env.") or base.startswith("id_rsa") or base.startswith("id_ed25519"):
-        return True, "denied_secret_file"
-    for suf in DENIED_SUFFIXES:
-        if base.endswith(suf):
-            return True, f"denied_suffix:{suf}"
-    return False, ""
 
 
 def is_path_denied(raw_path: str, real_path: str, canonical_roots: Sequence[str]) -> Tuple[bool, str]:
@@ -316,7 +232,7 @@ def parse_frontmatter(text: str) -> Tuple[Dict[str, Any], int]:
 
 
 def classify_document(rel_path: str, source_root_kind: str, meta: Dict[str, Any]) -> Dict[str, Any]:
-    """Determine doc_type, entity, status, authority_rank, title, doc_date, valid_from, superseded_by."""
+    """Determine doc_type, entity, status, lane, authority_rank, title, doc_date, valid_from, superseded_by."""
     norm = _norm_slash(rel_path)
     low = norm.lower()
     base = os.path.basename(norm)
@@ -390,7 +306,7 @@ def classify_document(rel_path: str, source_root_kind: str, meta: Dict[str, Any]
     raw_status = str(meta.get("status") or "").strip().lower()
     if raw_superseded_by or raw_status in ("superseded", "merged", "replaced"):
         status = "superseded"
-    elif low.startswith("99 archive/") or raw_status in (
+    elif low.startswith("99 archive/") or "/archive/" in low or "/99 archive/" in low or raw_status in (
         "archived",
         "closed",
         "done",
@@ -401,10 +317,12 @@ def classify_document(rel_path: str, source_root_kind: str, meta: Dict[str, Any]
         "canceled",
     ):
         status = "archived"
-    elif raw_status in ("draft", "wip"):
+    elif raw_status == "wip" or raw_status.startswith("draft"):
         status = "draft"
     elif raw_status == "parked":
         status = "parked"
+    elif not raw_status:
+        status = "no status"
     else:
         status = "active"
 
@@ -449,6 +367,7 @@ def classify_document(rel_path: str, source_root_kind: str, meta: Dict[str, Any]
         "doc_type": doc_type,
         "entity": entity,
         "status": status,
+        "lane": classify_lane(norm, source_root_kind, doc_type, status),
         "authority_rank": authority_rank,
         "title": title[:200],
         "doc_date": doc_date,
@@ -515,7 +434,7 @@ def format_chunk_context_header(
             parts.append(f"Entity: {ent_label}")
     if status:
         st = status.strip().lower()
-        if st:
+        if st and st != "no status":
             parts.append(f"Status: {st}")
     if doc_date:
         dd = doc_date.strip()

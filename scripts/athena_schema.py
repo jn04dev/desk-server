@@ -12,14 +12,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from athena_extract import (
     CARD_SPECS,
-    SQL_DENIED_LIKE_PATTERNS,
     contains_secret,
-    is_path_in_excluded_dir,
-    is_path_segment_denied,
 )
+from athena_policy import SQL_DENIED_LIKE_PATTERNS, is_path_in_excluded_dir, is_path_segment_denied
 
-PRIVACY_RULES_VERSION = "athena-privacy-v1.7"
-SCHEMA_REVISION = "athena-schema-v1.7"
+PRIVACY_RULES_VERSION = "athena-privacy-v1.8"
+SCHEMA_REVISION = "athena-schema-v1.8"
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
@@ -42,7 +40,8 @@ CREATE TABLE IF NOT EXISTS documents (
     mtime_ns INTEGER NOT NULL,
     entity TEXT NOT NULL DEFAULT 'global',
     doc_type TEXT NOT NULL DEFAULT 'NOTE',
-    status TEXT NOT NULL DEFAULT 'active',
+    status TEXT NOT NULL DEFAULT 'no status',
+    lane TEXT NOT NULL DEFAULT 'notes',
     authority_rank INTEGER NOT NULL DEFAULT 40,
     title TEXT NOT NULL,
     doc_date TEXT,
@@ -75,8 +74,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     body,
     content='chunks',
     content_rowid='chunk_id',
-    tokenize="unicode61 tokenchars '-_' remove_diacritics 2",
-    prefix='2 3 4'
+    tokenize="unicode61 tokenchars '-_' remove_diacritics 2"
 );
 
 CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
@@ -159,13 +157,21 @@ def ensure_schema_migrations(conn: sqlite3.Connection) -> bool:
         conn.execute("ALTER TABLE facts ADD COLUMN extracted_status TEXT NOT NULL DEFAULT 'active'")
         needs_full_rebuild = True
 
+    doc_cols = {row[1] for row in conn.execute("PRAGMA table_info(documents)").fetchall()}
+    if "lane" not in doc_cols:
+        conn.execute("ALTER TABLE documents ADD COLUMN lane TEXT NOT NULL DEFAULT 'notes'")
+        needs_full_rebuild = True
+
     chunk_cols = {row[1] for row in conn.execute("PRAGMA table_info(chunks)").fetchall()}
     fts_cols = {row[1] for row in conn.execute("PRAGMA table_info(chunks_fts)").fetchall()}
     trigger_rows = conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN ('chunks_ai', 'chunks_ad', 'chunks_au')"
     ).fetchall()
     triggers_stale = len(trigger_rows) < 3 or any("context_header" not in (row[1] or "") for row in trigger_rows)
-    if "context_header" not in chunk_cols or "context_header" not in fts_cols or triggers_stale:
+    # The prefix index was never queried and was most of the file's size
+    fts_sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'chunks_fts'").fetchone()
+    fts_has_prefix = "prefix=" in str(fts_sql[0] if fts_sql else "")
+    if "context_header" not in chunk_cols or "context_header" not in fts_cols or triggers_stale or fts_has_prefix:
         if "context_header" not in chunk_cols:
             conn.execute("ALTER TABLE chunks ADD COLUMN context_header TEXT NOT NULL DEFAULT ''")
         conn.execute("DROP TRIGGER IF EXISTS chunks_ai")

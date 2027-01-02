@@ -75,11 +75,11 @@ The `approvals` block of `config.json` sets the approval timeout and the guard s
 
 ### Custom ATHENA Entities (`ATHENA_ENTITIES_JSON`)
 
-You can point `ATHENA_ENTITIES_JSON` at a local JSON file to customize vault folders, entity path rules, and dossier cards without modifying source code:
+List your own vault folders, entity path rules and dossier cards in `~/.desk-v2/athena-entities.json`, or in the file `ATHENA_ENTITIES_JSON` names. The indexer does not run without one: the built-in list holds example names, and an index built from them would stop refreshing your real folders while old results kept coming back.
 
 ```json
 {
-  "curated_vault_dirs": ["00 Command Centre", "02 Acme", "07 Knowledge"],
+  "curated_vault_dirs": ["00 Command Centre", "02 My Company", "07 Knowledge"],
   "extra_denied_segments": [".private-tokens"],
   "card_specs": [
     { "key": "acme", "display": "Acme Corp", "kind": "entity", "entity": "acme", "aliases": ["acme", "acme corp"] }
@@ -89,6 +89,19 @@ You can point `ATHENA_ENTITIES_JSON` at a local JSON file to customize vault fol
   ]
 }
 ```
+
+`06 Work Projects` is always included. Review rounds, gate runs, build output, `checkpoint-history` and dated backups are skipped, and a folder named `08 Personal` is refused wherever its name appears in a path, both when indexing and when answering.
+
+### Searching with `athena-q`
+
+```bash
+clang -O2 -Wall -Wextra -Werror -o athena-q tools/athena-q/*.c -lsqlite3
+athena-q "words from the question"          # ranked by any word; five notes
+athena-q --full --lane logs,oracles "words" # ten results from other lanes
+athena-q --open "<handle from a hit>"
+```
+
+Each note is in one lane: `notes` (searched by default), `logs` (project logs, daily notes, transcripts), `oracles`, or `history` (superseded and archived). A reply's `hidden` field counts better-ranked notes in lanes you did not search, and `index_warning` appears when the index is not being refreshed. If Desk Server cannot be reached, `athena-q` reads `~/.athena/index.db` directly and marks the reply `"source":"index-file"`.
 
 ## Packages and Scripts
 
