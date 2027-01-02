@@ -446,11 +446,11 @@ describe("ATHENA Fast Index v1 — Security & Temporal Hardening Regressions", (
         "---\ntitle: Chain Mar\ntype: dd\nentity: northwind\nvalid_from: 2026-03-01\nfacts:\n  - subject: northwind\n    attribute: hourly_rate\n    value: 120\n    valid_from: 2026-03-01\n---\nRate Mar 120.\n"
       );
 
-      // Nested file below pickups/ must NOT be indexed (pickups/*.md is non-recursive)
+      // Pickups filed in dated subfolders are indexed
       writeFileRel(
         vaultRoot,
         "06 Work Projects/erp-upgrade/pickups/nested/deep.md",
-        "# Nested Pickup\nNESTED_PICKUP_EXCLUDED_MARKER_444\n"
+        "# Nested Pickup\nNESTED_PICKUP_MARKER_444\n"
       );
 
       // Active global fact (not superseded) to verify person cards never inherit global facts
@@ -498,14 +498,13 @@ describe("ATHENA Fast Index v1 — Security & Temporal Hardening Regressions", (
       const r1 = await athena.triggerReindex(true);
       expect(r1.ok, r1.error).toBe(true);
 
-      // 2. Stripe/GitHub secrets, 19-digit PAN, OpenPGP key, superseded_by secret, and nested pickups never leak
+      // 2. Stripe/GitHub secrets, 19-digit PAN, OpenPGP key, and superseded_by secret never leak
       for (const sec of [
         ["sk", "live", "ABCDEFGHIJKLMNOP1234567890"].join("_"),
         ["github", "pat", "11ABCDEF1234567890ABCDEF123456"].join("_"),
         "4532015112830366005",
         "PGP_PRIVATE_BODY_SECRET_LINE",
         ["sk", "live", "SUPERSESSIONSECRET1234567890"].join("_"),
-        "NESTED_PICKUP_EXCLUDED_MARKER_444",
       ]) {
         const rec = athena.recall({ q: sec, includeHistory: true }) as { hits: unknown[] };
         expect(rec.hits).toHaveLength(0);

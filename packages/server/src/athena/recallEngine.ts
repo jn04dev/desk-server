@@ -3,8 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { appendRecallMetric, isoUtc, safeParseJson } from "./briefStore.js";
 import {
   ATHENA_PRIVACY_VERSION,
-  buildFtsAndQuery,
-  buildFtsOrFallbackQuery,
+  buildAnyWordQuery,
   extractQueryIdentifiers,
   extractQueryKeywords,
   foldAccents,
@@ -16,11 +15,37 @@ import {
 const COMPACT_HIT_LIMIT = 5;
 const FULL_HIT_LIMIT = 10;
 
+/** Passages ranked per search. Deep enough to fill the hit list after one-hit-per-note and lane filtering. */
+const RANKED_PASSAGES = 300;
+
+/** Every note sits in one lane. Only "notes" is searched by default; each hit names its lane. */
+export const ATHENA_LANES = ["notes", "logs", "oracles", "history"] as const;
+export type AthenaLane = (typeof ATHENA_LANES)[number];
+
 export interface RecallEngineParams {
   readonly q?: string;
   readonly entity?: string;
   readonly detail?: "compact" | "full";
+  /** Adds the history lane (superseded and archived notes) to whichever lanes are searched. */
   readonly includeHistory?: boolean;
+  readonly lanes?: ReadonlyArray<AthenaLane>;
+}
+
+/** Parse a lane list such as "logs,oracles", "transcripts" or "all". Returns null when a name is unknown. */
+export function parseLanes(raw: string | undefined): ReadonlyArray<AthenaLane> | null {
+  const names = (raw ?? "").toLowerCase().split(",").map((s) => s.trim()).filter(Boolean);
+  if (names.length === 0) return ["notes"];
+  const out = new Set<AthenaLane>();
+  for (const name of names) {
+    if (name === "all") {
+      for (const lane of ATHENA_LANES) out.add(lane);
+      continue;
+    }
+    const lane = name === "transcripts" ? "logs" : name;
+    if (!(ATHENA_LANES as ReadonlyArray<string>).includes(lane)) return null;
+    out.add(lane as AthenaLane);
+  }
+  return [...out];
 }
 
 function escapeLikePattern(raw: string): string {
@@ -32,15 +57,6 @@ export function isPrivacyVersionCurrent(conn: DatabaseSync): boolean {
     | { value: string }
     | undefined;
   return pvRow?.value === ATHENA_PRIVACY_VERSION;
-}
-
-function hasContextHeaderFtsColumn(conn: DatabaseSync): boolean {
-  try {
-    const cols = conn.prepare("PRAGMA table_info(chunks_fts)").all() as Array<{ name?: string }>;
-    return cols.some((c) => c.name === "context_header");
-  } catch {
-    return false;
-  }
 }
 
 export function queryMatchingFacts(
@@ -233,6 +249,65 @@ export function findMatchingCards(
   }));
 }
 
+interface RankedRow {
+  readonly start_line: number;
+  readonly end_line: number;
+  readonly body: string;
+  readonly rel_path: string;
+  readonly title: string;
+  readonly doc_type: string;
+  readonly doc_date: string | null;
+  readonly status: string;
+  readonly lane: string;
+  readonly superseded_by: string | null;
+}
+
+const HIT_COLUMNS = "d.rel_path, d.title, d.doc_type, d.doc_date, d.status, d.lane, d.superseded_by";
+
+/** Collects hits from the searched lanes and counts the notes it passed over in the other lanes. */
+function makeHitCollector(lanes: ReadonlySet<string>, hitLimit: number, maxPerDoc: number, snippetMax: number) {
+  const hits: Array<Record<string, unknown>> = [];
+  const seenHandles = new Set<string>();
+  const perDoc = new Map<string, number>();
+  const hiddenDocs = new Map<string, string>();
+
+  return {
+    hits,
+    /** Returns false once the limit given is reached. */
+    add(row: RankedRow, match: string, limit = hitLimit): boolean {
+      if (hits.length >= Math.min(limit, hitLimit)) return false;
+      if (isAthenaPathDenied(row.rel_path)) return true;
+      if (!lanes.has(row.lane)) {
+        hiddenDocs.set(row.rel_path, row.lane);
+        return true;
+      }
+      const handle = `${row.rel_path}:L${row.start_line}-L${row.end_line}`;
+      const count = perDoc.get(row.rel_path) ?? 0;
+      if (seenHandles.has(handle) || count >= maxPerDoc) return true;
+      seenHandles.add(handle);
+      perDoc.set(row.rel_path, count + 1);
+      hits.push({
+        handle,
+        title: row.title,
+        lane: row.lane,
+        doc_type: row.doc_type,
+        date: row.doc_date,
+        status: row.status,
+        ...(row.superseded_by ? { superseded_by: row.superseded_by } : {}),
+        match,
+        snippet: formatSnippet(row.body, snippetMax),
+      });
+      return true;
+    },
+    hidden(): Record<string, unknown> | null {
+      if (hiddenDocs.size === 0) return null;
+      const byLane: Record<string, number> = {};
+      for (const lane of hiddenDocs.values()) byLane[lane] = (byLane[lane] ?? 0) + 1;
+      return { count: hiddenDocs.size, by_lane: byLane, show_with: `--lane ${Object.keys(byLane).sort().join(",")}` };
+    },
+  };
+}
+
 export function runRecallQuery(
   conn: DatabaseSync,
   params: RecallEngineParams,
@@ -242,49 +317,20 @@ export function runRecallQuery(
   const q = (params.q ?? "").trim().slice(0, 500);
   const entity = params.entity?.trim().slice(0, 80) || undefined;
   const detail: "compact" | "full" = params.detail === "full" ? "full" : "compact";
-  const includeHistory = params.includeHistory === true;
+  const lanes = new Set<string>(params.lanes && params.lanes.length > 0 ? params.lanes : ["notes"]);
+  if (params.includeHistory === true) lanes.add("history");
+  const includeHistory = lanes.has("history");
   const hitLimit = detail === "full" ? FULL_HIT_LIMIT : COMPACT_HIT_LIMIT;
-  const snippetMax = detail === "full" ? 420 : 140;
 
   const ids = extractQueryIdentifiers(q);
   const keywords = extractQueryKeywords(q);
   const nonIdKeywords = ids.length > 0 ? extractQueryKeywords(stripQueryIdentifiers(q)) : keywords;
-  const hits: Array<Record<string, unknown>> = [];
-  const seenHandles = new Set<string>();
-  const docHitCounts = new Map<string, number>();
-  const maxHitsPerDoc = detail === "full" ? 2 : 1;
+  const collector = makeHitCollector(lanes, hitLimit, detail === "full" ? 2 : 1, detail === "full" ? 420 : 140);
+  const { hits } = collector;
   const stagesUsed: string[] = [];
-
-  const statusClause = includeHistory ? "" : "AND d.status NOT IN ('superseded', 'archived')";
   const entityFilterNorm = entity ? foldAccents(entity).toLowerCase() : null;
-
-  const pushHit = (hit: {
-    handle: string;
-    rel_path: string;
-    title: string;
-    doc_type: string;
-    date: string | null;
-    status: string;
-    superseded_by: string | null;
-    match_kind: string;
-    snippet: string;
-  }) => {
-    if (isAthenaPathDenied(hit.rel_path) || seenHandles.has(hit.handle)) return;
-    const perDoc = docHitCounts.get(hit.rel_path) ?? 0;
-    if (perDoc >= maxHitsPerDoc) return;
-    seenHandles.add(hit.handle);
-    docHitCounts.set(hit.rel_path, perDoc + 1);
-    hits.push({
-      handle: hit.handle,
-      title: hit.title,
-      doc_type: hit.doc_type,
-      date: hit.date,
-      status: hit.status,
-      ...(hit.superseded_by ? { superseded_by: hit.superseded_by } : {}),
-      match: hit.match_kind,
-      snippet: formatSnippet(hit.snippet, snippetMax),
-    });
-  };
+  const entitySql = entityFilterNorm ? "AND lower(d.entity) = ?" : "";
+  const entityParams = entityFilterNorm ? [entityFilterNorm] : [];
 
   let cards: Array<Record<string, unknown>> = [];
   let facts: Array<Record<string, unknown>> = [];
@@ -295,55 +341,24 @@ export function runRecallQuery(
   try {
     privacyCurrent = isPrivacyVersionCurrent(conn);
     if (privacyCurrent) {
-      // Stage 1: Exact ID / money / area lookup
+      // Stage 1: exact ID / money / area lookup. With other words in the query, leave room for ranked matches.
       if (ids.length > 0) {
         stagesUsed.push("exact_id");
-        const ph = ids.map(() => "?").join(",");
-        const entitySql = entityFilterNorm ? "AND lower(d.entity) = ?" : "";
-        const sqlParams: Array<string | number> = [...ids];
-        if (entityFilterNorm) sqlParams.push(entityFilterNorm);
-        sqlParams.push(hitLimit * 2);
-
+        const idLimit = nonIdKeywords.length > 0 ? Math.ceil(hitLimit / 2) : hitLimit;
         const rows = conn
           .prepare(
-            `SELECT i.norm_key, i.id_kind, i.line_num, i.snippet,
-                    d.rel_path, d.title, d.doc_type, d.doc_date, d.status, d.superseded_by, d.authority_rank,
-                    c.start_line, c.end_line
+            `SELECT i.norm_key, COALESCE(c.start_line, i.line_num) AS start_line,
+                    COALESCE(c.end_line, i.line_num) AS end_line, i.snippet AS body, ${HIT_COLUMNS}
              FROM identifiers i
              JOIN documents d ON d.doc_id = i.doc_id
              LEFT JOIN chunks c ON c.chunk_id = i.chunk_id
-             WHERE i.norm_key IN (${ph}) ${statusClause} ${entitySql}
+             WHERE i.norm_key IN (${ids.map(() => "?").join(",")}) ${entitySql}
              ORDER BY d.authority_rank DESC, COALESCE(d.doc_date, '') DESC, d.rel_path ASC, i.line_num ASC
              LIMIT ?`
           )
-          .all(...sqlParams) as Array<{
-          norm_key: string;
-          id_kind: string;
-          line_num: number;
-          snippet: string;
-          rel_path: string;
-          title: string;
-          doc_type: string;
-          doc_date: string | null;
-          status: string;
-          superseded_by: string | null;
-          start_line: number | null;
-          end_line: number | null;
-        }>;
-
+          .all(...ids, ...entityParams, RANKED_PASSAGES) as unknown as Array<RankedRow & { norm_key: string }>;
         for (const r of rows) {
-          if (hits.length >= hitLimit) break;
-          pushHit({
-            handle: `${r.rel_path}:L${r.start_line ?? r.line_num}-L${r.end_line ?? r.line_num}`,
-            rel_path: r.rel_path,
-            title: r.title,
-            doc_type: r.doc_type,
-            date: r.doc_date,
-            status: r.status,
-            superseded_by: r.superseded_by,
-            match_kind: `id:${r.norm_key}`,
-            snippet: r.snippet,
-          });
+          if (!collector.add(r, `id:${r.norm_key}`, idLimit)) break;
         }
       }
 
@@ -356,75 +371,32 @@ export function runRecallQuery(
       );
       facts = queryMatchingFacts(conn, factSubjects, keywords, includeHistory, Boolean(entityFilterNorm));
 
-      const bm25Expr = hasContextHeaderFtsColumn(conn)
-        ? "bm25(chunks_fts, 4.0, 2.0, 1.5, 1.0)"
-        : "bm25(chunks_fts, 4.0, 2.0, 1.0)";
-
-      const runFtsStage = (stageName: string, ftsExpr: string) => {
-        if (hits.length >= hitLimit) return;
-        stagesUsed.push(stageName);
-        const entitySql = entityFilterNorm ? "AND lower(d.entity) = ?" : "";
-        const sqlParams: Array<string | number> = [ftsExpr];
-        if (entityFilterNorm) sqlParams.push(entityFilterNorm);
-        sqlParams.push(hitLimit * 3);
-
-        try {
-          const rows = conn
+      // Stage 3: plain any-word keyword ranking over every lane, so the collector can count what it hides
+      const anyWord = buildAnyWordQuery(hits.length > 0 && ids.length > 0 ? nonIdKeywords : keywords);
+      if (anyWord && hits.length < hitLimit) {
+        stagesUsed.push("any_word");
+        const ranked = (laneSql: string, laneParams: ReadonlyArray<string>): ReadonlyArray<RankedRow> =>
+          conn
             .prepare(
-              `SELECT c.start_line, c.end_line, c.heading_path, c.body,
-                      d.rel_path, d.title, d.doc_type, d.doc_date, d.status, d.superseded_by, d.authority_rank,
-                      ${bm25Expr} AS bm25_score
+              `SELECT c.start_line, c.end_line, c.body, ${HIT_COLUMNS}
                FROM chunks_fts
                JOIN chunks c ON c.chunk_id = chunks_fts.rowid
                JOIN documents d ON d.doc_id = c.doc_id
-               WHERE chunks_fts MATCH ? ${statusClause} ${entitySql}
-               ORDER BY (bm25_score * (CASE WHEN d.authority_rank >= 100 THEN 1.5 WHEN d.authority_rank >= 75 THEN 1.2 ELSE 0.9 END)) ASC,
-                        d.authority_rank DESC, COALESCE(d.doc_date, '') DESC, d.rel_path ASC, c.start_line ASC
-               LIMIT ?`
+               WHERE chunks_fts MATCH ? ${entitySql} ${laneSql}
+               ORDER BY bm25(chunks_fts, 4.0, 2.0, 1.5, 1.0) ASC, d.rel_path ASC, c.start_line ASC
+               LIMIT ${RANKED_PASSAGES}`
             )
-            .all(...sqlParams) as Array<{
-            start_line: number;
-            end_line: number;
-            heading_path: string;
-            body: string;
-            rel_path: string;
-            title: string;
-            doc_type: string;
-            doc_date: string | null;
-            status: string;
-            superseded_by: string | null;
-          }>;
+            .all(anyWord, ...entityParams, ...laneParams) as unknown as ReadonlyArray<RankedRow>;
 
-          for (const r of rows) {
-            if (hits.length >= hitLimit) break;
-            pushHit({
-              handle: `${r.rel_path}:L${r.start_line}-L${r.end_line}`,
-              rel_path: r.rel_path,
-              title: r.title,
-              doc_type: r.doc_type,
-              date: r.doc_date,
-              status: r.status,
-              superseded_by: r.superseded_by,
-              match_kind: stageName,
-              snippet: r.body,
-            });
-          }
-        } catch {
-          // Malformed FTS syntax never crashes the route
+        for (const r of ranked("", [])) {
+          if (!collector.add(r, "any_word")) break;
         }
-      };
-
-      // Stage 3: Stripped EN/ES stop-words AND query (stop early when exact_id covers query)
-      const ftsKeywords = hits.length > 0 && ids.length > 0 ? nonIdKeywords : keywords;
-      if (hits.length < hitLimit && ftsKeywords.length > 0) {
-        const andExpr = buildFtsAndQuery(ftsKeywords);
-        if (andExpr) runFtsStage("fts_and", andExpr);
-      }
-
-      // Stage 4: Rarest 3 to 4 stripped keywords OR fallback ONLY when AND returned too few
-      if (hits.length < Math.min(3, hitLimit) && ftsKeywords.length >= 2) {
-        const orExpr = buildFtsOrFallbackQuery(ftsKeywords, 4);
-        if (orExpr) runFtsStage("fts_or_fallback", orExpr);
+        // Another lane can fill the whole ranked window; then rank the searched lanes on their own
+        if (hits.length < hitLimit) {
+          for (const r of ranked(`AND d.lane IN (${[...lanes].map(() => "?").join(",")})`, [...lanes])) {
+            if (!collector.add(r, "any_word")) break;
+          }
+        }
       }
     } else {
       stagesUsed.push("privacy_upgrade_pending");
@@ -439,12 +411,14 @@ export function runRecallQuery(
     throw err;
   }
 
+  const hidden = collector.hidden();
   const durationMs = Number((performance.now() - t0).toFixed(3));
   appendRecallMetric(opts.metricsPath, {
     ts: isoUtc(opts.clock()),
     route: "recall",
     duration_ms: durationMs,
     stages: stagesUsed,
+    lanes: [...lanes],
     hit_count: hits.length,
     card_count: cards.length,
     fact_count: facts.length,
@@ -459,10 +433,12 @@ export function runRecallQuery(
     ok: true,
     ...(privacyCurrent ? {} : { rebuild_required: true }),
     detail,
+    lanes: [...lanes],
     stages: stagesUsed,
     cards,
     facts,
     hits,
+    ...(hidden ? { hidden } : {}),
     as_of: isoUtc(opts.clock()),
   };
 }

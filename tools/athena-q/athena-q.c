@@ -1,8 +1,11 @@
 /*
  * athena-q - Native arm64 loopback CLI shim for ATHENA Fast Index v1.
- * Zero external dependencies. Connects strictly to 127.0.0.1:<port>/api/athena/ routes.
- * Compile: clang -O2 -Wall -Wextra -Werror -arch arm64 -o athena-q tools/athena-q/athena-q.c
+ * Connects strictly to 127.0.0.1:<port>/api/athena/ routes. When Desk Server cannot be reached it reads the
+ * index file directly, read-only (athena_direct.c), through the SQLite that ships with the system.
+ * Compile: clang -O2 -Wall -Wextra -Werror -o athena-q tools/athena-q/athena-q.c tools/athena-q/athena_direct.c -lsqlite3
  */
+#include "athena_direct.h"
+
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -35,8 +38,10 @@ static void print_usage(FILE *out) {
             "  --lines <N>       Max lines for --open (1..60, default 60)\n"
             "  --entity <name>   Scope recall to an entity or card key\n"
             "  --full            Return full recall detail\n"
-            "  --history         Include superseded/archived items in recall\n"
+            "  --lane <names>    Lanes to search: notes (default), logs, oracles, history or all; comma-separated\n"
+            "  --history         Also search the history lane (superseded and archived notes)\n"
             "  --json            Emit raw compact JSON (default)\n"
+            "  --direct          Read the index file without asking Desk Server\n"
             "  --port <N>        Override loopback port (default 8765 or ATHENA_PORT)\n");
 }
 
@@ -177,11 +182,14 @@ static bool fallback_read_start_card(void) {
     return wrote;
 }
 
+/* Set when the failure came before any reply, so the caller may answer from the index file instead. */
+static bool desk_unreachable = false;
+
 static int http_get_loopback(int port, const char *req_path, bool allow_brief_fallback) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         if (allow_brief_fallback && fallback_read_start_card()) return 0;
-        fprintf(stderr, "athena-q: socket failed: %s\n", strerror(errno));
+        desk_unreachable = true;
         return 3;
     }
 
@@ -198,10 +206,9 @@ static int http_get_loopback(int port, const char *req_path, bool allow_brief_fa
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        int saved = errno;
         close(fd);
         if (allow_brief_fallback && fallback_read_start_card()) return 0;
-        fprintf(stderr, "athena-q: cannot connect to 127.0.0.1:%d (%s)\n", port, strerror(saved));
+        desk_unreachable = true;
         return 3;
     }
 
@@ -229,7 +236,7 @@ static int http_get_loopback(int port, const char *req_path, bool allow_brief_fa
         if (n <= 0) {
             close(fd);
             if (allow_brief_fallback && fallback_read_start_card()) return 0;
-            fprintf(stderr, "athena-q: send failed\n");
+            desk_unreachable = true;
             return 3;
         }
         sent += (size_t)n;
@@ -269,7 +276,7 @@ static int http_get_loopback(int port, const char *req_path, bool allow_brief_fa
             free(resp);
             close(fd);
             if (allow_brief_fallback && fallback_read_start_card()) return 0;
-            fprintf(stderr, "athena-q: recv failed\n");
+            desk_unreachable = true;
             return 3;
         }
         if (n == 0) break;
@@ -325,6 +332,8 @@ int main(int argc, char **argv) {
     bool mode_status = false;
     const char *open_handle = NULL;
     const char *entity = NULL;
+    const char *lanes = NULL;
+    bool direct = false;
     bool full_detail = false;
     bool include_history = false;
     int open_lines = 0;
@@ -354,6 +363,14 @@ int main(int argc, char **argv) {
             full_detail = true;
         } else if (strcmp(arg, "--history") == 0) {
             include_history = true;
+        } else if (strcmp(arg, "--direct") == 0) {
+            direct = true;
+        } else if (strcmp(arg, "--lane") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "athena-q: --lane requires a value\n");
+                return 2;
+            }
+            lanes = argv[++i];
         } else if (strcmp(arg, "--json") == 0) {
             /* Compact JSON is already the default wire format */
         } else if (strcmp(arg, "--open") == 0) {
@@ -410,7 +427,8 @@ int main(int argc, char **argv) {
 
     if (mode_status) {
         str_append(path_buf, sizeof(path_buf), &path_len, "/api/athena/status");
-        return http_get_loopback(port, path_buf, false);
+        int rc = direct ? 0 : http_get_loopback(port, path_buf, false);
+        return direct || desk_unreachable ? athena_direct_status() : rc;
     }
 
     if (mode_brief) {
@@ -432,7 +450,8 @@ int main(int argc, char **argv) {
                 return 2;
             }
         }
-        return http_get_loopback(port, path_buf, false);
+        int rc = direct ? 0 : http_get_loopback(port, path_buf, false);
+        return direct || desk_unreachable ? athena_direct_open(open_handle, open_lines) : rc;
     }
 
     if (query_len == 0 && !entity) {
@@ -470,7 +489,17 @@ int main(int argc, char **argv) {
             fprintf(stderr, "athena-q: query too long\n");
             return 2;
         }
+        first_param = false;
+    }
+    if (lanes) {
+        if (!str_append(path_buf, sizeof(path_buf), &path_len, first_param ? "?lane=" : "&lane=") ||
+            !url_encode_append(path_buf, sizeof(path_buf), &path_len, lanes)) {
+            fprintf(stderr, "athena-q: query too long\n");
+            return 2;
+        }
     }
 
-    return http_get_loopback(port, path_buf, false);
+    int rc = direct ? 0 : http_get_loopback(port, path_buf, false);
+    if (!direct && !desk_unreachable) return rc;
+    return athena_direct_recall(query_buf, entity, lanes, include_history, full_detail);
 }

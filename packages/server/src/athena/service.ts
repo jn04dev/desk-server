@@ -16,9 +16,10 @@ import {
   isAthenaPathDenied,
   parseAthenaHandle,
 } from "./queryPlanner.js";
-import { isPrivacyVersionCurrent, runRecallQuery } from "./recallEngine.js";
+import { isPrivacyVersionCurrent, runRecallQuery, type AthenaLane } from "./recallEngine.js";
 
 const DEFAULT_INDEX_INTERVAL_MS = 5 * 60_000;
+const STALE_INDEX_MS = 60 * 60_000;
 const START_CARD_THROTTLE_MS = 15_000;
 const DEFAULT_OPEN_LINES = 60;
 const MAX_OPEN_LINES = 60;
@@ -42,6 +43,7 @@ export interface AthenaRecallParams {
   readonly entity?: string;
   readonly detail?: "compact" | "full";
   readonly includeHistory?: boolean;
+  readonly lanes?: ReadonlyArray<AthenaLane>;
 }
 
 export interface AthenaOpenParams {
@@ -174,6 +176,7 @@ export function createAthenaIndexService(opts: AthenaIndexOptions = {}): AthenaI
         activeChild = null;
         if (code !== 0) {
           const msg = stderr.trim().slice(-600) || `Indexer exited with code ${code}`;
+          if (msg !== lastIndexerError) console.error(`[desk-server] ATHENA index not refreshed: ${msg}`);
           lastIndexerError = msg;
           resolve({ ok: false, error: msg });
           return;
@@ -188,6 +191,17 @@ export function createAthenaIndexService(opts: AthenaIndexOptions = {}): AthenaI
 
     reindexPromise = promise;
     return promise;
+  };
+
+  /** Says so when the index is not being refreshed: old rows keep answering, and would otherwise look healthy. */
+  const indexWarning = (conn: DatabaseSync): string | null => {
+    if (lastIndexerError) return `The index is not refreshing, so results may be old: ${lastIndexerError.slice(0, 300)}`;
+    const row = conn.prepare("SELECT value FROM meta WHERE key = 'indexed_at'").get() as { value: string } | undefined;
+    const indexedMs = row ? Date.parse(row.value) : Number.NaN;
+    if (autoIndex && Number.isFinite(indexedMs) && clock() - indexedMs > STALE_INDEX_MS) {
+      return `The index was last refreshed at ${row!.value}, so results may be old.`;
+    }
+    return null;
   };
 
   return {
@@ -255,6 +269,8 @@ export function createAthenaIndexService(opts: AthenaIndexOptions = {}): AthenaI
         iopolicy: safeParseJson<Record<string, unknown> | null>(meta.iopolicy, null),
         last_build_ms: meta.last_build_ms ? Number(meta.last_build_ms) : null,
         indexed_at: meta.indexed_at ?? null,
+        folders: safeParseJson<Record<string, unknown>>(meta.folders, {}),
+        index_warning: indexWarning(conn),
         indexer_running: activeChild !== null,
         last_indexer_error: lastIndexerError,
         as_of: isoUtc(clock()),
@@ -292,7 +308,10 @@ export function createAthenaIndexService(opts: AthenaIndexOptions = {}): AthenaI
       if (closed) {
         return { ok: false, error: "ATHENA index service is stopped", as_of: isoUtc(clock()) };
       }
-      return runRecallQuery(getDb(), params, { metricsPath, clock });
+      const conn = getDb();
+      const warning = indexWarning(conn);
+      const result = runRecallQuery(conn, params, { metricsPath, clock });
+      return warning ? { ...result, index_warning: warning } : result;
     },
 
     openHandle(params) {

@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS documents (
   mtime_ns INTEGER NOT NULL,
   entity TEXT NOT NULL DEFAULT 'global',
   doc_type TEXT NOT NULL DEFAULT 'NOTE',
-  status TEXT NOT NULL DEFAULT 'active',
+  status TEXT NOT NULL DEFAULT 'no status',
+  lane TEXT NOT NULL DEFAULT 'notes',
   authority_rank INTEGER NOT NULL DEFAULT 40,
   title TEXT NOT NULL,
   doc_date TEXT,
@@ -52,8 +53,7 @@ CREATE TABLE IF NOT EXISTS chunks (
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
   title, heading_path, context_header, body,
   content='chunks', content_rowid='chunk_id',
-  tokenize="unicode61 tokenchars '-_' remove_diacritics 2",
-  prefix='2 3 4'
+  tokenize="unicode61 tokenchars '-_' remove_diacritics 2"
 );
 CREATE TABLE IF NOT EXISTS identifiers (
   norm_key TEXT NOT NULL,

@@ -13,12 +13,14 @@ import stat
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from athena_extract import (
+from athena_extract import is_path_denied
+from athena_policy import (
     CURATED_VAULT_DIRS,
     EXCLUDED_DIR_NAMES,
-    is_path_denied,
+    is_bulk_dir,
+    is_bulk_file,
     is_path_in_excluded_dir,
-    is_path_segment_denied,
+    split_configured,
 )
 
 # Apple TN3150 verified constants on Darwin arm64
@@ -210,30 +212,28 @@ def _verify_no_symlink_subpath(root_dir: str, rel_subpath: str, stats: Dict[str,
     return cur
 
 
-def _is_work_project_top_md_allowed(lower_name: str) -> bool:
-    if not lower_name.endswith(".md"):
-        return False
-    return (
-        lower_name == "agents.md"
-        or lower_name.startswith("pjl")
-        or lower_name.startswith("re - ")
-        or lower_name.startswith("re-")
-    )
+WORK_PROJECTS_DIR = "06 Work Projects"
+
+
+def configured_folders() -> Tuple[str, ...]:
+    """Every vault folder the index maintains: the configured list plus the work projects."""
+    return split_configured((*CURATED_VAULT_DIRS, WORK_PROJECTS_DIR))
 
 
 def collect_allowlisted_files(
     vault_root: Optional[str],
     oracle_root: Optional[str],
     stats: Dict[str, Any],
-) -> Tuple[List[Tuple[str, str, str, str]], Set[str], List[str]]:
-    """Return (candidates, completed_prefixes, scan_errors).
+) -> Tuple[List[Tuple[str, str, str, str]], Set[str], Set[str], List[str]]:
+    """Return (candidates, completed_prefixes, unread_prefixes, scan_errors).
 
-    Only prefixes that enumerated cleanly without directory-read errors enter
-    completed_prefixes so a temporarily unavailable OneDrive root never wipes
-    existing indexed rows.
+    completed_prefixes names every tree that was walked. unread_prefixes names the folders inside them that
+    could not be listed (cloud-only or a read error). A row may be dropped only when its path is under a
+    completed prefix and under no unread one, so a folder OneDrive has not downloaded never loses its rows.
     """
     candidates: List[Tuple[str, str, str, str]] = []
     completed_prefixes: Set[str] = set()
+    unread_prefixes: Set[str] = set()
     scan_errors: List[str] = []
 
     def walk_md_tree(start_dir: str, root_base: str, prefix: str, root_kind: str) -> bool:
@@ -246,7 +246,10 @@ def collect_allowlisted_files(
         if subtree_root != canon_base and not subtree_root.startswith(canon_base + os.sep):
             stats["denied_skipped"] += 1
             return False
-        tree_ok = True
+
+        def rel_key_of(p: str) -> str:
+            return prefix + os.path.relpath(p, root_base).replace("\\", "/")
+
         stack = [start_dir]
         while stack:
             cur = stack.pop()
@@ -262,7 +265,7 @@ def collect_allowlisted_files(
                         try:
                             st = entry.stat(follow_symlinks=False)
                         except OSError as ex:
-                            tree_ok = False
+                            unread_prefixes.add(rel_key_of(entry.path))
                             if ex.errno == errno.EDEADLK:
                                 stats["cloud_only_skipped"] += 1
                             continue
@@ -270,135 +273,55 @@ def collect_allowlisted_files(
                             stats["denied_skipped"] += 1
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            if is_stat_dataless(st):
-                                tree_ok = False
-                                stats["cloud_only_skipped"] += 1
-                                continue
                             real_d = os.path.realpath(entry.path)
                             denied, _ = is_path_denied(entry.path, real_d, [subtree_root])
                             if denied:
                                 stats["denied_skipped"] += 1
                                 continue
+                            rel_dir = rel_key_of(entry.path)
+                            if root_kind == "vault" and is_bulk_dir(rel_dir):
+                                stats["bulk_dirs_skipped"] = stats.get("bulk_dirs_skipped", 0) + 1
+                                continue
+                            if is_stat_dataless(st):
+                                unread_prefixes.add(f"{rel_dir}/")
+                                stats["cloud_only_skipped"] += 1
+                                continue
                             stack.append(entry.path)
                             continue
                         if not low_name.endswith(".md"):
                             continue
-                        rel = os.path.relpath(entry.path, root_base).replace("\\", "/")
-                        rel_key = f"{prefix}{rel}" if prefix else rel
+                        rel_key = rel_key_of(entry.path)
                         if is_path_in_excluded_dir(rel_key):
+                            continue
+                        if root_kind == "vault" and is_bulk_file(rel_key):
+                            stats["bulk_files_skipped"] = stats.get("bulk_files_skipped", 0) + 1
                             continue
                         candidates.append((rel_key, entry.path, root_kind, subtree_root))
             except OSError as ex:
-                tree_ok = False
+                unread_prefixes.add(f"{rel_key_of(cur)}/")
                 if ex.errno == errno.EDEADLK:
                     stats["cloud_only_skipped"] += 1
                 else:
                     scan_errors.append(f"scandir_error:{os.path.basename(cur)}:{ex.errno}")
-        return tree_ok
+        return True
 
     if vault_root:
         if not _is_non_symlink_dir(vault_root):
             scan_errors.append("vault_root_unavailable")
         else:
-            canon_vault = os.path.realpath(vault_root)
-            # 1. Curated vault directories (every path component verified non-symlink)
-            for rel_dir in CURATED_VAULT_DIRS:
-                full_target = os.path.join(vault_root, rel_dir)
-                if not os.path.lexists(full_target):
+            # 1. Configured vault folders, then the work projects (every path component verified non-symlink)
+            missing: List[str] = []
+            for rel_dir in configured_folders():
+                if not os.path.lexists(os.path.join(vault_root, rel_dir)):
+                    missing.append(rel_dir)
                     completed_prefixes.add(f"{rel_dir}/")
                     continue
                 verified = _verify_no_symlink_subpath(vault_root, rel_dir, stats)
-                if verified is not None:
-                    if walk_md_tree(verified, vault_root, "", "vault"):
-                        completed_prefixes.add(f"{rel_dir}/")
-                else:
+                if verified is None or walk_md_tree(verified, vault_root, "", "vault"):
                     completed_prefixes.add(f"{rel_dir}/")
+            stats["missing_folders"] = missing
 
-            # 2. Curated 06 Work Projects: <project>/AGENTS.md, PJL*.md, RE - *.md, pickups/*.md, reports/**/*.md
-            wp_target = os.path.join(vault_root, "06 Work Projects")
-            if not os.path.lexists(wp_target):
-                completed_prefixes.add("06 Work Projects/")
-            else:
-                wp_root = _verify_no_symlink_subpath(vault_root, "06 Work Projects", stats)
-                if wp_root is not None:
-                    wp_ok = True
-                    try:
-                        with os.scandir(wp_root) as it:
-                            for proj in it:
-                                if proj.is_symlink() or not proj.is_dir(follow_symlinks=False):
-                                    if proj.is_symlink():
-                                        stats["denied_skipped"] += 1
-                                    continue
-                                if proj.name in EXCLUDED_DIR_NAMES or proj.name.lower() in EXCLUDED_DIR_NAMES:
-                                    continue
-                                proj_denied, _ = is_path_segment_denied(proj.name)
-                                if proj_denied:
-                                    stats["denied_skipped"] += 1
-                                    continue
-                                proj_canon = os.path.realpath(proj.path)
-                                if proj_canon != os.path.join(canon_vault, "06 Work Projects", proj.name):
-                                    stats["denied_skipped"] += 1
-                                    continue
-                                try:
-                                    with os.scandir(proj.path) as pit:
-                                        for item in pit:
-                                            if item.is_symlink():
-                                                stats["denied_skipped"] += 1
-                                                continue
-                                            lname = item.name.lower()
-                                            if item.is_file(follow_symlinks=False):
-                                                if _is_work_project_top_md_allowed(lname):
-                                                    rel = os.path.relpath(item.path, vault_root).replace("\\", "/")
-                                                    candidates.append((rel, item.path, "vault", proj_canon))
-                                            elif item.is_dir(follow_symlinks=False) and lname == "pickups":
-                                                # Non-recursive pickups/*.md only
-                                                pk_canon = os.path.realpath(item.path)
-                                                if pk_canon != os.path.join(proj_canon, item.name):
-                                                    stats["denied_skipped"] += 1
-                                                    continue
-                                                try:
-                                                    with os.scandir(item.path) as pkit:
-                                                        for pf in pkit:
-                                                            if pf.is_symlink():
-                                                                stats["denied_skipped"] += 1
-                                                                continue
-                                                            if pf.is_file(follow_symlinks=False) and pf.name.lower().endswith(".md"):
-                                                                rel = os.path.relpath(pf.path, vault_root).replace("\\", "/")
-                                                                candidates.append((rel, pf.path, "vault", pk_canon))
-                                                except OSError as ex:
-                                                    wp_ok = False
-                                                    scan_errors.append(f"pickups_error:{proj.name}:{ex.errno}")
-                                            elif item.is_dir(follow_symlinks=False) and lname == "reports":
-                                                # Durable project reports subtree (.md only, denylist/symlink/dataless enforced)
-                                                rep_canon = os.path.realpath(item.path)
-                                                if rep_canon != os.path.join(proj_canon, item.name):
-                                                    stats["denied_skipped"] += 1
-                                                    continue
-                                                try:
-                                                    rep_st = item.stat(follow_symlinks=False)
-                                                    if is_stat_dataless(rep_st):
-                                                        wp_ok = False
-                                                        stats["cloud_only_skipped"] += 1
-                                                        continue
-                                                except OSError as ex:
-                                                    wp_ok = False
-                                                    if ex.errno == errno.EDEADLK:
-                                                        stats["cloud_only_skipped"] += 1
-                                                    else:
-                                                        scan_errors.append(f"reports_stat_error:{proj.name}:{ex.errno}")
-                                                    continue
-                                                if not walk_md_tree(item.path, vault_root, "", "vault"):
-                                                    wp_ok = False
-                                except OSError as ex:
-                                    wp_ok = False
-                                    scan_errors.append(f"work_project_error:{proj.name}:{ex.errno}")
-                    except OSError as ex:
-                        wp_ok = False
-                        scan_errors.append(f"work_projects_root_error:{ex.errno}")
-                    if wp_ok:
-                        completed_prefixes.add("06 Work Projects/")
-
-    # 3. Local House Oracles under ~/oracle-corpora/ (ONLY approved <corpus>/distilled/ subtrees)
+    # 2. Local House Oracles under ~/oracle-corpora/ (ONLY approved <corpus>/distilled/ subtrees)
     if oracle_root:
         if not _is_non_symlink_dir(oracle_root):
             scan_errors.append("oracle_root_unavailable")
@@ -434,4 +357,4 @@ def collect_allowlisted_files(
                 completed_prefixes.add("oracle/")
 
     candidates.sort(key=lambda x: x[0])
-    return candidates, completed_prefixes, scan_errors
+    return candidates, completed_prefixes, unread_prefixes, scan_errors
